@@ -1,22 +1,46 @@
-<p align="center"><img src="assets/icon.png" width="128" alt="Klick icon"></p>
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="Klick icon">
+</p>
 
-# Klick
+<h1 align="center">Klick</h1>
 
-A precise, minimal auto clicker for Windows 10/11. Single portable exe, no installer, no account.
+<p align="center">
+  A precise, minimal auto clicker for Windows 10/11.<br>
+  One portable exe — no installer, no accounts, no cloud.
+</p>
 
-![Release](https://img.shields.io/github/v/release/iK4w4/klick) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue) ![Built with](https://img.shields.io/badge/built%20with-Rust-orange) ![Size](https://img.shields.io/badge/size-~1.9%20MB-green) ![License](https://img.shields.io/badge/license-CC%20BY--NC%204.0-lightgrey)
+<p align="center">
+  <a href="https://github.com/iK4w4/Klick/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Klick" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
+  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
+  <img src="https://img.shields.io/badge/download_size-~5.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
+</p>
 
-[![YouTube](https://img.shields.io/badge/YouTube-Subscribe-red?logo=youtube)](https://www.youtube.com/@iK4w4) [![Telegram](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/iK4w4) [![AskKawaBot](https://img.shields.io/badge/Contact-@AskKawaBot-blue?logo=telegram)](https://t.me/AskKawaBot)
+<p align="center">
+  <a href="https://www.youtube.com/@iK4w4"><img src="https://img.shields.io/badge/YouTube-@iK4w4-FF0000?logo=youtube&logoColor=white" alt="YouTube"></a>
+  <a href="https://t.me/iK4w4"><img src="https://img.shields.io/badge/Telegram-@iK4w4-26A5E4?logo=telegram&logoColor=white" alt="Telegram"></a>
+  <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
+</p>
 
 ## Screenshots
 
 ![Clicker tab, dark theme](screenshots/clicker_dark.png)
+*Clicker — set the speed, pick the button, press START*
 
 ![Advanced tab](screenshots/advanced.png)
+*Advanced — click position, rhythm, breaks and timing*
 
 ![Settings tab](screenshots/settings.png)
+*Settings — hotkey, theme, tray and startup*
 
-## What it does
+## Download
+
+Get `Klick.exe` from the [Releases](https://github.com/iK4w4/Klick/releases) page and run it. No install.
+
+Set the speed, press START, or tap the hotkey (Mouse 5 by default) anywhere. Tap it again to stop.
+
+## Features
 
 - Speed as clicks per second or as an interval in milliseconds, set by typing, the slider, or a preset.
 - Clicks any mouse button (left, right, middle, Mouse 4, Mouse 5) or any keyboard key, single or double.
@@ -34,15 +58,9 @@ A precise, minimal auto clicker for Windows 10/11. Single portable exe, no insta
 - Dark and light themes, always on top, tray icon (left click shows the window; the menu has Show/Hide and Exit), start with Windows, start in the tray, sounds on start and stop.
 - Settings are locked while a run is active, so a run cannot click the app's own switches.
 
-## Download and use
+## Where your data lives
 
-Download the exe from the [releases page](https://github.com/iK4w4/Klick/releases) and run it. No install.
-
-Set the speed, press START, or tap the hotkey (Mouse 5 by default) anywhere. Tap it again to stop.
-
-## Settings file
-
-Settings are saved automatically to `klick.toml` next to the exe when that folder is writable, otherwise to `%LOCALAPPDATA%\Klick\`. A `.bak` copy is kept for recovery, and a small log sits next to the settings file.
+Settings are saved automatically to `klick.toml` next to the exe when that folder is writable, otherwise to `%LOCALAPPDATA%\Klick\`. A `.bak` copy is kept for recovery, and a small log sits next to the settings file. Nothing leaves your machine.
 
 ## Build from source
 
@@ -54,6 +72,17 @@ cargo test
 ```
 
 The binary is `target\release\klick.exe`.
+
+## Security
+
+Klick is fully offline: no network calls, no accounts, no telemetry. It only sends the mouse and keyboard input you set it to send, on your own machine. See [SECURITY.md](SECURITY.md) for how to report a problem.
+
+## Credits
+
+Created by **iK4w4** —
+[GitHub](https://github.com/iK4w4) ·
+[YouTube](https://www.youtube.com/@iK4w4) ·
+Telegram [@AskKawaBot](https://t.me/AskKawaBot)
 
 ## License
 
