@@ -1,0 +1,655 @@
+//! Config file (TOML): versioned, portable, atomic save with .bak recovery.
+//!
+//! The file is one flat set of sections (`[click]`, `[random]`,
+//! `[repeat]`, `[position]`, `[app]`). Every field defaults when
+//! absent, so a hand-edited or partial file still loads.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+fn default_version() -> u32 {
+    CONFIG_VERSION
+}
+
+pub const PAUSE_EVERY_MAX: f64 = 86_400.0;
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickType {
+    Single,
+    Double,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMode {
+    Toggle,
+    Hold,
+}
+
+impl<'de> serde::Deserialize<'de> for ClickMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        match s.as_str() {
+            "toggle" => Ok(ClickMode::Toggle),
+            "hold" => Ok(ClickMode::Hold),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["toggle", "hold"],
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JitterDist {
+    Off,
+    Uniform,
+    Gaussian,
+    LogNormal,
+}
+
+/// Where the click lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionMode {
+    /// Click wherever the cursor is (never move it).
+    Cursor,
+    /// Always click the first saved point.
+    Fixed,
+    /// Click a random point inside a rectangle.
+    Area,
+    /// Walk through the saved points in order.
+    Points,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointOrder {
+    Cycle,
+    PingPong,
+    Random,
+}
+
+/// What the app presses: a mouse button or a keyboard key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PressTarget {
+    Mouse(ClickButton),
+    Key { key: u32 },
+}
+
+impl<'de> serde::Deserialize<'de> for PressTarget {
+    /// The file stores a button as its name (`"left"`, `"x2"`)
+    /// and a key as `{ key = 65 }`.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Key { key: u32 },
+            Name(String),
+        }
+        match Repr::deserialize(d)? {
+            Repr::Key { key } => Ok(PressTarget::Key { key }),
+            Repr::Name(name) => {
+                let button = match name.trim() {
+                    "left" => Some(ClickButton::Left),
+                    "right" => Some(ClickButton::Right),
+                    "middle" => Some(ClickButton::Middle),
+                    "x1" => Some(ClickButton::X1),
+                    "x2" => Some(ClickButton::X2),
+                    _ => None,
+                };
+                match button {
+                    Some(button) => Ok(PressTarget::Mouse(button)),
+                    None => Err(serde::de::Error::custom(format!(
+                        "unknown press target: {name}"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+impl PressTarget {
+    pub fn display(&self) -> String {
+        match self {
+            PressTarget::Mouse(b) => crate::hotkey::mouse_button_display(*b),
+            PressTarget::Key { key } => crate::hotkey::HotkeyBinding::key(0, *key).display(),
+        }
+    }
+
+    /// Shorter, friendlier label used in the app's own rows.
+    pub fn label(&self) -> String {
+        match self {
+            PressTarget::Mouse(ClickButton::Left) => "Left click".to_string(),
+            PressTarget::Mouse(ClickButton::Right) => "Right click".to_string(),
+            PressTarget::Mouse(ClickButton::Middle) => "Middle click".to_string(),
+            PressTarget::Mouse(ClickButton::X1) => "Mouse 4".to_string(),
+            PressTarget::Mouse(ClickButton::X2) => "Mouse 5".to_string(),
+            PressTarget::Key { .. } => self.display(),
+        }
+    }
+}
+
+impl Default for PressTarget {
+    fn default() -> Self {
+        PressTarget::Mouse(ClickButton::Left)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Settings sections
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClickSettings {
+    /// What gets pressed.
+    #[serde(rename = "button")]
+    pub target: PressTarget,
+    /// What the user works to run the clicker (tap / hold).
+    #[serde(default = "default_trigger_target")]
+    pub trigger: PressTarget,
+    pub click_type: ClickType,
+    pub mode: ClickMode,
+    /// Base interval between clicks, milliseconds.
+    pub interval_ms: f64,
+    /// Gap between the two halves of a double click.
+    pub double_gap_ms: f64,
+    /// Press (down -> up) duration.
+    pub hold_ms: f64,
+    /// Random variation applied to hold_ms.
+    pub hold_jitter_ms: f64,
+}
+
+fn default_trigger_target() -> PressTarget {
+    PressTarget::Mouse(ClickButton::X2)
+}
+
+impl Default for ClickSettings {
+    fn default() -> Self {
+        Self {
+            target: PressTarget::Mouse(ClickButton::Left),
+            trigger: default_trigger_target(),
+            click_type: ClickType::Single,
+            mode: ClickMode::Toggle,
+            interval_ms: 100.0,
+            double_gap_ms: 50.0,
+            hold_ms: 8.0,
+            hold_jitter_ms: 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RandomSettings {
+    pub distribution: JitterDist,
+    /// Jitter size as % of the interval (std-dev for Gaussian/LogNormal).
+    pub jitter_percent: f64,
+    /// Random pause every N seconds of clicking (0 = off).
+    pub pause_every_secs: f64,
+    /// Base pause length, milliseconds.
+    pub pause_for_ms: f64,
+    /// Ease-in: seconds spent ramping from `ramp_start_pct` to full speed.
+    pub ramp_secs: f64,
+    /// Speed at the very start of a run, percent of target.
+    pub ramp_start_pct: f64,
+    /// Burst: clicks per burst before a short rest (0 = off).
+    pub burst_clicks: u32,
+    /// Rest between bursts, milliseconds.
+    pub burst_pause_ms: f64,
+}
+
+impl Default for RandomSettings {
+    fn default() -> Self {
+        // Exact timing by default; the rhythm presets add variation.
+        Self {
+            distribution: JitterDist::Off,
+            jitter_percent: 10.0,
+            pause_every_secs: 0.0,
+            pause_for_ms: 2000.0,
+            ramp_secs: 0.0,
+            ramp_start_pct: 40.0,
+            burst_clicks: 0,
+            burst_pause_ms: 250.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepeatSettings {
+    pub limit_clicks: bool,
+    pub count: u64,
+    pub limit_time: bool,
+    pub duration_secs: f64,
+}
+
+impl Default for RepeatSettings {
+    fn default() -> Self {
+        Self {
+            limit_clicks: false,
+            count: 100,
+            limit_time: false,
+            duration_secs: 60.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PositionSettings {
+    pub mode: PositionMode,
+    /// Saved route points, in screen pixels (Points mode).
+    pub points: Vec<Point>,
+    /// The Fixed-mode spot. Kept apart from the route so picking a
+    /// fixed spot can never overwrite route point 1.
+    pub fixed: Option<Point>,
+    pub order: PointOrder,
+    /// Random offset radius around a chosen point, pixels.
+    pub jitter_px: f64,
+    /// Area mode rectangle, screen pixels.
+    pub area_x: i32,
+    pub area_y: i32,
+    pub area_w: i32,
+    pub area_h: i32,
+    /// Put the cursor back where it was after each click.
+    pub return_cursor: bool,
+    /// Spot / Area / Route: stop the run when the user moves the mouse.
+    pub stop_on_move: bool,
+}
+
+impl Default for PositionSettings {
+    fn default() -> Self {
+        Self {
+            mode: PositionMode::Cursor,
+            points: Vec::new(),
+            fixed: None,
+            order: PointOrder::Cycle,
+            jitter_px: 0.0,
+            area_x: 100,
+            area_y: 100,
+            area_w: 400,
+            area_h: 300,
+            return_cursor: false,
+            stop_on_move: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub click: ClickSettings,
+    pub random: RandomSettings,
+    pub repeat: RepeatSettings,
+    pub position: PositionSettings,
+}
+
+impl Profile {
+    pub fn cps(&self) -> f64 {
+        if self.click.interval_ms > 0.0 {
+            1000.0 / self.click.interval_ms
+        } else {
+            0.0
+        }
+    }
+
+    /// Set the base interval from a clicks-per-second value.
+    pub fn set_cps(&mut self, cps: f64) {
+        let cps = cps.clamp(0.05, 1000.0);
+        self.click.interval_ms = (1000.0 / cps).clamp(1.0, 20_000.0);
+    }
+
+    fn sanitize(v: &mut f64, default: f64) {
+        if !v.is_finite() {
+            *v = default;
+        }
+    }
+
+    /// Clamp every numeric field into a sane range (NaN-safe).
+    pub fn clamp(&mut self) {
+        let d = ClickSettings::default();
+        Self::sanitize(&mut self.click.interval_ms, d.interval_ms);
+        Self::sanitize(&mut self.click.double_gap_ms, d.double_gap_ms);
+        Self::sanitize(&mut self.click.hold_ms, d.hold_ms);
+        Self::sanitize(&mut self.click.hold_jitter_ms, d.hold_jitter_ms);
+        let r = RandomSettings::default();
+        Self::sanitize(&mut self.random.jitter_percent, r.jitter_percent);
+        Self::sanitize(&mut self.random.pause_every_secs, r.pause_every_secs);
+        Self::sanitize(&mut self.random.pause_for_ms, r.pause_for_ms);
+        Self::sanitize(&mut self.random.ramp_secs, r.ramp_secs);
+        Self::sanitize(&mut self.random.ramp_start_pct, r.ramp_start_pct);
+        Self::sanitize(&mut self.random.burst_pause_ms, r.burst_pause_ms);
+        Self::sanitize(
+            &mut self.repeat.duration_secs,
+            RepeatSettings::default().duration_secs,
+        );
+        Self::sanitize(&mut self.position.jitter_px, 0.0);
+
+        self.click.interval_ms = self.click.interval_ms.clamp(1.0, 3_600_000.0);
+        self.click.double_gap_ms = self.click.double_gap_ms.clamp(5.0, 1000.0);
+        self.click.hold_ms = self.click.hold_ms.clamp(1.0, 500.0);
+        self.click.hold_jitter_ms = self.click.hold_jitter_ms.clamp(0.0, 100.0);
+        self.random.jitter_percent = self.random.jitter_percent.clamp(0.0, 100.0);
+        self.random.pause_every_secs = self.random.pause_every_secs.clamp(0.0, PAUSE_EVERY_MAX);
+        self.random.pause_for_ms = self.random.pause_for_ms.clamp(0.0, 60_000.0);
+        self.random.ramp_secs = self.random.ramp_secs.clamp(0.0, 600.0);
+        self.random.ramp_start_pct = self.random.ramp_start_pct.clamp(1.0, 100.0);
+        self.random.burst_clicks = self.random.burst_clicks.clamp(0, 100_000);
+        self.random.burst_pause_ms = self.random.burst_pause_ms.clamp(0.0, 60_000.0);
+        self.repeat.count = self.repeat.count.clamp(1, 10_000_000);
+        self.repeat.duration_secs = self.repeat.duration_secs.clamp(1.0, 86_400.0);
+        self.position.jitter_px = self.position.jitter_px.clamp(0.0, 500.0);
+        self.position.area_w = self.position.area_w.clamp(1, 20_000);
+        self.position.area_h = self.position.area_h.clamp(1, 20_000);
+        self.position.area_x = self.position.area_x.clamp(-20_000, 20_000);
+        self.position.area_y = self.position.area_y.clamp(-20_000, 20_000);
+
+        if let PressTarget::Key { key } = self.click.target {
+            if key == 0 || key > 0xFF {
+                self.click.target = d.target;
+            }
+        }
+        if let PressTarget::Key { key } = self.click.trigger {
+            if key == 0 || key > 0xFF {
+                self.click.trigger = d.trigger;
+            }
+        }
+        // Choosing Fixed/Points before picking a point is allowed: the
+        // card's picker has to stay reachable, and the engine already
+        // treats a missing point as "click at the cursor".
+        if self.position.points.len() > 64 {
+            self.position.points.truncate(64);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub minimize_to_tray_on_close: bool,
+    pub minimize_button_to_tray: bool,
+    pub start_minimized: bool,
+    pub play_sounds: bool,
+    pub safety_corner_stop: bool,
+    pub always_on_top: bool,
+    pub dark_theme: bool,
+    /// Speed is edited as an interval (ms) instead of clicks per second.
+    pub speed_as_interval: bool,
+    /// Remember the last window size (0 = use the default).
+    pub window_w: f32,
+    pub window_h: f32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray_on_close: true,
+            minimize_button_to_tray: false,
+            start_minimized: false,
+            play_sounds: true,
+            safety_corner_stop: true,
+            always_on_top: false,
+            dark_theme: true,
+            speed_as_interval: false,
+            window_w: 0.0,
+            window_h: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(flatten)]
+    pub setup: Profile,
+    pub app: AppSettings,
+}
+
+impl Default for ConfigFile {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            setup: Profile::default(),
+            app: AppSettings::default(),
+        }
+    }
+}
+
+impl ConfigFile {
+    pub fn active_profile(&self) -> Profile {
+        self.setup.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths + persistence
+// ---------------------------------------------------------------------------
+
+/// The config file name, decoded at runtime (see `crate::obf` —
+/// plain strings in the exe are kept to a minimum).
+pub fn config_file_name() -> String {
+    crate::obf::decode(CONFIG_FILE_NAME_X)
+}
+
+/// "klick.toml" XOR 0x5A.
+const CONFIG_FILE_NAME_X: &[u8] = &[0x31, 0x36, 0x33, 0x39, 0x31, 0x74, 0x2E, 0x35, 0x37, 0x36];
+
+pub fn config_path() -> PathBuf {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(resolve_config_path).clone()
+}
+
+fn resolve_config_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let probe = dir.join(config_file_name()).with_extension("toml.tmp");
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return dir.join(config_file_name());
+            }
+        }
+    }
+    if let Some(local) = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty()) {
+        let dir = PathBuf::from(local).join("Klick");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir.join(config_file_name());
+        }
+    }
+    std::env::temp_dir().join(config_file_name())
+}
+
+/// Window sizes are floats in the file, so a hand edit can put
+/// NaN or infinity there. A non-finite value becomes the 0
+/// sentinel ("use the default size"); real values are clamped
+/// to their ranges by the loader and by the save path in the UI.
+fn sanitize_window(app: &mut AppSettings) {
+    for v in [&mut app.window_w, &mut app.window_h] {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+}
+
+fn parse_config(text: &str) -> Option<ConfigFile> {
+    match toml::from_str::<ConfigFile>(text) {
+        Ok(mut cfg) => {
+            if cfg.version != CONFIG_VERSION {
+                crate::diag::log(&format!(
+                    "Klick: config version {} is not this build's format ({CONFIG_VERSION}); ignoring the file",
+                    cfg.version
+                ));
+                return None;
+            }
+            cfg.setup.clamp();
+            sanitize_window(&mut cfg.app);
+            Some(cfg)
+        }
+        Err(e) => {
+            crate::diag::log(&format!("Klick: config parse failed ({e})"));
+            None
+        }
+    }
+}
+
+pub fn load_config() -> ConfigFile {
+    let path = config_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(cfg) = parse_config(&text) {
+            return cfg;
+        }
+    }
+    // The main file is missing or unreadable: the .bak copy is
+    // the next best thing before falling back to defaults.
+    if let Ok(text) = std::fs::read_to_string(path.with_extension("toml.bak")) {
+        if let Some(cfg) = parse_config(&text) {
+            crate::diag::log("Klick: recovered settings from the .bak file");
+            return cfg;
+        }
+    }
+    ConfigFile::default()
+}
+
+pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
+    // Serialize a sanitized clone: whatever a caller hands in,
+    // the file never carries an unclamped profile or a
+    // non-finite window size.
+    let mut cfg = cfg.clone();
+    cfg.setup.clamp();
+    sanitize_window(&mut cfg.app);
+    let path = config_path();
+    let text = toml::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text)?;
+    let bak = path.with_extension("toml.bak");
+    if path.exists() {
+        let bak_tmp = path.with_extension("toml.bak.tmp");
+        if std::fs::copy(&path, &bak_tmp).is_err() || std::fs::rename(&bak_tmp, &bak).is_err() {
+            // Rotation failed either way: never leave a partial
+            // .bak.tmp behind.
+            let _ = std::fs::remove_file(&bak_tmp);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trip_keeps_new_fields() {
+        let mut cfg = ConfigFile::default();
+        cfg.setup.set_cps(12.5);
+        cfg.setup.random.ramp_secs = 3.0;
+        cfg.setup.position.mode = PositionMode::Fixed;
+        cfg.setup.position.points.push(Point { x: 10, y: 20 });
+        cfg.setup.position.fixed = Some(Point { x: 5, y: 6 });
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(back.version, CONFIG_VERSION);
+        assert!((back.setup.cps() - 12.5).abs() < 0.01);
+        assert_eq!(back.setup.random.ramp_secs, 3.0);
+        assert_eq!(back.setup.position.points.len(), 1);
+        assert_eq!(back.setup.position.fixed, Some(Point { x: 5, y: 6 }));
+    }
+
+    #[test]
+    fn current_format_file_parses() {
+        let text = r#"
+version = 1
+[click]
+button = "right"
+trigger = "x2"
+click_type = "single"
+mode = "toggle"
+interval_ms = 250.0
+double_gap_ms = 50.0
+hold_ms = 8.0
+hold_jitter_ms = 2.0
+[random]
+distribution = "gaussian"
+jitter_percent = 10.0
+pause_every_secs = 120.0
+pause_for_ms = 2000.0
+[repeat]
+limit_clicks = false
+count = 100
+limit_time = false
+duration_secs = 60.0
+[app]
+dark_theme = true
+"#;
+        let cfg = parse_config(text).expect("config parses");
+        assert!((cfg.setup.cps() - 4.0).abs() < 0.01);
+        assert_eq!(
+            cfg.setup.click.target,
+            PressTarget::Mouse(ClickButton::Right)
+        );
+        assert_eq!(cfg.setup.click.trigger, PressTarget::Mouse(ClickButton::X2));
+        assert_eq!(cfg.setup.position.mode, PositionMode::Cursor);
+    }
+
+    #[test]
+    fn file_name_decodes_to_the_expected_name() {
+        assert_eq!(config_file_name(), "klick.toml");
+    }
+
+    #[test]
+    fn mismatched_version_is_rejected() {
+        assert!(parse_config("version = 99\n").is_none());
+        assert!(parse_config("version = 0\n").is_none());
+    }
+
+    #[test]
+    fn clamp_is_nan_safe() {
+        let mut cfg = ConfigFile::default();
+        cfg.setup.click.interval_ms = f64::NAN;
+        cfg.setup.random.jitter_percent = f64::INFINITY;
+        cfg.setup.clamp();
+        assert!(cfg.setup.click.interval_ms.is_finite());
+        assert!(cfg.setup.random.jitter_percent.is_finite());
+        assert!((1.0..=3_600_000.0).contains(&cfg.setup.click.interval_ms));
+    }
+
+    #[test]
+    fn empty_point_list_is_kept_so_the_picker_stays_reachable() {
+        let mut p = Profile::default();
+        p.position.mode = PositionMode::Points;
+        p.clamp();
+        assert_eq!(p.position.mode, PositionMode::Points);
+    }
+}

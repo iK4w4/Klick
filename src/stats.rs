@@ -1,0 +1,339 @@
+//! Click statistics: live CPS, counts, elapsed time, progress, timing
+//! accuracy and a frozen summary of the previous run. Pure logic — no
+//! platform calls, so every number here is unit-tested on any host.
+//!
+//! The live CPS is measured from the click timestamps themselves
+//! ((n - 1) / span over the last second): counting how many clicks
+//! landed in the last second would flicker between two integers at
+//! any non-integer rate (2.5 CPS would read 2, 3, 2, 3 …). Timing
+//! accuracy is tracked per click *cycle* (one single click, or one
+//! double-click pair) with Welford's algorithm: mean interval, its
+//! spread, and the error against the requested interval.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunSummary {
+    pub clicks: u64,
+    pub seconds: f64,
+    pub avg_cps: f64,
+    /// Mean measured cycle interval, ms (0 when too few samples).
+    pub mean_interval_ms: f64,
+    /// Standard deviation of the cycle interval, ms.
+    pub spread_ms: f64,
+}
+
+/// Running mean / variance of the gap between click cycles.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timing {
+    pub n: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Timing {
+    pub fn push(&mut self, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        self.n += 1;
+        let delta = ms - self.mean;
+        self.mean += delta / self.n as f64;
+        self.m2 += delta * (ms - self.mean);
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        (self.n >= 1).then_some(self.mean)
+    }
+
+    pub fn std_dev(&self) -> Option<f64> {
+        (self.n >= 2).then(|| (self.m2 / (self.n - 1) as f64).sqrt())
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    /// Total clicks across all runs in this session.
+    pub clicks: u64,
+    /// Clicks in the current / last run.
+    pub run_clicks: u64,
+    pub run_started: Option<Instant>,
+    /// Run duration frozen at Stop.
+    pub run_elapsed: Duration,
+    /// Timestamps of recent click cycles, for the live CPS readout.
+    pub times: VecDeque<Instant>,
+    /// Clicks per cycle (1 single, 2 double) of the current run.
+    pub per_cycle: u32,
+    /// Start of the previous cycle, for the interval statistics.
+    last_cycle: Option<Instant>,
+    /// First cycle of the run and the number of cycles, for the
+    /// run's average rate (measured click to click, so the start delay
+    /// and the time after the last click don't dilute it).
+    first_cycle: Option<Instant>,
+    cycles: u64,
+    /// Interval statistics of the current / last run.
+    pub timing: Timing,
+    /// Summary of the most recent completed run.
+    pub last_run: Option<RunSummary>,
+}
+
+impl Stats {
+    /// Measured clicks per second over the last second.
+    pub fn cps(&self) -> f64 {
+        self.cps_at(Instant::now())
+    }
+
+    fn cps_at(&self, now: Instant) -> f64 {
+        let recent: Vec<&Instant> = self
+            .times
+            .iter()
+            .filter(|t| now.duration_since(**t).as_secs_f64() <= 1.0)
+            .collect();
+        let per = self.per_cycle.max(1) as f64;
+        match recent.len() {
+            0 => {
+                // Slow rates (< 1 CPS): fall back to the last full gap,
+                // as long as the next click is not overdue.
+                if let (Some(m), Some(last)) = (self.timing.mean(), self.times.back()) {
+                    if now.duration_since(*last).as_secs_f64() * 1000.0 <= m * 1.5 {
+                        return per * 1000.0 / m;
+                    }
+                }
+                0.0
+            }
+            1 => self.timing.mean().map(|m| per * 1000.0 / m).unwrap_or(0.0),
+            n => {
+                let span = recent[n - 1].duration_since(*recent[0]).as_secs_f64();
+                if span > 0.0 {
+                    per * (n - 1) as f64 / span
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.run_started
+            .map(|s| s.elapsed())
+            .unwrap_or(self.run_elapsed)
+    }
+
+    /// Average CPS across the current / last run.
+    pub fn avg_cps(&self) -> f64 {
+        if let (Some(first), Some(last), true) =
+            (self.first_cycle, self.last_cycle, self.cycles >= 2)
+        {
+            let span = last.duration_since(first).as_secs_f64();
+            if span > 0.0 {
+                return self.per_cycle.max(1) as f64 * (self.cycles - 1) as f64 / span;
+            }
+        }
+        let secs = self.elapsed().as_secs_f64();
+        if secs > 0.05 {
+            self.run_clicks as f64 / secs
+        } else {
+            0.0
+        }
+    }
+
+    /// Record one landed click; returns the run's click count.
+    pub fn record_click(&mut self) -> u64 {
+        self.clicks += 1;
+        self.run_clicks += 1;
+        self.run_clicks
+    }
+
+    /// Record the start of a click cycle at `at`. `contiguous` is false
+    /// for the first cycle after a rest, a pause or a ramp step, so a
+    /// deliberate break never pollutes the accuracy numbers.
+    pub fn record_cycle(&mut self, at: Instant, per_cycle: u32, contiguous: bool) {
+        self.per_cycle = per_cycle.max(1);
+        if let Some(prev) = self.last_cycle {
+            if contiguous {
+                self.timing
+                    .push(at.duration_since(prev).as_secs_f64() * 1000.0);
+            }
+        }
+        self.last_cycle = Some(at);
+        self.first_cycle.get_or_insert(at);
+        self.cycles += 1;
+        self.times.push_back(at);
+        while let Some(front) = self.times.front() {
+            if at.duration_since(*front).as_secs_f64() > 2.0 {
+                self.times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn begin_run(&mut self) {
+        self.run_clicks = 0;
+        self.run_elapsed = Duration::ZERO;
+        self.run_started = Some(Instant::now());
+        self.times.clear();
+        self.last_cycle = None;
+        self.first_cycle = None;
+        self.cycles = 0;
+        self.timing = Timing::default();
+        self.per_cycle = 1;
+    }
+
+    pub fn end_run(&mut self) {
+        if let Some(started) = self.run_started.take() {
+            self.run_elapsed = started.elapsed();
+            let secs = self.run_elapsed.as_secs_f64();
+            if self.run_clicks > 0 && secs > 0.05 {
+                self.last_run = Some(RunSummary {
+                    clicks: self.run_clicks,
+                    seconds: secs,
+                    avg_cps: self.avg_cps(),
+                    mean_interval_ms: self.timing.mean().unwrap_or(0.0),
+                    spread_ms: self.timing.std_dev().unwrap_or(0.0),
+                });
+            }
+        }
+        self.times.clear();
+    }
+
+    /// Progress 0..1 toward the closest active limit.
+    pub fn repeat_progress(&self, r: &crate::config::RepeatSettings) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        if r.limit_clicks {
+            best = Some((self.run_clicks as f64 / r.count.max(1) as f64).clamp(0.0, 1.0));
+        }
+        if r.limit_time {
+            let f = (self.elapsed().as_secs_f64() / r.duration_secs.max(0.001)).clamp(0.0, 1.0);
+            best = Some(best.map_or(f, |b| b.max(f)));
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_run_has_no_live_cps() {
+        let mut s = Stats::default();
+        s.begin_run();
+        s.record_cycle(Instant::now(), 1, true);
+        s.record_click();
+        s.end_run();
+        assert_eq!(s.cps(), 0.0);
+        assert_eq!(s.run_clicks, 1);
+    }
+
+    #[test]
+    fn elapsed_is_frozen_at_stop() {
+        let mut s = Stats::default();
+        s.begin_run();
+        std::thread::sleep(Duration::from_millis(10));
+        s.end_run();
+        let stopped = s.elapsed();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(s.elapsed(), stopped);
+    }
+
+    #[test]
+    fn summary_is_recorded() {
+        let mut s = Stats::default();
+        s.begin_run();
+        let t0 = Instant::now();
+        for i in 0..10 {
+            s.record_cycle(t0 + Duration::from_millis(10 * i), 1, true);
+            s.record_click();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        s.end_run();
+        let run = s.last_run.expect("summary");
+        assert_eq!(run.clicks, 10);
+        assert!(run.avg_cps > 0.0);
+        assert!((run.mean_interval_ms - 10.0).abs() < 1e-6);
+        assert!(run.spread_ms < 1e-6);
+    }
+
+    #[test]
+    fn live_cps_is_exact_at_fractional_rates() {
+        // 2.5 CPS: a count-in-window readout would flicker 2 / 3.
+        let mut s = Stats::default();
+        s.begin_run();
+        let t0 = Instant::now();
+        for i in 0..6 {
+            s.record_cycle(t0 + Duration::from_millis(400 * i), 1, true);
+        }
+        let now = t0 + Duration::from_millis(2_100);
+        let cps = s.cps_at(now);
+        assert!((cps - 2.5).abs() < 1e-6, "cps {cps}");
+    }
+
+    #[test]
+    fn double_clicks_count_twice_in_cps() {
+        let mut s = Stats::default();
+        s.begin_run();
+        let t0 = Instant::now();
+        for i in 0..11 {
+            s.record_cycle(t0 + Duration::from_millis(100 * i), 2, true);
+        }
+        let cps = s.cps_at(t0 + Duration::from_millis(1_000));
+        assert!((cps - 20.0).abs() < 1e-6, "cps {cps}");
+    }
+
+    #[test]
+    fn run_average_is_measured_click_to_click() {
+        let mut s = Stats::default();
+        s.begin_run();
+        std::thread::sleep(Duration::from_millis(80)); // a start delay
+        let t0 = Instant::now();
+        for i in 0..11 {
+            s.record_cycle(t0 + Duration::from_millis(50 * i), 1, i > 0);
+            s.record_click();
+        }
+        s.end_run();
+        let run = s.last_run.unwrap();
+        assert!((run.avg_cps - 20.0).abs() < 1e-6, "avg {}", run.avg_cps);
+    }
+
+    #[test]
+    fn rests_do_not_pollute_timing() {
+        let mut s = Stats::default();
+        s.begin_run();
+        let t0 = Instant::now();
+        s.record_cycle(t0, 1, true);
+        s.record_cycle(t0 + Duration::from_millis(50), 1, true);
+        // A 2 s rest, flagged non-contiguous.
+        s.record_cycle(t0 + Duration::from_millis(2_050), 1, false);
+        s.record_cycle(t0 + Duration::from_millis(2_100), 1, true);
+        assert_eq!(s.timing.n, 2);
+        assert!((s.timing.mean().unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn welford_matches_textbook() {
+        let mut t = Timing::default();
+        for v in [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] {
+            t.push(v);
+        }
+        assert!((t.mean().unwrap() - 5.0).abs() < 1e-12);
+        // Sample std-dev of that set is sqrt(32/7).
+        assert!((t.std_dev().unwrap() - (32.0f64 / 7.0).sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn repeat_progress_math() {
+        let mut s = Stats::default();
+        s.begin_run();
+        for _ in 0..25 {
+            s.record_click();
+        }
+        let r = crate::config::RepeatSettings {
+            limit_clicks: true,
+            count: 100,
+            ..Default::default()
+        };
+        assert!((s.repeat_progress(&r).unwrap() - 0.25).abs() < 1e-9);
+    }
+}

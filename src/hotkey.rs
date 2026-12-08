@@ -1,0 +1,1906 @@
+//! Hotkey bindings: any keyboard key (F1–F24, letters, numbers, …) and
+//! any mouse button — including the side buttons Mouse 4 (XBUTTON1) and
+//! Mouse 5 (XBUTTON2).
+//!
+//! The TRIGGER is the user's own choice — any mouse
+//! button or key, captured in the Clicking card. The hooks watch
+//! for it (tap = start/stop in Toggle mode, hold = run in Hold
+//! mode) and track the physical held state Hold mode reads. The
+//! only fixed key is the emergency stop, Ctrl+Shift+F12,
+//! registered with `RegisterHotKey` (+ `MOD_NOREPEAT`) on its own
+//! thread's message queue — `RegisterHotKey` cannot register
+//! mouse buttons, and the trigger can be one, so the trigger
+//! rides the hooks instead (physical presses only — injected
+//! clicks are filtered out via `LLMHF_INJECTED`), with
+//! `GetAsyncKeyState` edge-detect poll threads as fallback if a
+//! hook cannot be installed.
+//!
+//! The binding type itself is pure logic and unit-tested on any OS; only
+//! the `#[cfg(windows)]` implementation below touches Win32.
+
+use crate::config::ClickButton;
+use crate::state::SharedState;
+use std::sync::Arc;
+
+/// Extra-info stamp on every injected event: ZERO.
+///
+/// The hooks classify injected events by the LLMHF/LLKHF_INJECTED
+/// flags alone — nothing reads the stamp back, so a non-zero
+/// value buys nothing and only marks these events as unusual to
+/// receivers: the stamp rides into raw-input consumers verbatim
+/// as `RAWMOUSE.ulExtraInformation`, where SDL3's relative-mode
+/// filter drops values with bit 0x80 set (such as 0xBEA3) and the
+/// 0xFF5157xx pen/touch signature is classified as pen/touch.
+/// Zero is what physical events and mainstream clickers carry,
+/// and it passes every known filter. Pinned by tests in
+/// `crate::inject`.
+pub const INJECT_STAMP: usize = 0;
+
+/// Windows modifier bits, matching MOD_* in Win32.
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+
+/// What the binding triggers on: a keyboard key or a mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Key(u32), // virtual-key code
+    Mouse(ClickButton),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub modifiers: u32, // MOD_* without NOREPEAT
+    pub trigger: Trigger,
+}
+
+impl HotkeyBinding {
+    pub fn key(modifiers: u32, vk: u32) -> Self {
+        Self {
+            modifiers,
+            trigger: Trigger::Key(vk),
+        }
+    }
+
+    /// Parse "F9", "Ctrl+Shift+F12", "Mouse5", "Mouse 5", "Ctrl+Mouse4".
+    /// Accepts spaces around '+' and inside "Mouse 5".
+    pub fn parse(s: &str) -> Option<HotkeyBinding> {
+        let mut modifiers = 0u32;
+        let mut trigger: Option<Trigger> = None;
+        for raw in s.split('+') {
+            // "Mouse 5" -> "mouse5"; "Ctrl" stays "ctrl".
+            let p: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+            let lower = p.to_ascii_lowercase();
+            match lower.as_str() {
+                "ctrl" | "control" => {
+                    // A modifier AFTER the trigger ("F9+Ctrl") is a
+                    // malformed binding, not a valid one — accepting
+                    // it silently reorders the user's config on the
+                    // next save (format() writes modifiers first).
+                    if trigger.is_some() {
+                        return None;
+                    }
+                    modifiers |= MOD_CONTROL;
+                }
+                "shift" => {
+                    if trigger.is_some() {
+                        return None;
+                    }
+                    modifiers |= MOD_SHIFT;
+                }
+                "alt" => {
+                    if trigger.is_some() {
+                        return None;
+                    }
+                    modifiers |= MOD_ALT;
+                }
+                "win" | "windows" | "super" => {
+                    if trigger.is_some() {
+                        return None;
+                    }
+                    modifiers |= MOD_WIN;
+                }
+                // An empty segment ("F9+", "++F9", "Ctrl++F9", "")
+                // is malformed — ignoring it would let a typo in a
+                // hand-edited config silently become a different
+                // binding. Reject it; the caller falls back visibly.
+                "" => return None,
+                _ => {
+                    if trigger.is_some() {
+                        return None; // two triggers
+                    }
+                    trigger = parse_trigger(&lower);
+                }
+            }
+        }
+        trigger.map(|trigger| HotkeyBinding { modifiers, trigger })
+    }
+
+    /// Canonical storage form for TOML: "Mouse5", "Ctrl+Mouse5",
+    /// "F9", "Ctrl+Shift+F12". Kept for the round-trip tests; the
+    /// config stores the trigger as a typed value instead.
+    #[cfg(test)]
+    pub fn format(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.modifiers & MOD_CONTROL != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if self.modifiers & MOD_SHIFT != 0 {
+            parts.push("Shift".to_string());
+        }
+        if self.modifiers & MOD_ALT != 0 {
+            parts.push("Alt".to_string());
+        }
+        if self.modifiers & MOD_WIN != 0 {
+            parts.push("Win".to_string());
+        }
+        parts.push(match self.trigger {
+            Trigger::Key(vk) => vk_to_name(vk),
+            Trigger::Mouse(b) => mouse_button_name(b),
+        });
+        parts.join("+")
+    }
+
+    /// Plain-words display form for the UI: "Mouse 5",
+    /// "Ctrl + Mouse 4", "F9", "Ctrl + Shift + F12".
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.modifiers & MOD_CONTROL != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if self.modifiers & MOD_SHIFT != 0 {
+            parts.push("Shift".to_string());
+        }
+        if self.modifiers & MOD_ALT != 0 {
+            parts.push("Alt".to_string());
+        }
+        if self.modifiers & MOD_WIN != 0 {
+            parts.push("Win".to_string());
+        }
+        parts.push(match self.trigger {
+            Trigger::Key(vk) => vk_to_name(vk),
+            Trigger::Mouse(b) => mouse_button_display(b),
+        });
+        parts.join(" + ")
+    }
+}
+
+/// "Mouse5" in TOML, "Mouse 5" on screen.
+#[cfg(test)]
+pub fn mouse_button_name(b: ClickButton) -> String {
+    match b {
+        ClickButton::Left => "Mouse1".to_string(),
+        ClickButton::Right => "Mouse2".to_string(),
+        ClickButton::Middle => "Mouse3".to_string(),
+        ClickButton::X1 => "Mouse4".to_string(),
+        ClickButton::X2 => "Mouse5".to_string(),
+    }
+}
+
+pub fn mouse_button_display(b: ClickButton) -> String {
+    match b {
+        ClickButton::Left => "Mouse 1 (Left)".to_string(),
+        ClickButton::Right => "Mouse 2 (Right)".to_string(),
+        ClickButton::Middle => "Mouse 3 (Middle)".to_string(),
+        ClickButton::X1 => "Mouse 4".to_string(),
+        ClickButton::X2 => "Mouse 5".to_string(),
+    }
+}
+
+/// Virtual-key code for a mouse button (for GetAsyncKeyState).
+pub fn mouse_button_vk(b: ClickButton) -> i32 {
+    match b {
+        ClickButton::Left => 0x01,
+        ClickButton::Right => 0x02,
+        ClickButton::Middle => 0x04,
+        ClickButton::X1 => 0x05,
+        ClickButton::X2 => 0x06,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PHYSICAL HELD STATE — what Hold mode reads.
+//
+// Hold mode holds the PRESS TARGET itself (a mouse button or
+// a keyboard key). The held state is tracked by the low-level
+// hooks from PHYSICAL events only (injected events are dropped
+// in the hooks), so the app's own injected presses can never fake
+// or clear it, for keys as well as mouse buttons:
+// `GetAsyncKeyState` reads the async table, which an injected
+// key-up would clear mid-hold.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+
+static HELD_MOUSE: [AtomicBool; 5] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+
+fn mouse_index(b: ClickButton) -> usize {
+    match b {
+        ClickButton::Left => 0,
+        ClickButton::Right => 1,
+        ClickButton::Middle => 2,
+        ClickButton::X1 => 3,
+        ClickButton::X2 => 4,
+    }
+}
+
+/// Record a PHYSICAL mouse-button down/up (hooks only).
+pub fn set_held_mouse(button: ClickButton, down: bool) {
+    HELD_MOUSE[mouse_index(button)].store(down, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Is this mouse button physically held, per the hook?
+pub fn is_held_mouse(button: ClickButton) -> bool {
+    HELD_MOUSE[mouse_index(button)].load(std::sync::atomic::Ordering::SeqCst)
+}
+
+static HELD_KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+/// Record a PHYSICAL key down/up (keyboard hook only).
+pub fn set_held_key(vk: u32, down: bool) {
+    if let Some(slot) = HELD_KEYS.get(vk as usize) {
+        slot.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Is this key physically held, per the keyboard hook?
+pub fn is_held_key(vk: u32) -> bool {
+    HELD_KEYS
+        .get(vk as usize)
+        .is_some_and(|slot| slot.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// True while a capture or Pick flow is armed. While it is, a
+/// press of the current trigger must NOT start/stop a run —
+/// the press belongs to the capture, not the trigger.
+static CAPTURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_capture_active(active: bool) {
+    CAPTURE_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn capture_active() -> bool {
+    CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True while a text field in the app's own window has keyboard
+/// focus. A keyboard trigger typed into one of the app's number
+/// fields (trigger "5", typing 50 CPS) must not start a run; while a
+/// field is focused, the key belongs to the field.
+static UI_TEXT_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_ui_text_focus(active: bool) {
+    UI_TEXT_FOCUS.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ui_text_focus() -> bool {
+    UI_TEXT_FOCUS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Is the given button/key physically held right now? This is Hold
+/// mode's one signal.
+pub fn target_down(target: &crate::config::PressTarget) -> bool {
+    match target {
+        crate::config::PressTarget::Mouse(b) => is_held_mouse(*b),
+        crate::config::PressTarget::Key { key } => is_held_key(*key),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// THE EMERGENCY STOP (fixed). The trigger is user-chosen and
+// rides the hooks (it can be a mouse button, which
+// RegisterHotKey cannot do); the emergency stop stays a fixed
+// keyboard chord on RegisterHotKey, so it works even if a hook
+// fails to install.
+// ---------------------------------------------------------------------------
+
+/// Emergency stop key (fixed).
+pub const EMERGENCY_KEY: &str = "Ctrl+Shift+F12";
+
+/// The fixed emergency-stop binding, parsed once and cached:
+/// this runs on the hook thread for every key press, so it
+/// must not re-parse the string each time.
+pub fn emergency_binding() -> HotkeyBinding {
+    static BINDING: std::sync::OnceLock<HotkeyBinding> = std::sync::OnceLock::new();
+    *BINDING.get_or_init(|| HotkeyBinding::parse(EMERGENCY_KEY).expect("fixed binding parses"))
+}
+
+fn parse_trigger(lower: &str) -> Option<Trigger> {
+    if let Some(rest) = lower.strip_prefix("mouse") {
+        let n: u32 = rest.parse().ok()?;
+        return Some(Trigger::Mouse(match n {
+            1 => ClickButton::Left,
+            2 => ClickButton::Right,
+            3 => ClickButton::Middle,
+            4 => ClickButton::X1,
+            5 => ClickButton::X2,
+            _ => return None,
+        }));
+    }
+    // "x1"/"x2" also accepted for the side buttons.
+    match lower {
+        "x1" => return Some(Trigger::Mouse(ClickButton::X1)),
+        "x2" => return Some(Trigger::Mouse(ClickButton::X2)),
+        _ => {}
+    }
+    name_to_vk(lower).map(Trigger::Key)
+}
+
+/// The key-name table: (parse name, display name,
+/// VK). Both directions read THIS table, so every key here
+/// round-trips through parsing and display alike.
+static KEY_NAMES: &[(&str, &str, u32)] = &[
+    ("space", "Space", 0x20),
+    ("enter", "Enter", 0x0D),
+    ("escape", "Escape", 0x1B),
+    ("tab", "Tab", 0x09),
+    ("backspace", "Backspace", 0x08),
+    ("insert", "Insert", 0x2D),
+    ("delete", "Delete", 0x2E),
+    ("home", "Home", 0x24),
+    ("end", "End", 0x23),
+    ("pageup", "PageUp", 0x21),
+    ("pagedown", "PageDown", 0x22),
+    ("up", "Up", 0x26),
+    ("down", "Down", 0x28),
+    ("left", "Left", 0x25),
+    ("right", "Right", 0x27),
+    ("capslock", "CapsLock", 0x14),
+    ("numlock", "NumLock", 0x90),
+    ("scrolllock", "ScrollLock", 0x91),
+    ("pause", "Pause", 0x13),
+    ("printscreen", "PrintScreen", 0x2C),
+    ("multiply", "Multiply", 0x6A),
+    ("add", "Add", 0x6B),
+    ("subtract", "Subtract", 0x6D),
+    ("decimal", "Decimal", 0x6E),
+    ("divide", "Divide", 0x6F),
+    ("`", "`", 0xC0),
+    ("-", "-", 0xBD),
+    ("=", "=", 0xBB),
+    ("[", "[", 0xDB),
+    ("]", "]", 0xDD),
+    ("\\", "\\", 0xDC),
+    (";", ";", 0xBA),
+    ("'", "'", 0xDE),
+    (",", ",", 0xBC),
+    (".", ".", 0xBE),
+    ("/", "/", 0xBF),
+];
+
+/// Extra spellings the parser accepts (never display names).
+static KEY_ALIASES: &[(&str, u32)] = &[
+    ("return", 0x0D),
+    ("esc", 0x1B),
+    ("ins", 0x2D),
+    ("del", 0x2E),
+    ("pgup", 0x21),
+    ("pgdn", 0x22),
+    ("prtsc", 0x2C),
+    ("tilde", 0xC0),
+    ("minus", 0xBD),
+    ("equals", 0xBB),
+];
+
+/// Virtual-key code for a single key name (lowercase, no spaces).
+pub fn name_to_vk(name: &str) -> Option<u32> {
+    let n = name.trim();
+    // Round-trip for any VK that has no friendly name: `vk_to_name`
+    // stores it as "VK0x5D" and this parses it back, so a captured
+    // key outside the name table still works after a restart.
+    if let Some(hex) = n.strip_prefix("VK").or_else(|| n.strip_prefix("vk")) {
+        let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?;
+        return u32::from_str_radix(hex, 16).ok().filter(|&vk| vk <= 0xFF);
+    }
+    // F1..F24
+    if n.len() > 1 && n.starts_with('f') {
+        if let Ok(num) = n[1..].parse::<u32>() {
+            if (1..=24).contains(&num) {
+                return Some(0x70 + num - 1);
+            }
+        }
+    }
+    if n.len() == 1 {
+        let c = n.chars().next().unwrap();
+        if c.is_ascii_alphabetic() {
+            return Some(c.to_ascii_uppercase() as u32);
+        }
+        if c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+    }
+    if let Some(rest) = n.strip_prefix("num") {
+        if let Ok(d) = rest.parse::<u32>() {
+            if d <= 9 {
+                return Some(0x60 + d);
+            }
+        }
+    }
+    KEY_NAMES
+        .iter()
+        .find(|(name, _, _)| *name == n)
+        .map(|(_, _, vk)| *vk)
+        .or_else(|| {
+            KEY_ALIASES
+                .iter()
+                .find(|(name, _)| *name == n)
+                .map(|(_, vk)| *vk)
+        })
+}
+
+/// Key name for a virtual-key code.
+pub fn vk_to_name(vk: u32) -> String {
+    match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        _ => KEY_NAMES
+            .iter()
+            .find(|(_, _, v)| *v == vk)
+            .map(|(_, display, _)| display.to_string())
+            .unwrap_or_else(|| format!("VK{:#X}", vk)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows implementation: RegisterHotKey threads + mouse hook / poll thread.
+// ---------------------------------------------------------------------------
+
+/// Milliseconds since the app started (monotonic).
+pub fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// The hotkey's state, worked out from two independent sources:
+/// the low-level hook's latch, and Windows' live key table
+/// read every 2 ms by the trigger thread.
+///
+/// * Down when EITHER source says down. The hook usually reports a
+///   press first; the key table still works when the hook is slow,
+///   blocked, or was removed by Windows.
+/// * A latch the key table contradicts is a release the hook missed,
+///   but only once the table has shown this press down and then up
+///   for 150 ms in a row (right after a press the table lags the hook,
+///   and if the table never shows the button at all, the hook alone is
+///   trusted).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TriggerTracker {
+    pub down: bool,
+    async_seen: bool,
+    up_since: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackOut {
+    pub down: bool,
+    pub pressed: bool,
+    pub released: bool,
+    /// The hook latch is stale (missed release): clear it.
+    pub clear_latch: bool,
+}
+
+impl TriggerTracker {
+    /// Start tracking from the current state without reporting an edge
+    /// (a hotkey still held right after setting it is not a press).
+    pub fn starting(latch: bool, async_down: bool) -> Self {
+        Self {
+            down: latch || async_down,
+            async_seen: async_down,
+            up_since: 0,
+        }
+    }
+
+    pub fn update(&mut self, latch: bool, async_down: bool, now_ms: u64) -> TrackOut {
+        let now = now_ms.max(1);
+        let mut clear_latch = false;
+        let down = if async_down {
+            self.async_seen = true;
+            self.up_since = 0;
+            true
+        } else if latch {
+            if !self.async_seen {
+                // The table has not caught up yet (or never shows this
+                // button): the hook is the only witness.
+                true
+            } else {
+                if self.up_since == 0 {
+                    self.up_since = now;
+                }
+                if now.saturating_sub(self.up_since) >= 150 {
+                    clear_latch = true;
+                    false
+                } else {
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        if !down {
+            self.async_seen = false;
+            self.up_since = 0;
+        }
+        let out = TrackOut {
+            down,
+            pressed: down && !self.down,
+            released: !down && self.down,
+            clear_latch,
+        };
+        self.down = down;
+        out
+    }
+}
+
+// ---- Diagnostics (Settings > Input check, and the log) ----
+
+pub static MOUSE_HOOK_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static KEY_HOOK_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// monotonic_ms of the last hotkey press, 0 = none yet.
+pub static LAST_PRESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What the last hotkey press did (`PressOutcome as u8`).
+pub static LAST_PRESS_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Is the hotkey held right now (as the trigger thread sees it)?
+pub static TRIGGER_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PressOutcome {
+    None = 0,
+    Started = 1,
+    Stopped = 2,
+    WhileCapturing = 3,
+    Emergency = 4,
+    OverOwnWindow = 5,
+    InTextField = 6,
+    AlreadyRunning = 7,
+}
+
+impl PressOutcome {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Started,
+            2 => Self::Stopped,
+            3 => Self::WhileCapturing,
+            4 => Self::Emergency,
+            5 => Self::OverOwnWindow,
+            6 => Self::InTextField,
+            7 => Self::AlreadyRunning,
+            _ => Self::None,
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::None => "no press yet",
+            Self::Started => "started clicking",
+            Self::Stopped => "stopped clicking",
+            Self::WhileCapturing => "ignored, the app was waiting for a new key",
+            Self::Emergency => "ignored, emergency stop chord",
+            Self::OverOwnWindow => "ignored, Left click over Klick",
+            Self::InTextField => "ignored, typing in a Klick field",
+            Self::AlreadyRunning => "already clicking",
+        }
+    }
+}
+
+pub fn note_press(outcome: PressOutcome) {
+    LAST_PRESS_MS.store(monotonic_ms().max(1), std::sync::atomic::Ordering::Relaxed);
+    LAST_PRESS_OUTCOME.store(outcome as u8, std::sync::atomic::Ordering::Relaxed);
+    if !matches!(
+        outcome,
+        PressOutcome::Started | PressOutcome::Stopped | PressOutcome::AlreadyRunning
+    ) {
+        crate::diag::log(&format!("Klick: hotkey press {}", outcome.describe()));
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::Sleep;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+        MOD_NOREPEAT as WIN_MOD_NOREPEAT,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_XBUTTONDOWN, WM_XBUTTONUP,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SetTimer, HHOOK, SM_SWAPBUTTON, WM_TIMER,
+    };
+
+    /// The virtual key GetAsyncKeyState reads for a LOGICAL button.
+    /// GetAsyncKeyState reports physical buttons, so with the buttons
+    /// swapped (left-handed setting) logical Left is VK_RBUTTON.
+    fn physical_vk(b: ClickButton) -> i32 {
+        // SAFETY: Win32 FFI by value.
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        match (b, swapped) {
+            (ClickButton::Left, true) => 0x02,
+            (ClickButton::Right, true) => 0x01,
+            _ => mouse_button_vk(b),
+        }
+    }
+
+    /// Is the trigger physically held? The hook's latch is the
+    /// source of truth; when the trigger is not also the click target
+    /// (so our own injected events cannot touch its async state), the
+    /// live async state must agree too. A release the hook missed
+    /// (UAC prompt, secure desktop, a hook Windows timed out) then
+    /// still stops a Hold run within one check instead of clicking on.
+    pub fn trigger_held(
+        trigger: &crate::config::PressTarget,
+        target: &crate::config::PressTarget,
+    ) -> bool {
+        if trigger == target {
+            // Our own clicks pollute the key table: hook latch only.
+            return super::target_down(trigger);
+        }
+        // The trigger thread tracks it (hook + key table, every 2 ms).
+        // Right after a change it may still be on the previous hotkey
+        // for up to 50 ms; the hook latch covers that moment.
+        if TRACKED_TRIGGER.load(Ordering::Relaxed) == target_code(trigger) {
+            super::TRIGGER_DOWN.load(Ordering::Relaxed)
+        } else {
+            super::target_down(trigger)
+        }
+    }
+
+    static TRACKED_TRIGGER: AtomicU32 = AtomicU32::new(0);
+
+    /// The click target as a small code the hooks can read without a
+    /// lock: 1..=5 for a mouse button, 0x100 + vk for a key, 0 = none.
+    static TARGET_CODE: AtomicU32 = AtomicU32::new(0);
+
+    fn target_code(t: &crate::config::PressTarget) -> u32 {
+        match t {
+            crate::config::PressTarget::Mouse(b) => match b {
+                ClickButton::Left => 1,
+                ClickButton::Right => 2,
+                ClickButton::Middle => 3,
+                ClickButton::X1 => 4,
+                ClickButton::X2 => 5,
+            },
+            crate::config::PressTarget::Key { key } => 0x100 + *key,
+        }
+    }
+
+    /// Tell the hooks which button or key the clicker presses, so they
+    /// drop only that one's injected events (our own clicks) and accept
+    /// injected events of every other button. Mouse software (Logitech
+    /// G Hub, Razer Synapse) sends remapped side buttons as injected
+    /// input; dropping only the target's events keeps those remapped
+    /// buttons visible as a hotkey.
+    pub fn set_click_target(t: &crate::config::PressTarget) {
+        TARGET_CODE.store(target_code(t), Ordering::Relaxed);
+    }
+
+    fn is_our_injection(injected: bool, t: crate::config::PressTarget) -> bool {
+        injected && TARGET_CODE.load(Ordering::Relaxed) == target_code(&t)
+    }
+
+    fn key_down(vk: i32) -> bool {
+        // SAFETY: Win32 FFI call; the arguments are valid for this call.
+        unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+    }
+
+    // ---- emergency stop (RegisterHotKey thread) ----
+    //
+    // ONE thread, the textbook pattern: create the thread's
+    // message queue, RegisterHotKey with NO window (WM_HOTKEY is
+    // posted to the registering thread's queue), then block in
+    // GetMessageW. The binding never changes, so registration
+    // happens once; a failure (another app owns the chord) is
+    // retried every 2 s and reported in Settings. The trigger is
+    // NOT here — it can be a mouse button, so it rides the hooks
+    // (on_trigger_press below).
+
+    const ID_EMERGENCY: i32 = 2;
+
+    fn register(id: i32, b: &HotkeyBinding) -> bool {
+        let Trigger::Key(vk) = b.trigger else {
+            return false;
+        };
+        // SAFETY: Win32 FFI call; the arguments are valid for this call.
+        unsafe {
+            RegisterHotKey(
+                None,
+                id,
+                HOT_KEY_MODIFIERS(b.modifiers) | WIN_MOD_NOREPEAT,
+                vk,
+            )
+            .is_ok()
+        }
+    }
+
+    fn emergency_thread(shared: Arc<SharedState>) {
+        // SAFETY: Win32 FFI call; the arguments are valid for this call.
+        unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        }
+        let emergency = super::emergency_binding();
+        // Outer loop: a GetMessageW ERROR (-1) must not break
+        // the thread — the emergency stop would die silently for
+        // the rest of the session. It logs and falls back to
+        // re-registering. Only a real WM_QUIT (0) ends the thread.
+        'outer: loop {
+            loop {
+                if register(ID_EMERGENCY, &emergency) {
+                    *crate::state::lock_write(&shared.hotkey_conflict) = None;
+                    // The Settings warning may need to appear
+                    // or clear while the window sits idle.
+                    crate::state::wake_ui();
+                    break;
+                }
+                *crate::state::lock_write(&shared.hotkey_conflict) = Some(format!(
+                    "{} is used by another app — the emergency stop is off until it closes.",
+                    emergency.display()
+                ));
+                crate::state::wake_ui();
+                // SAFETY: Win32 FFI call; the arguments are valid for this call.
+                unsafe {
+                    Sleep(2000);
+                }
+            }
+            loop {
+                // SAFETY: Win32 FFI call; the arguments are valid for this call.
+                unsafe {
+                    let mut msg = MSG::default();
+                    // Raw value: >0 = message, 0 = WM_QUIT, -1 = error.
+                    let r = GetMessageW(&mut msg, None, 0, 0).0;
+                    if r == 0 {
+                        return;
+                    }
+                    if r < 0 {
+                        crate::diag::log(
+                            "Klick: emergency-stop message loop error; re-registering the hotkey",
+                        );
+                        // A message-loop error does NOT
+                        // unregister the hotkey — this thread may
+                        // still own ID_EMERGENCY, and re-registering
+                        // over a live registration can fail and
+                        // strand the thread in the retry loop (with
+                        // a false conflict warning) while the
+                        // existing registration keeps working.
+                        // Drop it first; the result is ignored
+                        // either way.
+                        // SAFETY: Win32 FFI call; the arguments are valid for this call.
+                        let _ = UnregisterHotKey(None, ID_EMERGENCY);
+                        continue 'outer;
+                    }
+                    if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == ID_EMERGENCY {
+                        shared.emergency_stop();
+                    }
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+
+    static HOOK_SHARED: std::sync::OnceLock<Arc<SharedState>> = std::sync::OnceLock::new();
+
+    /// A physical press of the TRIGGER (the trigger
+    /// is the button/key the USER works; the click target is what
+    /// the app presses — two different settings). Toggle mode: a
+    /// tap starts the run, the next tap stops it. Hold mode: the
+    /// press starts a run that lasts while the trigger stays held
+    /// (the engine watches the held state). Called from both
+    /// hooks and both poll fallbacks, physical presses only.
+    /// Queue a trigger press for the worker thread. The LL hook
+    /// callbacks must do as little as possible before
+    /// CallNextHookEx — real work inside the callback (lock
+    /// reads, start/stop, stats) delays the system hook chain
+    /// and risks Windows silently removing the hook
+    /// (LowLevelHooksTimeout). Hooks only RECORD (held state,
+    /// capture slot) and queue; the worker decides. The poll
+    /// fallbacks run on their own threads and may call
+    /// `on_trigger_press` directly.
+    /// Is this press the EMERGENCY CHORD itself?
+    /// The trigger fires under ANY held keys: no modifier gate
+    /// treats a press with Ctrl/Alt/Win/Shift held as a
+    /// non-trigger press, because the user often holds Shift
+    /// or Ctrl for the app they are using the clicker with. The
+    /// ONE press that must never double as a trigger press
+    /// is the emergency stop's own chord: if the trigger
+    /// were F12, Ctrl+Shift+F12 would stop the run via
+    /// RegisterHotKey AND start a new one via the hook in
+    /// the same instant. So: the pressed key is the
+    /// emergency key AND the held modifiers are EXACTLY the
+    /// chord's (RegisterHotKey itself fires only on the
+    /// exact combination) — that press is the emergency
+    /// stop, nothing else. Sampled at press time.
+    fn is_emergency_chord(pressed: crate::config::PressTarget) -> bool {
+        let crate::config::PressTarget::Key { key } = pressed else {
+            return false;
+        };
+        let b = super::emergency_binding();
+        let super::Trigger::Key(vk) = b.trigger else {
+            return false;
+        };
+        if key != vk {
+            return false;
+        }
+        // The modifiers are read from the OS
+        // async state, NOT the hook-maintained latches. The
+        // latches can be stale in both directions (a modifier
+        // keydown missed before the hooks installed reads as
+        // "not the chord" and the chord restarts a run; a
+        // missed keyup eats a plain press). The async table
+        // is trustworthy for exactly these keys: the app
+        // never injects a modifier (capture filters them
+        // out), so pollution from the app's own injected
+        // events does not apply to them.
+        let mut held = 0u32;
+        if [0x11, 0xA2, 0xA3].iter().any(|&k| key_down(k)) {
+            held |= super::MOD_CONTROL;
+        }
+        if [0x10, 0xA0, 0xA1].iter().any(|&k| key_down(k)) {
+            held |= super::MOD_SHIFT;
+        }
+        if [0x12, 0xA4, 0xA5].iter().any(|&k| key_down(k)) {
+            held |= super::MOD_ALT;
+        }
+        if [0x5B, 0x5C].iter().any(|&k| key_down(k)) {
+            held |= super::MOD_WIN;
+        }
+        held == b.modifiers
+    }
+
+    /// Does this window belong to this process?
+    fn is_own_window(hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // SAFETY: Win32 FFI with a window handle and a valid out-pointer.
+        unsafe {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let root = if root.0.is_null() { hwnd } else { root };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(root, Some(&mut pid));
+            pid == std::process::id()
+        }
+    }
+
+    /// Is the screen point over one of the app's own windows? With
+    /// a mouse-button trigger such as Left click, pressing START
+    /// would otherwise also be a trigger press: the hook would start
+    /// the run on the press and the button stop it on the release.
+    fn point_over_own_window(pt: Option<(i32, i32)>) -> bool {
+        let (x, y) = match pt {
+            Some(p) => p,
+            None => {
+                let mut p = POINT::default();
+                // SAFETY: Win32 FFI with a valid out-pointer.
+                if unsafe { GetCursorPos(&mut p) }.is_err() {
+                    return false;
+                }
+                (p.x, p.y)
+            }
+        };
+        // SAFETY: Win32 FFI by value.
+        let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+        is_own_window(hwnd)
+    }
+
+    fn own_window_focused() -> bool {
+        // SAFETY: Win32 FFI with no arguments.
+        is_own_window(unsafe { GetForegroundWindow() })
+    }
+
+    type TriggerMsg = (crate::config::PressTarget, bool, Option<(i32, i32)>);
+
+    fn queue_trigger_press(pressed: crate::config::PressTarget, pt: Option<(i32, i32)>) {
+        // The capture state is stamped HERE, at press time:
+        // sampling it when the worker PROCESSES the press would
+        // let a press made during a capture but processed after
+        // it disarmed fire as a normal trigger press.
+        // Swallowed at press time: the press answered a
+        // capture, or it IS the emergency chord. Everything
+        // else is a trigger press — under any held keys
+        // whatsoever.
+        let swallowed = super::capture_active() || is_emergency_chord(pressed);
+        static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<TriggerMsg>> =
+            std::sync::OnceLock::new();
+        let tx = QUEUE.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<TriggerMsg>();
+            if std::thread::Builder::new()
+                .name("klick-trigger".to_string())
+                .spawn(move || {
+                    while let Ok((pressed, swallowed, pt)) = rx.recv() {
+                        on_trigger_press(pressed, swallowed, pt, false);
+                    }
+                })
+                .is_err()
+            {
+                // A failed spawn leaves a dead trigger: log it
+                // so the failure is not silent.
+                crate::diag::log("Klick: failed to spawn the trigger worker thread");
+            }
+            tx
+        });
+        if tx.send((pressed, swallowed, pt)).is_err() {
+            // The worker is gone (its receiver dropped).
+            // Deciding INLINE here would run on the low-level
+            // hook thread — the very work the queue exists to
+            // keep off it — and that decision takes the
+            // transition mutex, so a stalled callback could get
+            // the system hooks removed by Windows. One dropped
+            // press is the safe direction; the loss is logged.
+            crate::diag::log("Klick: trigger worker unavailable - press dropped");
+        }
+    }
+
+    fn on_trigger_press(
+        pressed: crate::config::PressTarget,
+        swallowed: bool,
+        pt: Option<(i32, i32)>,
+        from_poll: bool,
+    ) {
+        let Some(shared) = HOOK_SHARED.get() else {
+            return;
+        };
+        let (mode, trigger, target) = {
+            let p = crate::state::lock_read(&shared.profile);
+            (p.click.mode, p.click.trigger, p.click.target)
+        };
+        if pressed != trigger {
+            return;
+        }
+        // ONE owner per setup: the trigger thread owns every
+        // hotkey that is not also the click target; the hook queue owns
+        // the rest. Two owners would start and stop the same run.
+        if from_poll != (trigger != target) {
+            return;
+        }
+        // A capture/Pick flow owned this press, or the press
+        // was the emergency chord (both stamped at press
+        // time by the caller). The capture half is checked
+        // again here: a press queued just before a
+        // capture armed (stamp false) but processed after
+        // it armed must not fire either — dropping is always
+        // the safe direction around a capture.
+        if swallowed || super::capture_active() {
+            super::note_press(if super::capture_active() {
+                super::PressOutcome::WhileCapturing
+            } else {
+                super::PressOutcome::Emergency
+            });
+            return;
+        }
+        // NO modifier gate: the trigger fires under any
+        // held keys — Shift, Ctrl, Alt, Win, in any
+        // combination. Treating every modified press as a
+        // chord would make the trigger dead in exactly the
+        // situations the app is used in (holding Shift/Ctrl
+        // for the target app). The emergency chord is the single
+        // exception, and it is stamped at press time, not
+        // gated here.
+        match pressed {
+            // A Left-click Toggle trigger would fire on every click on
+            // the app's own buttons (START would start, then stop the
+            // run). Holding a trigger over the app is fine in Hold
+            // mode, and any other button is never a UI click.
+            crate::config::PressTarget::Mouse(ClickButton::Left)
+                if mode == crate::config::ClickMode::Toggle && point_over_own_window(pt) =>
+            {
+                super::note_press(super::PressOutcome::OverOwnWindow);
+                return;
+            }
+            // A key typed into the app's own text field belongs to it.
+            crate::config::PressTarget::Key { .. }
+                if super::ui_text_focus() && own_window_focused() =>
+            {
+                super::note_press(super::PressOutcome::InTextField);
+                return;
+            }
+            _ => {}
+        }
+        // THE RUN LAW (state.rs) decides what a press does.
+        use super::PressOutcome as O;
+        let outcome = match crate::state::press_action(shared.is_running(), mode) {
+            crate::state::PressAction::Start => {
+                shared.start_by_trigger();
+                O::Started
+            }
+            crate::state::PressAction::StartHold => {
+                shared.start_hold();
+                O::Started
+            }
+            crate::state::PressAction::Stop => {
+                shared.stop(None);
+                O::Stopped
+            }
+            // Hold mode, but this run was started by the button or the
+            // tray (it never ends on a release): a press of the trigger
+            // stops it, instead of being ignored.
+            crate::state::PressAction::Ignore if !shared.is_hold_started() => {
+                shared.stop(None);
+                O::Stopped
+            }
+            crate::state::PressAction::Ignore => O::AlreadyRunning,
+        };
+        super::note_press(outcome);
+    }
+
+    // ---- low-level mouse hook: capture + held state ----
+    //
+    // The hook's job here: record PHYSICAL mouse
+    // presses so the Button card's Change button can capture the
+    // button the user really pressed. Injected events (including
+    // the clicker's own clicks) are dropped, so the app can never
+    // capture itself.
+
+    static BUTTON_CAPTURE: std::sync::OnceLock<std::sync::Mutex<Option<ClickButton>>> =
+        std::sync::OnceLock::new();
+
+    fn record_button_press(button: ClickButton) {
+        let slot = BUTTON_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(button);
+        }
+    }
+
+    /// Drain the last recorded physical mouse press, if any.
+    pub fn poll_button_capture() -> Option<ClickButton> {
+        let slot = BUTTON_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
+        slot.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Drop any press recorded before capture started (e.g. the
+    /// click on the "Change" button itself).
+    pub fn clear_button_capture() {
+        let _ = poll_button_capture();
+    }
+
+    // SAFETY: Windows calls this only with code == HC_ACTION
+    // and an lparam pointing at the hook struct; the body
+    // checks the code before dereferencing.
+
+    /// Event time (ms tick) of the last event each hook saw, injected
+    /// or physical. Compared with GetLastInputInfo by the watchdog.
+    static MOUSE_HOOK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static KEY_HOOK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Run a low-level hook's message loop with a watchdog.
+    ///
+    /// Windows silently removes a low-level hook whose callback is late
+    /// too often (LowLevelHooksTimeout), which would kill the
+    /// trigger, and Hold mode, for the rest of the session. The thread
+    /// runs above normal priority, and once a second it compares
+    /// the system's last-input time with the last event THIS hook
+    /// saw: system input this hook missed for 2 s means the hook
+    /// is gone, so it is installed again (at most every 5 s). A
+    /// hook whose own device is idle while the other device is
+    /// active is reinstalled on the same rule from time to time;
+    /// that is harmless, because the reinstall is instant and
+    /// the idle device is not in use at that moment. Returns
+    /// false when the hook could not be installed at all, and
+    /// also when the message loop itself fails, so the caller
+    /// falls back to polling either way.
+    fn run_hook_loop(
+        name: &str,
+        own_tick: &std::sync::atomic::AtomicU32,
+        install: impl Fn() -> Option<HHOOK>,
+    ) -> bool {
+        let Some(mut hhook) = install() else {
+            crate::diag::log(&format!("Klick: {name} hook failed; polling instead"));
+            return false;
+        };
+        // SAFETY: Win32 FFI calls with valid arguments.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            let _ = SetTimer(None, 0, 1000, None);
+        }
+        let mut last_reinstall = std::time::Instant::now();
+        let mut msg = MSG::default();
+        // SAFETY: Win32 FFI message loop with a valid MSG out-pointer.
+        unsafe {
+            let mut result = GetMessageW(&mut msg, None, 0, 0).0;
+            while result > 0 {
+                if msg.message == WM_TIMER {
+                    let mut lii = LASTINPUTINFO {
+                        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                        dwTime: 0,
+                    };
+                    if GetLastInputInfo(&mut lii).as_bool() {
+                        let seen = own_tick.load(std::sync::atomic::Ordering::Relaxed);
+                        let unseen = lii.dwTime.wrapping_sub(seen) as i32;
+                        if seen != 0
+                            && unseen > 2000
+                            && last_reinstall.elapsed() > std::time::Duration::from_secs(5)
+                        {
+                            if let Some(fresh) = install() {
+                                let _ = UnhookWindowsHookEx(hhook);
+                                hhook = fresh;
+                                crate::diag::log(&format!(
+                                    "Klick: {name} hook reinstalled (input went unseen)"
+                                ));
+                            }
+                            last_reinstall = std::time::Instant::now();
+                        }
+                    }
+                } else {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+                result = GetMessageW(&mut msg, None, 0, 0).0;
+            }
+            let _ = UnhookWindowsHookEx(hhook);
+            if result < 0 {
+                // GetMessageW failed: without the loop the hook
+                // is dead weight. Report the failure so the
+                // caller starts its polling fallback instead of
+                // running the rest of the session with no hook.
+                crate::diag::log(&format!(
+                    "Klick: {name} hook message loop failed; polling instead"
+                ));
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe extern "system" fn mouse_hook_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // HC_ACTION (0) only — HC_NOREMOVE previews repeat the press.
+        if code == 0 {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            MOUSE_HOOK_TICK.store(info.time, std::sync::atomic::Ordering::Relaxed);
+            super::MOUSE_HOOK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // LLMHF_INJECTED (0x1) / LLMHF_LOWER_IL_INJECTED (0x2).
+            let injected = info.flags & 0x3 != 0;
+            {
+                let msg = wparam.0 as u32;
+                let down_button = match msg {
+                    WM_LBUTTONDOWN => Some(ClickButton::Left),
+                    WM_RBUTTONDOWN => Some(ClickButton::Right),
+                    WM_MBUTTONDOWN => Some(ClickButton::Middle),
+                    WM_XBUTTONDOWN => xbutton_from_mouse_data(info.mouseData),
+                    _ => None,
+                };
+                let up_button = match msg {
+                    WM_LBUTTONUP => Some(ClickButton::Left),
+                    WM_RBUTTONUP => Some(ClickButton::Right),
+                    WM_MBUTTONUP => Some(ClickButton::Middle),
+                    WM_XBUTTONUP => xbutton_from_mouse_data(info.mouseData),
+                    _ => None,
+                };
+                let ours = |b: ClickButton| {
+                    is_our_injection(injected, crate::config::PressTarget::Mouse(b))
+                };
+                if let Some(button) = down_button.filter(|b| !ours(*b)) {
+                    super::set_held_mouse(button, true);
+                    record_button_press(button);
+                    queue_trigger_press(
+                        crate::config::PressTarget::Mouse(button),
+                        Some((info.pt.x, info.pt.y)),
+                    );
+                } else if let Some(button) = up_button.filter(|b| !ours(*b)) {
+                    super::set_held_mouse(button, false);
+                }
+            }
+        }
+        // SAFETY: Win32 FFI call; the arguments are valid for this call.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    /// XBUTTON1 (high word 1) / XBUTTON2 (high word 2) from
+    /// MSLLHOOKSTRUCT.mouseData; None for anything else.
+    fn xbutton_from_mouse_data(mouse_data: u32) -> Option<ClickButton> {
+        let which = (mouse_data >> 16) & 0xFFFF;
+        if which == 1 {
+            Some(ClickButton::X1)
+        } else if which == 2 {
+            Some(ClickButton::X2)
+        } else {
+            None
+        }
+    }
+
+    /// Mouse-hook thread, with a poll fallback if the hook cannot
+    /// be installed (capture only — rising edges).
+    fn mouse_thread() {
+        let install = || {
+            // SAFETY: Win32 FFI call; the arguments are valid for this call.
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok() }
+        };
+        if !run_hook_loop("mouse", &MOUSE_HOOK_TICK, install) {
+            let buttons = [
+                ClickButton::Left,
+                ClickButton::Right,
+                ClickButton::Middle,
+                ClickButton::X1,
+                ClickButton::X2,
+            ];
+            let mut prev: [bool; 5] = buttons.map(|b| key_down(physical_vk(b)));
+            loop {
+                for (i, b) in buttons.iter().enumerate() {
+                    let down = key_down(physical_vk(*b));
+                    super::set_held_mouse(*b, down);
+                    if down && !prev[i] {
+                        // Poll fallback only:
+                        // GetAsyncKeyState cannot tell the app's
+                        // own injected clicks from physical ones.
+                        // While a run is live, an edge on the
+                        // click TARGET is the clicker itself —
+                        // never a capture answer or a trigger (it
+                        // would toggle its own run off).
+                        let own_click = HOOK_SHARED.get().is_some_and(|shared| {
+                            shared.is_running()
+                                && crate::state::lock_read(&shared.profile).click.target
+                                    == crate::config::PressTarget::Mouse(*b)
+                        });
+                        if !own_click {
+                            record_button_press(*b);
+                            let t = crate::config::PressTarget::Mouse(*b);
+                            on_trigger_press(
+                                t,
+                                super::capture_active() || is_emergency_chord(t),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                    prev[i] = down;
+                }
+                // SAFETY: Win32 FFI call; the arguments are valid for this call.
+                unsafe { Sleep(2) };
+            }
+        }
+    }
+
+    // ---- low-level keyboard hook: held state + key capture ----
+
+    static KEY_CAPTURE: std::sync::OnceLock<std::sync::Mutex<Option<u32>>> =
+        std::sync::OnceLock::new();
+
+    fn record_key_press(vk: u32) {
+        // Pure modifiers are never a target by themselves.
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            return;
+        }
+        let slot = KEY_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(vk);
+        }
+    }
+
+    /// Drain the last recorded physical key press, if any.
+    pub fn poll_key_capture() -> Option<u32> {
+        let slot = KEY_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
+        slot.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Drop any press recorded before capture started.
+    pub fn clear_key_capture() {
+        let _ = poll_key_capture();
+    }
+
+    // SAFETY: Windows calls this only with code == HC_ACTION
+    // and an lparam pointing at the hook struct; the body
+    // checks the code before dereferencing.
+    unsafe extern "system" fn keyboard_hook_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code == 0 {
+            let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            KEY_HOOK_TICK.store(info.time, std::sync::atomic::Ordering::Relaxed);
+            super::KEY_HOOK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Injected (LLKHF_INJECTED 0x10, or the
+            // lower-integrity variant 0x02): drop — our own
+            // injected keys must never set held state or be
+            // captured. Both flags are checked here, as in
+            // the mouse hook.
+            let injected = info.flags.0 & 0x12 != 0;
+            if !is_our_injection(
+                injected,
+                crate::config::PressTarget::Key { key: info.vkCode },
+            ) {
+                let msg = wparam.0 as u32;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    // Rising edge only: holding a key makes the OS
+                    // repeat WM_KEYDOWN at the repeat rate, and
+                    // re-firing on every repeat would strobe a
+                    // held keyboard trigger's Toggle run
+                    // start/stop/start. (The poll fallbacks apply
+                    // the same filter.)
+                    let was_held = super::is_held_key(info.vkCode);
+                    super::set_held_key(info.vkCode, true);
+                    if !was_held {
+                        // Recorded on the rising edge ONLY:
+                        // auto-repeat must not refill the capture
+                        // slot on every repeat, or a key already
+                        // held when a capture armed would answer
+                        // it after the 300 ms guard with no fresh
+                        // press.
+                        record_key_press(info.vkCode);
+                        queue_trigger_press(
+                            crate::config::PressTarget::Key { key: info.vkCode },
+                            None,
+                        );
+                    }
+                } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                    super::set_held_key(info.vkCode, false);
+                }
+            }
+        }
+        // SAFETY: Win32 FFI call; the arguments are valid for this call.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    fn keyboard_hook_thread() {
+        let install = || {
+            // SAFETY: Win32 FFI call; the arguments are valid for this call.
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0).ok() }
+        };
+        if !run_hook_loop("keyboard", &KEY_HOOK_TICK, install) {
+            // Fallback: poll every VK (rising edge = press). Own
+            // injected keys are visible to this poll — a degraded
+            // path, used only when the hook cannot be installed.
+            let mut prev = [false; 256];
+            for (vk, slot) in prev.iter_mut().enumerate() {
+                *slot = key_down(vk as i32);
+            }
+            loop {
+                for vk in 0x08u32..=0xFE {
+                    let down = key_down(vk as i32);
+                    let i = vk as usize;
+                    super::set_held_key(vk, down);
+                    if down && !prev[i] {
+                        // The mouse fallback's own-click guard,
+                        // mirrored: this poll cannot
+                        // tell the app's own injected keys from
+                        // physical ones, so while a run is live
+                        // an edge on the click TARGET key is the
+                        // clicker itself. (Trade-off, same as
+                        // the mouse path: in fallback mode a
+                        // trigger that IS the target cannot stop
+                        // its own Toggle run — the hook path,
+                        // which filters injected events exactly,
+                        // has no such limit.)
+                        let own_click = HOOK_SHARED.get().is_some_and(|shared| {
+                            shared.is_running()
+                                && crate::state::lock_read(&shared.profile).click.target
+                                    == crate::config::PressTarget::Key { key: vk }
+                        });
+                        if !own_click {
+                            record_key_press(vk);
+                            let t = crate::config::PressTarget::Key { key: vk };
+                            on_trigger_press(
+                                t,
+                                super::capture_active() || is_emergency_chord(t),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                    prev[i] = down;
+                }
+                // SAFETY: Win32 FFI call; the arguments are valid for this call.
+                unsafe { Sleep(2) };
+            }
+        }
+    }
+
+    /// Held-state reconciliation. The hooks can miss an UP (UAC
+    /// prompt, secure-desktop switch, a hook Windows removed
+    /// for timing out), which would latch a button/key "held"
+    /// forever — a Hold run that never ends. Every 300 ms,
+    /// re-sync any latched input from GetAsyncKeyState — except
+    /// the current CLICK target: our own injected presses are
+    /// visible to GetAsyncKeyState, so only the target can be
+    /// polluted, and everything else can be trusted.
+    fn reconcile_thread(shared: Arc<SharedState>) {
+        let buttons = [
+            ClickButton::Left,
+            ClickButton::Right,
+            ClickButton::Middle,
+            ClickButton::X1,
+            ClickButton::X2,
+        ];
+        // The target's slow-clear: the target is skipped
+        // below because our own clicks pollute its async
+        // state — but that leaves ONE latch otherwise
+        // unrepairable: trigger == target, the hook misses
+        // the physical UP (UAC prompt, secure desktop), and
+        // the latch stays down forever, killing the trigger
+        // for every later press. Counting async-up ticks
+        // DURING runs does not work: the async table is
+        // cleared by our own injected ups mid-hold, so during
+        // a run the target's async state cannot prove
+        // anything — counting then could clear the latch
+        // under a user who is still holding and stop a
+        // legitimate Hold run. The repair therefore runs
+        // ONLY between runs: ~3 s (10 ticks) of async-up
+        // with no run live clears the latch. A run whose
+        // release was missed still ends at a limit or the
+        // emergency stop, and the latch heals before the
+        // next press. Any down reading, or a live run,
+        // resets the count.
+        let mut target_up_ticks = 0u32;
+        let mut up_ticks = [0u8; 5];
+        let mut key_up_ticks = [0u8; 256];
+        let mut counted_target: Option<crate::config::PressTarget> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The run gate below covers ONLY the target's
+            // slow-clear counting. It must not `continue` past
+            // the whole loop body, or it would also suspend
+            // the FAST latch repair (bottom of the loop) for
+            // the whole run — a trigger release swallowed
+            // mid-run (secure desktop, hook stall) would then
+            // never heal, and a Hold run would click on past
+            // its release. The fast loops skip the click
+            // target and are safe during runs; they run
+            // unconditionally.
+            let running = shared.is_running();
+            let target = crate::state::lock_read(&shared.profile).click.target;
+            set_click_target(&target);
+            if !running {
+                if counted_target != Some(target) {
+                    counted_target = Some(target);
+                    target_up_ticks = 0;
+                }
+                let mut target_clear = false;
+                match target {
+                    crate::config::PressTarget::Mouse(b) => {
+                        if super::is_held_mouse(b) && !key_down(physical_vk(b)) {
+                            target_up_ticks += 1;
+                            target_clear = target_up_ticks >= 10;
+                            if target_clear {
+                                super::set_held_mouse(b, false);
+                            }
+                        } else {
+                            target_up_ticks = 0;
+                        }
+                    }
+                    crate::config::PressTarget::Key { key } => {
+                        if super::is_held_key(key) && !key_down(key as i32) {
+                            target_up_ticks += 1;
+                            target_clear = target_up_ticks >= 10;
+                            if target_clear {
+                                super::set_held_key(key, false);
+                            }
+                        } else {
+                            target_up_ticks = 0;
+                        }
+                    }
+                }
+                if target_clear {
+                    target_up_ticks = 0;
+                }
+            } else {
+                target_up_ticks = 0;
+            }
+            // Two up readings in a row (300 ms apart): one reading can
+            // land between the hook seeing a press and Windows updating
+            // the async table, and must not cancel a fresh hold.
+            for (i, b) in buttons.into_iter().enumerate() {
+                if super::is_held_mouse(b)
+                    && target != crate::config::PressTarget::Mouse(b)
+                    && !key_down(physical_vk(b))
+                {
+                    up_ticks[i] += 1;
+                    if up_ticks[i] >= 2 {
+                        super::set_held_mouse(b, false);
+                        up_ticks[i] = 0;
+                    }
+                } else {
+                    up_ticks[i] = 0;
+                }
+            }
+            for vk in 0x08u32..=0xFE {
+                if super::is_held_key(vk)
+                    && target != (crate::config::PressTarget::Key { key: vk })
+                    && !key_down(vk as i32)
+                {
+                    key_up_ticks[vk as usize] += 1;
+                    if key_up_ticks[vk as usize] >= 2 {
+                        super::set_held_key(vk, false);
+                        key_up_ticks[vk as usize] = 0;
+                    }
+                } else {
+                    key_up_ticks[vk as usize] = 0;
+                }
+            }
+        }
+    }
+
+    /// Is this VK one a key capture may return? (Not a mouse button,
+    /// not a bare modifier.)
+    fn capturable_vk(vk: u32) -> bool {
+        (0x08..=0xFE).contains(&vk) && !matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+    }
+
+    /// Key capture straight from Windows' key table, independent of the
+    /// keyboard hook: returns the first key that went down since the
+    /// previous call (`prev` holds the last reading; seed it with
+    /// `seed_key_scan`). The UI polls this every frame while it listens
+    /// for a key, so a key press registers even if the hook is blocked
+    /// or slow.
+    pub fn poll_async_key_edge(prev: &mut [bool; 256]) -> Option<u32> {
+        let mut found = None;
+        for vk in 0x08u32..=0xFE {
+            let down = key_down(vk as i32);
+            let i = vk as usize;
+            if down && !prev[i] && found.is_none() && capturable_vk(vk) {
+                found = Some(vk);
+            }
+            prev[i] = down;
+        }
+        found
+    }
+
+    pub fn seed_key_scan(prev: &mut [bool; 256]) {
+        for vk in 0x08u32..=0xFE {
+            prev[vk as usize] = key_down(vk as i32);
+        }
+    }
+
+    /// THE hotkey reader for every hotkey that is not also the
+    /// click target. Every 2 ms it combines the hook latch with Windows'
+    /// key table (see `TriggerTracker`), publishes the held state for
+    /// Hold mode, and acts on each fresh press itself, off the hook
+    /// thread. A slow, blocked or removed hook cannot make the
+    /// hotkey miss a press or a release.
+    fn trigger_thread(shared: Arc<SharedState>) {
+        // SAFETY: Win32 FFI calls with valid arguments.
+        unsafe {
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+            let _ = SetThreadPriority(
+                GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+            );
+        }
+        let mut current: Option<(crate::config::PressTarget, crate::config::PressTarget)> = None;
+        let mut tracker = super::TriggerTracker::default();
+        let mut tick = 0u32;
+        let mut cached = {
+            let p = crate::state::lock_read(&shared.profile);
+            (p.click.trigger, p.click.target)
+        };
+        loop {
+            // SAFETY: Win32 FFI call; no arguments.
+            unsafe { Sleep(2) };
+            tick = tick.wrapping_add(1);
+            if tick.is_multiple_of(25) {
+                let p = crate::state::lock_read(&shared.profile);
+                cached = (p.click.trigger, p.click.target);
+            }
+            let (trigger, target) = cached;
+            let vk = match trigger {
+                crate::config::PressTarget::Mouse(b) => physical_vk(b),
+                crate::config::PressTarget::Key { key } => key as i32,
+            };
+            let latch = super::target_down(&trigger);
+            if current != Some(cached) {
+                current = Some(cached);
+                tracker = super::TriggerTracker::starting(latch, trigger != target && key_down(vk));
+                TRACKED_TRIGGER.store(
+                    if trigger == target {
+                        0
+                    } else {
+                        target_code(&trigger)
+                    },
+                    Ordering::Relaxed,
+                );
+                super::TRIGGER_DOWN.store(tracker.down, Ordering::Relaxed);
+                continue;
+            }
+            if trigger == target {
+                // The hook queue owns this setup; mirror the latch for
+                // the Input check only.
+                super::TRIGGER_DOWN.store(latch, Ordering::Relaxed);
+                continue;
+            }
+            let out = tracker.update(latch, key_down(vk), super::monotonic_ms());
+            if out.clear_latch {
+                match trigger {
+                    crate::config::PressTarget::Mouse(b) => super::set_held_mouse(b, false),
+                    crate::config::PressTarget::Key { key } => super::set_held_key(key, false),
+                }
+                crate::diag::log("Klick: hotkey release missed by the hook; repaired");
+            }
+            super::TRIGGER_DOWN.store(out.down, Ordering::Relaxed);
+            if out.pressed {
+                on_trigger_press(
+                    trigger,
+                    super::capture_active() || is_emergency_chord(trigger),
+                    None,
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Spawn the hotkey threads (keyboard + mouse capture).
+    pub fn spawn_hotkeys(shared: Arc<SharedState>) {
+        // Publish the shared state BEFORE any hook thread exists:
+        // the keyboard hook can fire on the very first press after
+        // installation, and on_trigger_press must already see it.
+        let _ = HOOK_SHARED.set(shared.clone());
+        set_click_target(&crate::state::lock_read(&shared.profile).click.target);
+        // A failed spawn must not kill the app before its window
+        // exists: log it and run with the remaining path.
+        fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
+            if std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(f)
+                .is_err()
+            {
+                crate::diag::log(&format!("Klick: failed to spawn thread {name}"));
+            }
+        }
+        let reconcile_shared = shared.clone();
+        spawn_named("klick-reconcile", move || {
+            reconcile_thread(reconcile_shared)
+        });
+        let trigger_shared = shared.clone();
+        spawn_named("klick-trigger-reader", move || {
+            trigger_thread(trigger_shared)
+        });
+        spawn_named("klick-emergency", move || emergency_thread(shared));
+        spawn_named("klick-mousehook", mouse_thread);
+        spawn_named("klick-keyhook", keyboard_hook_thread);
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+
+    pub fn spawn_hotkeys(_shared: Arc<SharedState>) {}
+    pub fn set_click_target(_t: &crate::config::PressTarget) {}
+    pub fn poll_async_key_edge(_prev: &mut [bool; 256]) -> Option<u32> {
+        None
+    }
+    pub fn seed_key_scan(_prev: &mut [bool; 256]) {}
+    pub fn trigger_held(
+        trigger: &crate::config::PressTarget,
+        _target: &crate::config::PressTarget,
+    ) -> bool {
+        super::target_down(trigger)
+    }
+    pub fn poll_button_capture() -> Option<ClickButton> {
+        None
+    }
+    pub fn clear_button_capture() {}
+    pub fn poll_key_capture() -> Option<u32> {
+        None
+    }
+    pub fn clear_key_capture() {}
+}
+
+pub use imp::{
+    clear_button_capture, clear_key_capture, poll_async_key_edge, poll_button_capture,
+    poll_key_capture, seed_key_scan, set_click_target, spawn_hotkeys, trigger_held,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_names_round_trip_both_directions() {
+        // The unified table's whole point: every named key
+        // parses back from its parse name AND displays back
+        // from its VK — plus every alias resolves.
+        for (parse, display, vk) in KEY_NAMES {
+            assert_eq!(name_to_vk(parse), Some(*vk), "parse {parse}");
+            assert_eq!(vk_to_name(*vk), *display, "display {display}");
+        }
+        for (alias, vk) in KEY_ALIASES {
+            assert_eq!(name_to_vk(alias), Some(*vk), "alias {alias}");
+        }
+    }
+
+    #[test]
+    fn parse_and_format_round_trip() {
+        for s in [
+            "F9",
+            "F24",
+            "Ctrl+Shift+F12",
+            "Alt+X",
+            "Ctrl+Alt+Delete",
+            "Space",
+            "Mouse5",
+            "Mouse4",
+            "Ctrl+Mouse5",
+            "Shift+Mouse4",
+            "Mouse 5",
+            "Ctrl + Mouse 4",
+        ] {
+            let b = HotkeyBinding::parse(s).unwrap_or_else(|| panic!("parse {s}"));
+            // format() is the canonical storage form; parsing it again must
+            // give the same binding.
+            let stored = b.format();
+            let back = HotkeyBinding::parse(&stored).unwrap();
+            assert_eq!(b, back, "round trip {s} -> {stored}");
+        }
+    }
+
+    #[test]
+    fn canonical_storage_forms() {
+        assert_eq!(HotkeyBinding::parse("Mouse5").unwrap().format(), "Mouse5");
+        assert_eq!(HotkeyBinding::parse("Mouse 5").unwrap().format(), "Mouse5");
+        assert_eq!(
+            HotkeyBinding::parse("Ctrl+Shift+F12").unwrap().format(),
+            "Ctrl+Shift+F12"
+        );
+        assert_eq!(
+            HotkeyBinding::parse("Ctrl+Mouse5").unwrap().format(),
+            "Ctrl+Mouse5"
+        );
+    }
+
+    #[test]
+    fn plain_words_display() {
+        assert_eq!(HotkeyBinding::parse("Mouse5").unwrap().display(), "Mouse 5");
+        assert_eq!(
+            HotkeyBinding::parse("Ctrl+Mouse4").unwrap().display(),
+            "Ctrl + Mouse 4"
+        );
+        assert_eq!(HotkeyBinding::parse("F9").unwrap().display(), "F9");
+        assert_eq!(
+            HotkeyBinding::parse("Ctrl+Shift+F12").unwrap().display(),
+            "Ctrl + Shift + F12"
+        );
+    }
+
+    #[test]
+    fn parse_invalid() {
+        assert!(HotkeyBinding::parse("").is_none());
+        assert!(HotkeyBinding::parse("Ctrl").is_none());
+        assert!(HotkeyBinding::parse("F9+F7").is_none());
+        assert!(HotkeyBinding::parse("NotAKey").is_none());
+        assert!(HotkeyBinding::parse("Mouse6").is_none());
+        assert!(HotkeyBinding::parse("Mouse5+Mouse4").is_none());
+        // Malformed segment placement is rejected, not silently
+        // normalised into a different binding on the next save.
+        assert!(HotkeyBinding::parse("F9+").is_none());
+        assert!(HotkeyBinding::parse("++F9").is_none());
+        assert!(HotkeyBinding::parse("Ctrl++F9").is_none());
+        assert!(HotkeyBinding::parse("F9+Ctrl").is_none());
+    }
+
+    #[test]
+    fn button_capture_slot_starts_empty() {
+        // Draining with no press recorded returns None (and clearing
+        // is safe to call twice). The physical-press path is Windows-only.
+        clear_button_capture();
+        assert_eq!(poll_button_capture(), None);
+    }
+
+    #[test]
+    fn unnamed_vk_round_trips_through_storage_form() {
+        // A captured key outside the friendly-name table must survive
+        // a restart: format() stores it as "VK0x5D" and parse() must
+        // read that back instead of dropping the binding.
+        let b = HotkeyBinding::key(0, 0x5D);
+        assert_eq!(b.format(), "VK0x5D");
+        assert_eq!(HotkeyBinding::parse(&b.format()), Some(b));
+        // Out-of-range values are still rejected (no silent garbage).
+        assert_eq!(name_to_vk("VK0x100"), None);
+    }
+
+    #[test]
+    fn mouse_button_vks() {
+        assert_eq!(mouse_button_vk(ClickButton::X1), 0x05);
+        assert_eq!(mouse_button_vk(ClickButton::X2), 0x06);
+        assert_eq!(mouse_button_vk(ClickButton::Left), 0x01);
+    }
+
+    #[test]
+    fn emergency_binding_is_ctrl_shift_f12() {
+        // The only fixed key — the trigger is the user's own
+        // choice (config), the emergency stop is not.
+        assert_eq!(EMERGENCY_KEY, "Ctrl+Shift+F12");
+        assert_eq!(emergency_binding().display(), "Ctrl + Shift + F12");
+    }
+
+    #[test]
+    fn tracker_press_is_seen_from_either_source() {
+        // Hook first (the usual order).
+        let mut t = TriggerTracker::default();
+        let o = t.update(true, false, 10);
+        assert!(o.down && o.pressed);
+        assert!(!t.update(true, true, 12).pressed);
+        // Key table only (the hook missed it).
+        let mut t = TriggerTracker::default();
+        let o = t.update(false, true, 10);
+        assert!(o.down && o.pressed);
+    }
+
+    #[test]
+    fn tracker_survives_the_table_lag_after_a_press() {
+        let mut t = TriggerTracker::default();
+        assert!(t.update(true, false, 1000).down);
+        // The table never caught up: trust the hook.
+        assert!(t.update(true, false, 5000).down);
+        assert!(t.update(true, true, 5001).down);
+        let o = t.update(false, false, 6000);
+        assert!(!o.down && o.released && !o.clear_latch);
+    }
+
+    #[test]
+    fn tracker_repairs_a_missed_release_after_150_ms() {
+        let mut t = TriggerTracker::default();
+        t.update(true, true, 100);
+        assert!(t.update(true, false, 200).down);
+        assert!(t.update(true, false, 349).down);
+        let o = t.update(true, false, 350);
+        assert!(!o.down && o.released && o.clear_latch);
+        // The next press starts clean.
+        let o = t.update(true, false, 9000);
+        assert!(o.down && o.pressed);
+        assert!(t.update(true, false, 9500).down);
+    }
+
+    #[test]
+    fn tracker_starting_reports_no_edge_for_a_held_key() {
+        let mut t = TriggerTracker::starting(true, true);
+        let o = t.update(true, true, 50);
+        assert!(o.down && !o.pressed);
+        let o = t.update(false, false, 60);
+        assert!(o.released);
+    }
+
+    #[test]
+    fn press_outcomes_round_trip() {
+        for o in [
+            PressOutcome::None,
+            PressOutcome::Started,
+            PressOutcome::Stopped,
+            PressOutcome::WhileCapturing,
+            PressOutcome::Emergency,
+            PressOutcome::OverOwnWindow,
+            PressOutcome::InTextField,
+            PressOutcome::AlreadyRunning,
+        ] {
+            assert_eq!(PressOutcome::from_u8(o as u8), o);
+        }
+    }
+
+    #[test]
+    fn engine_stamp_is_zero() {
+        // The stamp is zero — the value physical input carries — so
+        // raw-input games and anti-cheat filters treat injected events
+        // the same as the user's own mouse.
+        assert_eq!(INJECT_STAMP, 0);
+    }
+}

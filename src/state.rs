@@ -1,0 +1,418 @@
+//! Shared state between the UI thread, the click engine and the input
+//! threads. Every cross-thread transition goes through here, so there is
+//! exactly one state machine for Start/Stop.
+
+use crate::config::{ClickMode, ConfigFile, Profile};
+use crate::stats::Stats;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Poison-tolerant lock helpers: a panic elsewhere must never cascade
+/// into the hook callbacks (unwinding across FFI aborts the process).
+pub fn lock_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn lock_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn lock_mutex<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// UI wake hook: an egui repaint request registered once at startup.
+/// A run started from the hotkey while the window sits idle needs
+/// it, or the UI shows stale status until the next input event.
+static WAKE: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+pub fn set_wake(f: impl Fn() + Send + Sync + 'static) {
+    *lock_mutex(&WAKE) = Some(std::sync::Arc::new(f));
+}
+
+pub fn wake_ui() {
+    let f = lock_mutex(&WAKE).clone();
+    if let Some(f) = f {
+        f();
+    }
+}
+
+pub struct SharedState {
+    /// The whole config file.
+    pub config: RwLock<ConfigFile>,
+    /// The live profile the engine reads.
+    pub profile: RwLock<Profile>,
+    pub running: AtomicBool,
+    /// This run was started by holding the trigger.
+    pub hold_started: AtomicBool,
+    /// Mode the live run started in (0 = Toggle, 1 = Hold).
+    pub start_mode: AtomicU8,
+    /// Emergency stop latch (sticky until the next deliberate start).
+    pub emergency: AtomicBool,
+    /// Set when the engine stops itself (limit, corner stop).
+    pub auto_stop_reason: RwLock<Option<String>>,
+    /// A real quit was requested; no close path may be swallowed.
+    pub exit_requested: AtomicBool,
+    /// Emergency-hotkey registration failure (another app owns it).
+    pub hotkey_conflict: RwLock<Option<String>>,
+    /// SendInput calls that inserted fewer events than requested.
+    pub send_failures: AtomicU64,
+    /// The app in front runs as administrator and we don't: Windows
+    /// drops our clicks (set by the engine while running).
+    pub admin_blocked: AtomicBool,
+    /// Settings changed; the UI saves them.
+    pub dirty: AtomicBool,
+    /// Bumped on every profile write-back; the engine re-reads only then.
+    pub profile_version: AtomicU64,
+    /// Run signal the engine parks on while idle.
+    pub run_signal: (Mutex<bool>, Condvar),
+    pub play_sounds: AtomicBool,
+    pub safety_corner_stop: AtomicBool,
+    pub stats: Mutex<Stats>,
+    /// Serialises every run-state transition.
+    transition: Mutex<()>,
+}
+
+impl SharedState {
+    pub fn new(cfg: ConfigFile) -> Self {
+        let profile = cfg.active_profile();
+        let play_sounds = cfg.app.play_sounds;
+        let safety_corner_stop = cfg.app.safety_corner_stop;
+        Self {
+            config: RwLock::new(cfg),
+            profile: RwLock::new(profile),
+            running: AtomicBool::new(false),
+            hold_started: AtomicBool::new(false),
+            start_mode: AtomicU8::new(0),
+            emergency: AtomicBool::new(false),
+            exit_requested: AtomicBool::new(false),
+            auto_stop_reason: RwLock::new(None),
+            hotkey_conflict: RwLock::new(None),
+            send_failures: AtomicU64::new(0),
+            admin_blocked: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            profile_version: AtomicU64::new(0),
+            run_signal: (Mutex::new(false), Condvar::new()),
+            play_sounds: AtomicBool::new(play_sounds),
+            safety_corner_stop: AtomicBool::new(safety_corner_stop),
+            stats: Mutex::new(Stats::default()),
+            transition: Mutex::new(()),
+        }
+    }
+
+    fn begin(&self, by_hold: bool) {
+        let started = {
+            let _transition = lock_mutex(&self.transition);
+            if self.exit_requested() || self.is_running() {
+                false
+            } else {
+                self.hold_started.store(by_hold, Ordering::SeqCst);
+                // Fresh run, fresh warnings.
+                self.admin_blocked.store(false, Ordering::SeqCst);
+                self.send_failures.store(0, Ordering::SeqCst);
+                let mode_now = lock_read(&self.profile).click.mode;
+                self.start_mode.store(
+                    match mode_now {
+                        ClickMode::Toggle => 0,
+                        ClickMode::Hold => 1,
+                    },
+                    Ordering::SeqCst,
+                );
+                self.emergency.store(false, Ordering::SeqCst);
+                *lock_write(&self.auto_stop_reason) = None;
+                lock_mutex(&self.stats).begin_run();
+                self.running.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &self.run_signal;
+                *lock_mutex(lock) = true;
+                cvar.notify_all();
+                true
+            }
+        };
+        // The wake callback runs only after the transition lock
+        // is dropped: it is foreign code (a UI repaint hook
+        // today, anything tomorrow) and must never run under a
+        // lock it could re-enter.
+        if started {
+            wake_ui();
+        }
+    }
+
+    /// Park until `begin` signals a run.
+    pub fn wait_for_run(&self) {
+        let (lock, cvar) = &self.run_signal;
+        let mut signalled = lock_mutex(lock);
+        if *signalled {
+            *signalled = false;
+            return;
+        }
+        let (guard, _) = cvar
+            .wait_timeout(signalled, std::time::Duration::from_millis(500))
+            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = guard;
+        *guard = false;
+    }
+
+    /// Start from the START button or the tray menu.
+    pub fn start(&self) {
+        self.begin(false);
+    }
+
+    /// Start from a tap of the hotkey (Toggle mode).
+    pub fn start_by_trigger(&self) {
+        self.begin(false);
+    }
+
+    pub fn start_hold(&self) {
+        self.begin(true);
+    }
+
+    pub fn is_hold_started(&self) -> bool {
+        self.hold_started.load(Ordering::SeqCst)
+    }
+
+    pub fn start_mode(&self) -> ClickMode {
+        match self.start_mode.load(Ordering::SeqCst) {
+            1 => ClickMode::Hold,
+            _ => ClickMode::Toggle,
+        }
+    }
+
+    pub fn stop(&self, reason: Option<&str>) {
+        let flipped = {
+            let _transition = lock_mutex(&self.transition);
+            self.stop_locked(reason)
+        };
+        if flipped {
+            wake_ui();
+        }
+    }
+
+    /// Stop the run if one is live. Returns true when a run
+    /// actually flipped (the caller wakes the UI after dropping
+    /// the transition lock).
+    fn stop_locked(&self, reason: Option<&str>) -> bool {
+        if !self.running.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(r) = reason {
+            *lock_write(&self.auto_stop_reason) = Some(r.to_string());
+        }
+        lock_mutex(&self.stats).end_run();
+        true
+    }
+
+    pub fn emergency_stop(&self) {
+        {
+            let _transition = lock_mutex(&self.transition);
+            self.emergency.store(true, Ordering::SeqCst);
+            self.stop_locked(Some("Emergency stop"));
+        }
+        wake_ui();
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn request_exit(&self) {
+        let flipped = {
+            let _transition = lock_mutex(&self.transition);
+            self.exit_requested.store(true, Ordering::SeqCst);
+            self.stop_locked(Some("Application exiting"))
+        };
+        if flipped {
+            wake_ui();
+        }
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
+    }
+
+    /// Copy the live profile into the config file (before saving).
+    pub fn sync_profile_to_config(&self) {
+        let profile = lock_read(&self.profile).clone();
+        let mut cfg = lock_write(&self.config);
+        cfg.setup = profile;
+        cfg.setup.clamp();
+    }
+
+    pub fn bump_profile_version(&self) {
+        self.profile_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn profile_version(&self) -> u64 {
+        self.profile_version.load(Ordering::SeqCst)
+    }
+}
+
+pub fn should_hide_on_close(exit_requested: bool, minimize_to_tray: bool) -> bool {
+    !exit_requested && minimize_to_tray
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    Allow,
+    CancelAndHide,
+}
+
+pub fn close_decision(exit_requested: bool, minimize_to_tray: bool) -> CloseDecision {
+    if should_hide_on_close(exit_requested, minimize_to_tray) {
+        CloseDecision::CancelAndHide
+    } else {
+        CloseDecision::Allow
+    }
+}
+
+// ================= THE RUN LAW =================
+// Every start/stop decision is one of these two pure functions.
+//
+// hold_release_stop(mode_now, start_mode, hold_started, trigger_down):
+//   1. Toggle                          -> false
+//   2. Hold + trigger held             -> false
+//   3. Hold + trigger up, normal start -> true
+//   4. EXEMPT: Hold run started without the trigger (UI/tray) -> false
+//
+// press_action(running, mode_now) — a fresh trigger press:
+//   not running + Toggle -> Start
+//   not running + Hold   -> StartHold
+//   running     + Toggle -> Stop
+//   running     + Hold   -> Ignore (the release stops it)
+
+pub fn hold_release_stop(
+    mode_now: ClickMode,
+    start_mode: ClickMode,
+    hold_started: bool,
+    trigger_down: bool,
+) -> bool {
+    if mode_now != ClickMode::Hold || trigger_down {
+        return false;
+    }
+    !(start_mode == ClickMode::Hold && !hold_started)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressAction {
+    Start,
+    StartHold,
+    Stop,
+    Ignore,
+}
+
+pub fn press_action(running: bool, mode_now: ClickMode) -> PressAction {
+    match (running, mode_now) {
+        (false, ClickMode::Toggle) => PressAction::Start,
+        (false, ClickMode::Hold) => PressAction::StartHold,
+        (true, ClickMode::Toggle) => PressAction::Stop,
+        (true, ClickMode::Hold) => PressAction::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exiting_stops_a_live_run_and_rejects_restarts() {
+        let shared = SharedState::new(ConfigFile::default());
+        shared.start();
+        shared.request_exit();
+        shared.start();
+        assert!(!shared.is_running());
+        assert!(lock_mutex(&shared.stats).run_started.is_none());
+    }
+
+    #[test]
+    fn hold_run_flag_matches_how_it_started() {
+        // A Hold-mode run started from the UI is a normal run
+        // (it must not stop instantly); only the hotkey-held
+        // start is tied to the key being down.
+        let s = SharedState::new(ConfigFile::default());
+        s.start();
+        assert!(!s.is_hold_started());
+        s.stop(None);
+        s.start_hold();
+        assert!(s.is_hold_started());
+        s.stop(None);
+        s.start();
+        assert!(
+            !s.is_hold_started(),
+            "a manual start must clear the hold latch"
+        );
+    }
+
+    #[test]
+    fn start_mode_is_snapshotted_at_begin() {
+        let s = SharedState::new(ConfigFile::default());
+        // Default profile is Toggle.
+        s.start();
+        assert_eq!(s.start_mode(), ClickMode::Toggle);
+        s.stop(None);
+        // Flip the profile to Hold: the next start snapshots it.
+        lock_write(&s.profile).click.mode = ClickMode::Hold;
+        s.start_hold();
+        assert_eq!(s.start_mode(), ClickMode::Hold);
+        s.stop(None);
+    }
+
+    #[test]
+    fn tray_exit_is_never_swallowed() {
+        // Exit is requested while minimize-to-tray is on — the
+        // close handler must let the close through, never hide.
+        let s = SharedState::new(ConfigFile::default());
+        s.request_exit();
+        assert_eq!(
+            close_decision(s.exit_requested(), true),
+            CloseDecision::Allow,
+            "tray Exit with minimize-to-tray on must quit, not hide"
+        );
+    }
+
+    #[test]
+    fn concurrent_transitions_stay_consistent() {
+        let shared = std::sync::Arc::new(SharedState::new(ConfigFile::default()));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let shared = shared.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        shared.start();
+                        shared.stop(Some("race test"));
+                    }
+                });
+            }
+        });
+        shared.stop(None);
+        assert!(!shared.is_running());
+        assert!(lock_mutex(&shared.stats).run_started.is_none());
+    }
+
+    #[test]
+    fn run_law_tables() {
+        use super::{hold_release_stop, press_action, ClickMode::*, PressAction::*};
+        for start in [Toggle, Hold] {
+            for hs in [false, true] {
+                assert!(!hold_release_stop(Toggle, start, hs, false));
+                assert!(!hold_release_stop(Toggle, start, hs, true));
+                assert!(!hold_release_stop(Hold, start, hs, true));
+            }
+        }
+        assert!(hold_release_stop(Hold, Toggle, false, false));
+        assert!(hold_release_stop(Hold, Toggle, true, false));
+        assert!(hold_release_stop(Hold, Hold, true, false));
+        assert!(!hold_release_stop(Hold, Hold, false, false));
+
+        assert_eq!(press_action(false, Toggle), Start);
+        assert_eq!(press_action(false, Hold), StartHold);
+        assert_eq!(press_action(true, Toggle), Stop);
+        assert_eq!(press_action(true, Hold), Ignore);
+    }
+
+    #[test]
+    fn close_decisions() {
+        assert_eq!(close_decision(false, true), CloseDecision::CancelAndHide);
+        assert_eq!(close_decision(false, false), CloseDecision::Allow);
+        assert_eq!(close_decision(true, true), CloseDecision::Allow);
+        assert_eq!(close_decision(true, false), CloseDecision::Allow);
+    }
+}

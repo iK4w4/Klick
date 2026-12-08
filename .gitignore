@@ -1,0 +1,20 @@
+# Build output
+/target
+/dist/
+
+# The app's own runtime files (never commit these)
+*.toml
+*.toml.bak
+*.log
+*.toml.tmp
+*.toml.bak.tmp
+klick.log
+
+# Keep the manifest
+!Cargo.toml
+
+# Editor / OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
