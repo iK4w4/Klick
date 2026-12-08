@@ -12,13 +12,9 @@ A precise, minimal auto clicker for Windows 10/11. Single portable exe, no insta
 
 ![Clicker tab, dark theme](screenshots/clicker_dark.png)
 
-![Clicker tab while running](screenshots/clicker_running.png)
-
 ![Advanced tab](screenshots/advanced.png)
 
 ![Settings tab](screenshots/settings.png)
-
-![Clicker tab, light theme](screenshots/clicker_light.png)
 
 ## What it does
 
