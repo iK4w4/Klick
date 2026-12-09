@@ -738,7 +738,15 @@ mod imp {
                         }
                         if burst > 0 && burst_count >= burst {
                             burst_count = 0;
-                            if profile.random.burst_pause_ms > 0.0 {
+                            // A run that just reached its click
+                            // limit stops at the top of the loop
+                            // instead of resting first: resting
+                            // would keep it "running" for the
+                            // whole pause after its last allowed
+                            // click.
+                            let limit_hit =
+                                profile.repeat.limit_clicks && run_clicks >= profile.repeat.count;
+                            if profile.random.burst_pause_ms > 0.0 && !limit_hit {
                                 // Rest = the burst pause, measured from
                                 // when the next click would have been due.
                                 let due =

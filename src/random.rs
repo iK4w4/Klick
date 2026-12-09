@@ -124,13 +124,23 @@ pub fn sample_hold_ms<R: Rng + ?Sized>(mean_ms: f64, jitter_ms: f64, rng: &mut R
     let Ok(d) = LogNormal::new(mu, sigma2.sqrt()) else {
         return mean_ms.clamp(1.0, 500.0);
     };
-    for _ in 0..16 {
-        let v = d.sample(rng);
+    // Resample until a draw lands in range. At the widest
+    // corner (mean 1 ms, jitter 100 ms) the log-normal puts
+    // ~94% of its mass below 1 ms, so a small fixed try count
+    // falls through far too often — and falling through to
+    // the clamped mean piles those presses onto exactly the
+    // mean, the spike this sampler exists to avoid. The cap
+    // is a formality: the expected draw count is small even
+    // at the corner, and the clamped last draw below is
+    // practically unreachable.
+    let mut v = d.sample(rng);
+    for _ in 0..10_000 {
         if (1.0..=500.0).contains(&v) {
             return v;
         }
+        v = d.sample(rng);
     }
-    mean_ms.clamp(1.0, 500.0)
+    v.clamp(1.0, 500.0)
 }
 
 /// Sample a random pause length (ms) around `base_ms`, ±25% uniform.
@@ -259,6 +269,28 @@ mod tests {
             (6.0..=10.0).contains(&mean),
             "realized mean {mean} drifted off 8"
         );
+    }
+
+    #[test]
+    fn hold_sampler_extreme_corner_does_not_pile_up_on_the_mean() {
+        // Press 1 ms, Varies by 100 ms — the widest corner
+        // the config allows. The log-normal puts ~94% of its
+        // mass below 1 ms, so a short resample loop falls
+        // through to the clamped mean on ~a third of presses
+        // and piles them onto exactly 1.0 ms. The resample
+        // must keep going until a draw lands in range: no
+        // press may come out at exactly the mean by fallback.
+        let mut rng = StdRng::seed_from_u64(7);
+        let n = 20_000;
+        let mut at_mean = 0usize;
+        for _ in 0..n {
+            let v = sample_hold_ms(1.0, 100.0, &mut rng);
+            assert!((1.0..=500.0).contains(&v));
+            if v == 1.0 {
+                at_mean += 1;
+            }
+        }
+        assert_eq!(at_mean, 0, "fallback pile-up at exactly 1.0 ms");
     }
 
     #[test]

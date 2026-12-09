@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_W: f32 = 440.0;
 pub const DEFAULT_H: f32 = 720.0;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 /// Set by `main` when launched with `--tray` (Start with Windows).
 pub static LAUNCH_TO_TRAY: AtomicBool = AtomicBool::new(false);
@@ -212,6 +212,23 @@ impl App {
         let dark = cfg.app.dark_theme;
         let on_top = cfg.app.always_on_top;
         let start_minimized = cfg.app.start_minimized || LAUNCH_TO_TRAY.load(Ordering::SeqCst);
+        // The size main created the window with (same per-axis
+        // range check): last_window starts from it, so a session
+        // that never shows the window (tray only) saves the
+        // loaded size back instead of overwriting it with the
+        // default.
+        let loaded_window = (
+            if (380.0..=2000.0).contains(&cfg.app.window_w) {
+                cfg.app.window_w
+            } else {
+                DEFAULT_W
+            },
+            if (480.0..=1600.0).contains(&cfg.app.window_h) {
+                cfg.app.window_h
+            } else {
+                DEFAULT_H
+            },
+        );
         drop(cfg);
 
         theme::apply(ctx, dark);
@@ -264,6 +281,14 @@ impl App {
         let window_visible = !start_minimized || tray.is_none();
         if start_minimized && tray.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        } else if !window_visible {
+            // eframe shows the window after the first frame no matter
+            // what `with_visible(false)` asked for (its anti-flash
+            // first-frame show never checks the requested initial
+            // state), so a hidden start has to be ordered again here.
+            // A command queued at creation is applied right after
+            // that show, inside the same event-loop turn.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         Self {
@@ -288,7 +313,7 @@ impl App {
             window_visible,
             was_minimized: false,
             saw_full_size: false,
-            last_window: (DEFAULT_W, DEFAULT_H),
+            last_window: loaded_window,
             cps_hist: Vec::new(),
             last_sample: Instant::now(),
             was_running: false,
@@ -636,11 +661,9 @@ impl App {
     }
 
     fn sample_cps(&mut self) {
+        // The run-start clear lives in logic() (it must also
+        // fire while the window is hidden); this only samples.
         let running = self.shared.is_running();
-        if running && !self.was_running {
-            self.cps_hist.clear();
-        }
-        self.was_running = running;
         if !running || self.last_sample.elapsed() < Duration::from_millis(120) {
             return;
         }
@@ -2389,6 +2412,15 @@ impl eframe::App for App {
         }
 
         let running = self.shared.is_running();
+        // The run-start edge for the CPS sparkline lives here,
+        // not in draw(): while the window is hidden only
+        // logic() runs, so a run stopped and started again in
+        // the tray would otherwise inherit the previous run's
+        // samples when the window comes back.
+        if running && !self.was_running {
+            self.cps_hist.clear();
+        }
+        self.was_running = running;
         if self.last_title_running != Some(running) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 if running {
@@ -2467,7 +2499,16 @@ impl App {
         }
         let capture_was_active = self.capture.is_some();
         self.poll_capture(&ctx);
-        self.capture_blocks_input = capture_was_active || self.capture.is_some();
+        // The gate covers both modes that take input over (see
+        // notice_banner): a capture, whose answering press must
+        // not reach the controls in the same frame, and a
+        // point-pick countdown, whose landing write forces the
+        // position mode and must not stomp edits made under it
+        // (a mode switch, a route Clear) while it runs. The
+        // banner's Cancel stays outside the gated areas and
+        // stays live for both.
+        self.capture_blocks_input =
+            capture_was_active || self.capture.is_some() || self.pick.is_some();
         self.sample_cps();
         crate::hotkey::set_ui_text_focus(ctx.egui_wants_keyboard_input());
 

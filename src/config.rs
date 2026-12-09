@@ -371,6 +371,18 @@ impl Profile {
         self.position.area_h = self.position.area_h.clamp(1, 20_000);
         self.position.area_x = self.position.area_x.clamp(-20_000, 20_000);
         self.position.area_y = self.position.area_y.clamp(-20_000, 20_000);
+        // The picked points get the same bound as the area:
+        // a hand-edited file could otherwise carry a coordinate
+        // at the i32 edge, and the engine's jitter add on it
+        // would wrap to the opposite side of the screen.
+        if let Some(p) = &mut self.position.fixed {
+            p.x = p.x.clamp(-20_000, 20_000);
+            p.y = p.y.clamp(-20_000, 20_000);
+        }
+        for p in &mut self.position.points {
+            p.x = p.x.clamp(-20_000, 20_000);
+            p.y = p.y.clamp(-20_000, 20_000);
+        }
 
         if let PressTarget::Key { key } = self.click.target {
             if key == 0 || key > 0xFF {
@@ -472,7 +484,12 @@ pub fn config_path() -> PathBuf {
 fn resolve_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let probe = dir.join(config_file_name()).with_extension("toml.tmp");
+            // The probe name must never be the save temp's
+            // name ("toml.tmp"): this resolution also runs in
+            // a second instance (its first log call), and
+            // truncating/deleting the temp here would break a
+            // save the running copy has in flight.
+            let probe = dir.join(config_file_name()).with_extension("toml.probe");
             if std::fs::write(&probe, b"").is_ok() {
                 let _ = std::fs::remove_file(&probe);
                 return dir.join(config_file_name());
@@ -555,7 +572,14 @@ pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
         let bak_tmp = path.with_extension("toml.bak.tmp");
         if std::fs::copy(&path, &bak_tmp).is_err() || std::fs::rename(&bak_tmp, &bak).is_err() {
             // Rotation failed either way: never leave a partial
-            // .bak.tmp behind.
+            // .bak.tmp behind. The save itself still counts as
+            // done (the new file lands below), but the stale
+            // backup must not be silent — a later recovery
+            // would restore it without anyone knowing the
+            // chain broke here.
+            crate::diag::log(
+                "Klick: settings backup (.bak) could not be updated; the previous backup was kept",
+            );
             let _ = std::fs::remove_file(&bak_tmp);
         }
     }
@@ -643,6 +667,30 @@ dark_theme = true
         assert!(cfg.setup.click.interval_ms.is_finite());
         assert!(cfg.setup.random.jitter_percent.is_finite());
         assert!((1.0..=3_600_000.0).contains(&cfg.setup.click.interval_ms));
+    }
+
+    #[test]
+    fn clamp_bounds_picked_point_coordinates() {
+        // A hand-edited file can carry coordinates at the i32
+        // edge; clamp must pull the fixed spot and every route
+        // point into the same ±20 000 bound the area gets, so
+        // the engine's jitter add can never wrap.
+        let mut p = Profile::default();
+        p.position.fixed = Some(Point {
+            x: i32::MAX,
+            y: i32::MIN,
+        });
+        p.position.points.push(Point {
+            x: 2_000_000_000,
+            y: -2_000_000_000,
+        });
+        p.clamp();
+        let f = p.position.fixed.unwrap();
+        assert_eq!((f.x, f.y), (20_000, -20_000));
+        assert_eq!(
+            (p.position.points[0].x, p.position.points[0].y),
+            (20_000, -20_000)
+        );
     }
 
     #[test]

@@ -26,14 +26,16 @@ fn main() -> eframe::Result<()> {
     // Single instance: a second launch would double the click rate and
     // race the config file. A second launch asks the running copy to
     // show its window, then exits. A copy relaunched as admin
-    // (`--restarted`) waits up to 5 s for the previous copy to close
-    // first.
+    // (`--restarted`) waits up to ~30 s for the previous copy to close
+    // first: that copy exits by design (it launched this one), so the
+    // wait must outlast a slow shutdown — giving up early would
+    // leave no Klick running at all.
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
         let restarted = std::env::args().skip(1).any(|a| a == "--restarted");
-        let mut attempts = if restarted { 50 } else { 1 };
+        let mut attempts = if restarted { 300 } else { 1 };
         loop {
             // SAFETY: CreateMutexW with a static wide name; the handle is
             // intentionally leaked so the mutex stays held for the process.
@@ -60,7 +62,11 @@ fn main() -> eframe::Result<()> {
                     attempts -= 1;
                     if attempts == 0 {
                         system::signal_running_copy();
-                        diag::log("Klick: already running; showed the running copy");
+                        diag::log(if restarted {
+                            "Klick: the previous copy did not close in time; admin restart given up"
+                        } else {
+                            "Klick: already running; showed the running copy"
+                        });
                         return Ok(());
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
