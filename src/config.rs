@@ -201,7 +201,7 @@ impl Default for ClickSettings {
             interval_ms: 100.0,
             double_gap_ms: 50.0,
             hold_ms: 8.0,
-            hold_jitter_ms: 2.0,
+            hold_jitter_ms: 0.0,
         }
     }
 }
@@ -367,6 +367,15 @@ impl Profile {
         self.repeat.count = self.repeat.count.clamp(1, 10_000_000);
         self.repeat.duration_secs = self.repeat.duration_secs.clamp(1.0, 86_400.0);
         self.position.jitter_px = self.position.jitter_px.clamp(0.0, 500.0);
+        // Fields that display whole numbers snap to whole
+        // numbers, so a typed 0.4 can never display as "0"
+        // (which the hints say means off) while staying on.
+        self.random.pause_every_secs = self.random.pause_every_secs.round();
+        self.random.pause_for_ms = self.random.pause_for_ms.round();
+        self.random.burst_pause_ms = self.random.burst_pause_ms.round();
+        self.random.ramp_start_pct = self.random.ramp_start_pct.round();
+        self.click.double_gap_ms = self.click.double_gap_ms.round();
+        self.position.jitter_px = self.position.jitter_px.round();
         self.position.area_w = self.position.area_w.clamp(1, 20_000);
         self.position.area_h = self.position.area_h.clamp(1, 20_000);
         self.position.area_x = self.position.area_x.clamp(-20_000, 20_000);
@@ -556,6 +565,31 @@ pub fn load_config() -> ConfigFile {
     ConfigFile::default()
 }
 
+/// May the current main file become the .bak? Only when it
+/// still parses as this build's format. Rotating a corrupt
+/// main over a good backup destroys the one recovery copy at
+/// exactly the moment it is needed.
+fn should_rotate_backup(main: Option<&[u8]>) -> bool {
+    let Some(bytes) = main else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    toml::from_str::<ConfigFile>(text).is_ok_and(|cfg| cfg.version == CONFIG_VERSION)
+}
+
+/// Write `bytes` to `path` and flush them to disk before
+/// returning, so a rename that follows can never publish a
+/// name whose contents a power cut then rolls back to empty
+/// or stale.
+fn write_synced(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
     // Serialize a sanitized clone: whatever a caller hands in,
     // the file never carries an unclamped profile or a
@@ -566,11 +600,19 @@ pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
     let path = config_path();
     let text = toml::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
+    write_synced(&tmp, text.as_bytes())?;
     let bak = path.with_extension("toml.bak");
-    if path.exists() {
+    let main_bytes = std::fs::read(&path).ok();
+    if main_bytes.is_some() && !should_rotate_backup(main_bytes.as_deref()) {
+        // The main file is corrupt (or another format): the
+        // existing .bak may be the only good copy. Keep it;
+        // the fresh save below still repairs the main file.
+        crate::diag::log(
+            "Klick: settings file did not parse; keeping the previous .bak instead of rotating over it",
+        );
+    } else if let Some(main_bytes) = &main_bytes {
         let bak_tmp = path.with_extension("toml.bak.tmp");
-        if std::fs::copy(&path, &bak_tmp).is_err() || std::fs::rename(&bak_tmp, &bak).is_err() {
+        if write_synced(&bak_tmp, main_bytes).is_err() || std::fs::rename(&bak_tmp, &bak).is_err() {
             // Rotation failed either way: never leave a partial
             // .bak.tmp behind. The save itself still counts as
             // done (the new file lands below), but the stale
@@ -623,7 +665,7 @@ mode = "toggle"
 interval_ms = 250.0
 double_gap_ms = 50.0
 hold_ms = 8.0
-hold_jitter_ms = 2.0
+hold_jitter_ms = 0.0
 [random]
 distribution = "gaussian"
 jitter_percent = 10.0
@@ -691,6 +733,31 @@ dark_theme = true
             (p.position.points[0].x, p.position.points[0].y),
             (20_000, -20_000)
         );
+    }
+
+    #[test]
+    fn clamp_snaps_whole_number_fields() {
+        // A typed 0.4 must not display as "0" (off) while on.
+        let mut p = Profile::default();
+        p.random.pause_for_ms = 0.4;
+        p.random.pause_every_secs = 0.4;
+        p.position.jitter_px = 0.4;
+        p.clamp();
+        assert_eq!(p.random.pause_for_ms, 0.0);
+        assert_eq!(p.random.pause_every_secs, 0.0);
+        assert_eq!(p.position.jitter_px, 0.0);
+    }
+
+    #[test]
+    fn backup_rotation_requires_a_parseable_main() {
+        let good = toml::to_string_pretty(&ConfigFile::default()).unwrap();
+        assert!(should_rotate_backup(Some(good.as_bytes())));
+        // Corrupt, wrong-version, non-UTF8 and missing mains
+        // must never overwrite the good backup.
+        assert!(!should_rotate_backup(Some(b"this is [not toml")));
+        assert!(!should_rotate_backup(Some(b"version = 99\n")));
+        assert!(!should_rotate_backup(Some(&[0xFF, 0xFE, 0x00])));
+        assert!(!should_rotate_backup(None));
     }
 
     #[test]

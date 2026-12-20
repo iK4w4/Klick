@@ -161,6 +161,10 @@ fn raster(canvas: &mut Canvas, prims: &[ClippedPrimitive], texes: &HashMap<Textu
 }
 
 fn shot(name: &str, w: f32, h: f32, setup: impl Fn(&mut App)) {
+    shot_tabs(name, w, h, setup, 0)
+}
+
+fn shot_tabs(name: &str, w: f32, h: f32, setup: impl Fn(&mut App), tabs: usize) {
     let ctx = egui::Context::default();
     let shared = Arc::new(SharedState::new(ConfigFile::default()));
     let mut app = App::with_ctx(&ctx, shared);
@@ -170,7 +174,7 @@ fn shot(name: &str, w: f32, h: f32, setup: impl Fn(&mut App)) {
     app.last_theme_dark = dark;
     let mut texes: HashMap<TextureId, Tex> = HashMap::new();
     let mut last = None;
-    for frame in 0..4 {
+    for frame in 0..(tabs + 3).max(8) {
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h))),
             time: Some(frame as f64 * 0.1),
@@ -180,6 +184,24 @@ fn shot(name: &str, w: f32, h: f32, setup: impl Fn(&mut App)) {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(PPP);
+        if frame >= 1 && frame <= tabs {
+            for _ in 0..1 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
         let mut out = ctx.run_ui(raw, |ui| app.draw(ui));
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas.iter() {
@@ -219,14 +241,16 @@ fn shot(name: &str, w: f32, h: f32, setup: impl Fn(&mut App)) {
     canvas.save_ppm(&dir.join(format!("{name}.ppm")));
 }
 
-fn pad_top(app: &mut App, ctx: &egui::Context) -> f32 {
-    for frame in 0..3 {
+fn pad_top(app: &mut App, ctx: &egui::Context, t0: f64) -> f32 {
+    // Enough frames for the flex distribution to converge, as it
+    // does in the real app (each correction requests a repaint).
+    for frame in 0..10 {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
                 egui::vec2(DEFAULT_W, 1500.0),
             )),
-            time: Some(frame as f64 * 0.1),
+            time: Some(t0 + frame as f64 * 0.1),
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.draw(ui));
@@ -248,12 +272,12 @@ fn test_pad_does_not_move_when_a_run_starts() {
             p.click.trigger = PressTarget::Mouse(ClickButton::X2);
             p.repeat.limit_clicks = limit;
         }
-        let idle = pad_top(&mut app, &ctx);
+        let idle = pad_top(&mut app, &ctx, 0.0);
         app.shared.start_hold();
         // A warning that appears mid-run must not move the pad either.
         app.shared.admin_blocked.store(true, Ordering::SeqCst);
         app.shared.send_failures.store(3, Ordering::SeqCst);
-        let measuring = pad_top(&mut app, &ctx);
+        let measuring = pad_top(&mut app, &ctx, 10.0);
         {
             let mut s = lock_mutex(&app.shared.stats);
             let t0 = Instant::now();
@@ -262,20 +286,278 @@ fn test_pad_does_not_move_when_a_run_starts() {
                 s.record_click();
             }
         }
-        let running = pad_top(&mut app, &ctx);
+        let running = pad_top(&mut app, &ctx, 20.0);
         app.shared.stop(Some("Hold released"));
-        let after = pad_top(&mut app, &ctx);
+        let after = pad_top(&mut app, &ctx, 30.0);
         assert_eq!(idle, measuring, "limit={limit}");
         assert_eq!(idle, running, "limit={limit}");
         assert_eq!(idle, after, "limit={limit}");
     }
 }
 
+/// Proof renders for the 0.3.0 UI-fix round (KLICK_PROOF=1):
+/// every width/state the audit flagged, at real window sizes.
+fn proof_shots() {
+    let route3 = |a: &mut App| {
+        let mut p = lock_write(&a.shared.profile);
+        p.position.mode = PositionMode::Points;
+        p.position.points = vec![
+            Point { x: 100, y: 200 },
+            Point { x: 640, y: 360 },
+            Point { x: 1200, y: 90 },
+        ];
+    };
+    shot("proof_clicker_960x660", 960.0, 660.0, |_| {});
+    shot("proof_advanced_960x660", 960.0, 660.0, |a| {
+        a.tab = Tab::Advanced
+    });
+    shot("proof_settings_960x660", 960.0, 660.0, |a| {
+        a.tab = Tab::Settings
+    });
+    shot("proof_clicker_light_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.config).app.dark_theme = false;
+    });
+    shot("proof_advanced_light_960x660", 960.0, 660.0, |a| {
+        a.tab = Tab::Advanced;
+        lock_write(&a.shared.config).app.dark_theme = false;
+    });
+    for w in [791.0, 792.0, 880.0, 912.0, 960.0] {
+        shot(&format!("proof_clicker_{w:.0}x660"), w, 660.0, |_| {});
+        shot(&format!("proof_route3_{w:.0}x660"), w, 660.0, route3);
+    }
+    // Tall / wide: no phantom scrollbar, no dead air at the
+    // panel bottoms (the user's maximized-window screenshot).
+    for (name, w, h) in [
+        ("960x900", 960.0, 900.0),
+        ("1280x800", 1280.0, 800.0),
+        ("960x1200", 960.0, 1200.0),
+    ] {
+        shot(&format!("proof_clicker_{name}"), w, h, |_| {});
+        shot(&format!("proof_advanced_{name}"), w, h, |a| {
+            a.tab = Tab::Advanced
+        });
+        shot(&format!("proof_settings_{name}"), w, h, |a| {
+            a.tab = Tab::Settings
+        });
+    }
+    shot("proof_clicker_light_960x900", 960.0, 900.0, |a| {
+        lock_write(&a.shared.config).app.dark_theme = false;
+    });
+    shot("proof_route3_960x900", 960.0, 900.0, route3);
+    shot("proof_clicker_700x1100", 700.0, 1100.0, |_| {});
+    shot("proof_advanced_700x1100", 700.0, 1100.0, |a| {
+        a.tab = Tab::Advanced
+    });
+    shot("proof_settings_700x1100", 700.0, 1100.0, |a| {
+        a.tab = Tab::Settings
+    });
+    // Sparkline states: few samples and a full history must both
+    // fill the chart width.
+    shot("proof_spark_few_960x660", 960.0, 660.0, |a| {
+        a.cps_hist = [9.2, 10.1, 10.0, 9.8].into_iter().collect();
+    });
+    shot("proof_spark_full_960x660", 960.0, 660.0, |a| {
+        a.cps_hist = (0..64)
+            .map(|i| 10.0 + (i as f32 * 0.35).sin() * 0.8)
+            .collect();
+    });
+    if std::env::var_os("KLICK_MATRIX").is_some() {
+        for w in [380.0, 440.0, 700.0, 880.0, 960.0, 1280.0] {
+            for h in [480.0, 660.0, 900.0, 1200.0] {
+                shot(&format!("matrix_clicker_{w:.0}x{h:.0}"), w, h, |_| {});
+                shot(&format!("matrix_advanced_{w:.0}x{h:.0}"), w, h, |a| {
+                    a.tab = Tab::Advanced
+                });
+                shot(&format!("matrix_settings_{w:.0}x{h:.0}"), w, h, |a| {
+                    a.tab = Tab::Settings
+                });
+            }
+        }
+        for (w, h) in [(960.0, 900.0), (440.0, 900.0), (1280.0, 1200.0)] {
+            shot(&format!("matrix_clicker_light_{w:.0}x{h:.0}"), w, h, |a| {
+                lock_write(&a.shared.config).app.dark_theme = false;
+            });
+            shot(&format!("matrix_advanced_light_{w:.0}x{h:.0}"), w, h, |a| {
+                a.tab = Tab::Advanced;
+                lock_write(&a.shared.config).app.dark_theme = false;
+            });
+        }
+    }
+    shot("proof_clicker_440x660", 440.0, 660.0, |_| {});
+    shot("proof_clicker_380x480", 380.0, 480.0, |_| {});
+    shot("proof_advanced_380x480", 380.0, 480.0, |a| {
+        a.tab = Tab::Advanced
+    });
+    shot("proof_settings_380x480", 380.0, 480.0, |a| {
+        a.tab = Tab::Settings
+    });
+    shot("proof_advanced_440x660", 440.0, 660.0, |a| {
+        a.tab = Tab::Advanced
+    });
+    shot("proof_settings_armed_380x480", 380.0, 480.0, |a| {
+        a.tab = Tab::Settings;
+        a.reset_armed = Some(Instant::now());
+    });
+    shot("proof_settings_armed_792x660", 792.0, 660.0, |a| {
+        a.tab = Tab::Settings;
+        a.reset_armed = Some(Instant::now());
+    });
+    shot("proof_route3_380x480", 380.0, 480.0, route3);
+    shot("proof_route3_960x660", 960.0, 660.0, route3);
+    shot("proof_area_380x480", 380.0, 480.0, |a| {
+        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
+    });
+    shot("proof_area_792x660", 792.0, 660.0, |a| {
+        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
+    });
+    shot("proof_spot_380x480", 380.0, 480.0, |a| {
+        let mut p = lock_write(&a.shared.profile);
+        p.position.mode = PositionMode::Fixed;
+        p.position.fixed = Some(Point { x: 640, y: 360 });
+    });
+    shot("proof_limits_380x480", 380.0, 480.0, |a| {
+        let mut p = lock_write(&a.shared.profile);
+        p.repeat.limit_clicks = true;
+        p.repeat.limit_time = true;
+        p.repeat.count = 10_000_000;
+    });
+    shot("proof_running_960x660", 960.0, 660.0, |a| {
+        a.shared.start();
+        a.cps_hist = (0..18)
+            .map(|i| 9.2 + ((i * 37 % 11) as f32) * 0.16)
+            .collect();
+        let mut st = lock_mutex(&a.shared.stats);
+        let t0 = Instant::now();
+        for i in 0..30 {
+            st.record_cycle(t0 + Duration::from_millis(100 * i), 1, i > 0);
+            st.record_click();
+        }
+    });
+    shot("proof_running_light_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.config).app.dark_theme = false;
+        a.shared.start();
+    });
+    shot("proof_conflict_saveerr_440x660", 440.0, 660.0, |a| {
+        *lock_write(&a.shared.hotkey_conflict) =
+            Some("Emergency stop key is taken by another app".to_string());
+        a.save_error = Some("Settings could not be saved. Retrying.".to_string());
+    });
+    shot("proof_conflict_saveerr_380x480", 380.0, 480.0, |a| {
+        *lock_write(&a.shared.hotkey_conflict) =
+            Some("Emergency stop key is taken by another app".to_string());
+        a.save_error = Some("Settings could not be saved. Retrying.".to_string());
+    });
+    shot("proof_interval_double_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.config).app.speed_as_interval = true;
+        let mut p = lock_write(&a.shared.profile);
+        p.click.click_type = ClickType::Double;
+        p.repeat.limit_clicks = true;
+        p.repeat.limit_time = true;
+    });
+    shot("proof_interval_double_380x480", 380.0, 480.0, |a| {
+        lock_write(&a.shared.config).app.speed_as_interval = true;
+        lock_write(&a.shared.profile).click.click_type = ClickType::Double;
+    });
+    shot("proof_extreme_380x480", 380.0, 480.0, |a| {
+        lock_mutex(&a.shared.stats).last_run = Some(crate::stats::RunSummary {
+            clicks: 10_000_000,
+            seconds: 3725.0,
+            avg_cps: 1000.0,
+            mean_interval_ms: 1.0,
+            spread_ms: 0.1,
+            timing_n: 999,
+            target_interval_ms: 1.0,
+            jitter_on: false,
+        });
+    });
+    shot("proof_toast_960x660", 960.0, 660.0, |a| {
+        a.toast = Some(("Trigger set to Mouse 5.".to_string(), Instant::now()));
+    });
+    shot("proof_startup_warning_960x660", 960.0, 660.0, |a| {
+        a.tab = Tab::Settings;
+        a.shared
+            .set_startup_warning("Start with Windows could not be read.".to_string());
+    });
+    // Tall variants: rows that sit below the fold at 380x480.
+    shot("proof_route3_380x1800_tall", 380.0, 1800.0, route3);
+    shot("proof_area_380x1800_tall", 380.0, 1800.0, |a| {
+        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
+    });
+    shot("proof_spot_380x1800_tall", 380.0, 1800.0, |a| {
+        let mut p = lock_write(&a.shared.profile);
+        p.position.mode = PositionMode::Fixed;
+        p.position.fixed = Some(Point { x: 640, y: 360 });
+    });
+    shot("proof_limits_380x1800_tall", 380.0, 1800.0, |a| {
+        let mut p = lock_write(&a.shared.profile);
+        p.repeat.limit_clicks = true;
+        p.repeat.limit_time = true;
+        p.repeat.count = 10_000_000;
+    });
+    shot("proof_advanced_380x1400_tall", 380.0, 1400.0, |a| {
+        a.tab = Tab::Advanced
+    });
+    shot("proof_settings_armed_380x1600_tall", 380.0, 1600.0, |a| {
+        a.tab = Tab::Settings;
+        a.reset_armed = Some(Instant::now());
+    });
+    shot("proof_extreme_380x900_tall", 380.0, 900.0, |a| {
+        lock_mutex(&a.shared.stats).last_run = Some(crate::stats::RunSummary {
+            clicks: 10_000_000,
+            seconds: 3725.0,
+            avg_cps: 1000.0,
+            mean_interval_ms: 1.0,
+            spread_ms: 0.1,
+            timing_n: 999,
+            target_interval_ms: 1.0,
+            jitter_on: false,
+        });
+    });
+    shot_tabs("proof_focus_tab1_960x660", 960.0, 660.0, |_| {}, 1);
+    shot_tabs("proof_focus_tab8_960x660", 960.0, 660.0, |_| {}, 8);
+}
+
 #[test]
 #[ignore]
 fn snapshots() {
+    if std::env::var_os("KLICK_PROOF").is_some() {
+        proof_shots();
+        return;
+    }
+    if std::env::var_os("KLICK_PREVIEW_ONLY").is_some() {
+        shot("clicker_preview", DEFAULT_W, DEFAULT_H, |_| {});
+        shot("advanced_preview", DEFAULT_W, DEFAULT_H, |app| {
+            app.tab = Tab::Advanced
+        });
+        shot("settings_preview", DEFAULT_W, DEFAULT_H, |app| {
+            app.tab = Tab::Settings
+        });
+        shot("clicker_light_preview", DEFAULT_W, DEFAULT_H, |a| {
+            lock_write(&a.shared.config).app.dark_theme = false;
+        });
+        shot("clicker_running_preview", DEFAULT_W, DEFAULT_H, |a| {
+            a.shared.start();
+            a.cps_hist = (0..56)
+                .map(|i| 9.2 + ((i * 37 % 11) as f32) * 0.16)
+                .collect();
+            a.pad_total = 1284;
+            for _ in 0..10 {
+                a.pad_clicks.push_back(Instant::now());
+            }
+            let mut s = lock_mutex(&a.shared.stats);
+            let t0 = Instant::now();
+            for i in 0..30 {
+                s.record_cycle(t0 + Duration::from_millis(100 * i), 1, i > 0);
+                s.record_click();
+            }
+        });
+        shot("clicker_narrow", 440.0, 720.0, |_| {});
+        shot("clicker_min", 380.0, 700.0, |_| {});
+        return;
+    }
     let (w, h) = (DEFAULT_W, 1500.0);
     shot("clicker_dark", w, h, |_| {});
+    shot("clicker_preview", DEFAULT_W, DEFAULT_H, |_| {});
     shot("clicker_light", w, h, |a| {
         lock_write(&a.shared.config).app.dark_theme = false;
     });

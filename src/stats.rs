@@ -22,6 +22,15 @@ pub struct RunSummary {
     pub mean_interval_ms: f64,
     /// Standard deviation of the cycle interval, ms.
     pub spread_ms: f64,
+    /// How many measured cycle intervals the mean/spread rest
+    /// on. The idle accuracy line must use this, never a
+    /// fabricated count.
+    pub timing_n: u64,
+    /// The interval the run was asked for, snapshotted at
+    /// begin — not whatever the settings say now.
+    pub target_interval_ms: f64,
+    /// Whether jitter was on for this run (snapshotted too).
+    pub jitter_on: bool,
 }
 
 /// Running mean / variance of the gap between click cycles.
@@ -76,6 +85,10 @@ pub struct Stats {
     pub timing: Timing,
     /// Summary of the most recent completed run.
     pub last_run: Option<RunSummary>,
+    /// Settings snapshot of the live run, frozen into the
+    /// summary at end (see `RunSummary`).
+    run_target_interval_ms: f64,
+    run_jitter_on: bool,
 }
 
 impl Stats {
@@ -169,7 +182,11 @@ impl Stats {
         }
     }
 
-    pub fn begin_run(&mut self) {
+    /// Begin a run, snapshotting the settings the accuracy
+    /// summary will be judged against.
+    pub fn begin_run(&mut self, target_interval_ms: f64, jitter_on: bool) {
+        self.run_target_interval_ms = target_interval_ms;
+        self.run_jitter_on = jitter_on;
         self.run_clicks = 0;
         self.run_elapsed = Duration::ZERO;
         self.run_started = Some(Instant::now());
@@ -185,13 +202,18 @@ impl Stats {
         if let Some(started) = self.run_started.take() {
             self.run_elapsed = started.elapsed();
             let secs = self.run_elapsed.as_secs_f64();
-            if self.run_clicks > 0 && secs > 0.05 {
+            // Always replace: a short or zero-click run must
+            // not leave the previous run's numbers on the hero.
+            {
                 self.last_run = Some(RunSummary {
                     clicks: self.run_clicks,
                     seconds: secs,
                     avg_cps: self.avg_cps(),
                     mean_interval_ms: self.timing.mean().unwrap_or(0.0),
                     spread_ms: self.timing.std_dev().unwrap_or(0.0),
+                    timing_n: self.timing.n,
+                    target_interval_ms: self.run_target_interval_ms,
+                    jitter_on: self.run_jitter_on,
                 });
             }
         }
@@ -219,7 +241,7 @@ mod tests {
     #[test]
     fn stopped_run_has_no_live_cps() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         s.record_cycle(Instant::now(), 1, true);
         s.record_click();
         s.end_run();
@@ -230,7 +252,7 @@ mod tests {
     #[test]
     fn elapsed_is_frozen_at_stop() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         std::thread::sleep(Duration::from_millis(10));
         s.end_run();
         let stopped = s.elapsed();
@@ -241,7 +263,7 @@ mod tests {
     #[test]
     fn summary_is_recorded() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         let t0 = Instant::now();
         for i in 0..10 {
             s.record_cycle(t0 + Duration::from_millis(10 * i), 1, true);
@@ -257,10 +279,41 @@ mod tests {
     }
 
     #[test]
+    fn summary_carries_the_runs_own_n_target_and_jitter() {
+        // The idle accuracy line reads these from the summary:
+        // a real sample count and the settings the run actually
+        // used, not today's settings or an invented n.
+        let mut s = Stats::default();
+        s.begin_run(250.0, true);
+        let t0 = Instant::now();
+        for i in 0..5 {
+            s.record_cycle(t0 + Duration::from_millis(250 * i), 1, i > 0);
+            s.record_click();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        s.end_run();
+        let run = s.last_run.expect("summary");
+        assert_eq!(run.timing_n, 4, "four measured gaps between five cycles");
+        assert_eq!(run.target_interval_ms, 250.0);
+        assert!(run.jitter_on);
+        // A later run with different settings replaces the
+        // snapshot wholesale.
+        s.begin_run(50.0, false);
+        s.record_cycle(Instant::now(), 1, false);
+        s.record_click();
+        std::thread::sleep(Duration::from_millis(60));
+        s.end_run();
+        let run = s.last_run.expect("summary");
+        assert_eq!(run.timing_n, 0);
+        assert_eq!(run.target_interval_ms, 50.0);
+        assert!(!run.jitter_on);
+    }
+
+    #[test]
     fn live_cps_is_exact_at_fractional_rates() {
         // 2.5 CPS: a count-in-window readout would flicker 2 / 3.
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         let t0 = Instant::now();
         for i in 0..6 {
             s.record_cycle(t0 + Duration::from_millis(400 * i), 1, true);
@@ -273,7 +326,7 @@ mod tests {
     #[test]
     fn double_clicks_count_twice_in_cps() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         let t0 = Instant::now();
         for i in 0..11 {
             s.record_cycle(t0 + Duration::from_millis(100 * i), 2, true);
@@ -285,7 +338,7 @@ mod tests {
     #[test]
     fn run_average_is_measured_click_to_click() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         std::thread::sleep(Duration::from_millis(80)); // a start delay
         let t0 = Instant::now();
         for i in 0..11 {
@@ -300,7 +353,7 @@ mod tests {
     #[test]
     fn rests_do_not_pollute_timing() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         let t0 = Instant::now();
         s.record_cycle(t0, 1, true);
         s.record_cycle(t0 + Duration::from_millis(50), 1, true);
@@ -323,9 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn short_run_replaces_last_run() {
+        let mut s = Stats::default();
+        s.begin_run(100.0, false);
+        for _ in 0..50 {
+            s.record_click();
+        }
+        s.end_run();
+        assert_eq!(s.last_run.unwrap().clicks, 50);
+        // A zero-click run must not leave the old summary up.
+        s.begin_run(100.0, false);
+        s.end_run();
+        assert_eq!(s.last_run.unwrap().clicks, 0);
+    }
+
+    #[test]
     fn repeat_progress_math() {
         let mut s = Stats::default();
-        s.begin_run();
+        s.begin_run(100.0, false);
         for _ in 0..25 {
             s.record_click();
         }

@@ -2,7 +2,7 @@
 //! threads. Every cross-thread transition goes through here, so there is
 //! exactly one state machine for Start/Stop.
 
-use crate::config::{ClickMode, ConfigFile, Profile};
+use crate::config::{ClickMode, ConfigFile, JitterDist, Profile};
 use crate::stats::Stats;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -43,6 +43,14 @@ pub struct SharedState {
     /// The live profile the engine reads.
     pub profile: RwLock<Profile>,
     pub running: AtomicBool,
+    /// Run epoch, bumped on every successful `begin` under the
+    /// transition lock. The engine captures it at run entry; a
+    /// mismatch means this run was stopped and a new one begun
+    /// while the engine was still inside the old run's wait, so
+    /// the old run's locals (route, burst, ramp, corner,
+    /// deadline) must be dropped instead of leaking into the
+    /// new run.
+    pub run_generation: AtomicU64,
     /// This run was started by holding the trigger.
     pub hold_started: AtomicBool,
     /// Mode the live run started in (0 = Toggle, 1 = Hold).
@@ -55,6 +63,10 @@ pub struct SharedState {
     pub exit_requested: AtomicBool,
     /// Emergency-hotkey registration failure (another app owns it).
     pub hotkey_conflict: RwLock<Option<String>>,
+    /// A background thread failed to spawn (engine, trigger
+    /// reader, reconcile, hooks): part of the app is degraded
+    /// and the user must be told, not just the log.
+    pub startup_warning: RwLock<Option<String>>,
     /// SendInput calls that inserted fewer events than requested.
     pub send_failures: AtomicU64,
     /// The app in front runs as administrator and we don't: Windows
@@ -82,12 +94,14 @@ impl SharedState {
             config: RwLock::new(cfg),
             profile: RwLock::new(profile),
             running: AtomicBool::new(false),
+            run_generation: AtomicU64::new(0),
             hold_started: AtomicBool::new(false),
             start_mode: AtomicU8::new(0),
             emergency: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             auto_stop_reason: RwLock::new(None),
             hotkey_conflict: RwLock::new(None),
+            startup_warning: RwLock::new(None),
             send_failures: AtomicU64::new(0),
             admin_blocked: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
@@ -100,7 +114,9 @@ impl SharedState {
         }
     }
 
-    fn begin(&self, by_hold: bool) {
+    /// Start a run if none is live. Returns true when a run
+    /// actually flipped on (false: already running, or exiting).
+    fn begin(&self, by_hold: bool) -> bool {
         let started = {
             let _transition = lock_mutex(&self.transition);
             if self.exit_requested() || self.is_running() {
@@ -110,7 +126,14 @@ impl SharedState {
                 // Fresh run, fresh warnings.
                 self.admin_blocked.store(false, Ordering::SeqCst);
                 self.send_failures.store(0, Ordering::SeqCst);
-                let mode_now = lock_read(&self.profile).click.mode;
+                let (mode_now, target_interval_ms, jitter_on) = {
+                    let p = lock_read(&self.profile);
+                    (
+                        p.click.mode,
+                        p.click.interval_ms,
+                        p.random.distribution != JitterDist::Off && p.random.jitter_percent > 0.0,
+                    )
+                };
                 self.start_mode.store(
                     match mode_now {
                         ClickMode::Toggle => 0,
@@ -120,7 +143,11 @@ impl SharedState {
                 );
                 self.emergency.store(false, Ordering::SeqCst);
                 *lock_write(&self.auto_stop_reason) = None;
-                lock_mutex(&self.stats).begin_run();
+                lock_mutex(&self.stats).begin_run(target_interval_ms, jitter_on);
+                // New epoch BEFORE the run goes live, so an
+                // engine still unwinding the previous run sees
+                // the mismatch and drops its stale locals.
+                self.run_generation.fetch_add(1, Ordering::SeqCst);
                 self.running.store(true, Ordering::SeqCst);
                 let (lock, cvar) = &self.run_signal;
                 *lock_mutex(lock) = true;
@@ -135,6 +162,18 @@ impl SharedState {
         if started {
             wake_ui();
         }
+        started
+    }
+
+    /// The current run epoch (see `run_generation`).
+    pub fn run_generation(&self) -> u64 {
+        self.run_generation.load(Ordering::SeqCst)
+    }
+
+    /// Record a background-thread spawn failure for the UI.
+    pub fn set_startup_warning(&self, message: String) {
+        *lock_write(&self.startup_warning) = Some(message);
+        wake_ui();
     }
 
     /// Park until `begin` signals a run.
@@ -152,18 +191,19 @@ impl SharedState {
         *guard = false;
     }
 
-    /// Start from the START button or the tray menu.
-    pub fn start(&self) {
-        self.begin(false);
+    /// Start from the START button or the tray menu. Returns
+    /// true when a run actually flipped on.
+    pub fn start(&self) -> bool {
+        self.begin(false)
     }
 
     /// Start from a tap of the hotkey (Toggle mode).
-    pub fn start_by_trigger(&self) {
-        self.begin(false);
+    pub fn start_by_trigger(&self) -> bool {
+        self.begin(false)
     }
 
-    pub fn start_hold(&self) {
-        self.begin(true);
+    pub fn start_hold(&self) -> bool {
+        self.begin(true)
     }
 
     pub fn is_hold_started(&self) -> bool {
@@ -177,7 +217,9 @@ impl SharedState {
         }
     }
 
-    pub fn stop(&self, reason: Option<&str>) {
+    /// Stop the live run, if any. Returns true when a run
+    /// actually flipped off.
+    pub fn stop(&self, reason: Option<&str>) -> bool {
         let flipped = {
             let _transition = lock_mutex(&self.transition);
             self.stop_locked(reason)
@@ -185,6 +227,7 @@ impl SharedState {
         if flipped {
             wake_ui();
         }
+        flipped
     }
 
     /// Stop the run if one is live. Returns true when a run
@@ -201,20 +244,25 @@ impl SharedState {
         true
     }
 
-    pub fn emergency_stop(&self) {
-        {
+    /// Emergency stop: latch + stop. Returns true when a run
+    /// actually flipped off (the latch is set either way).
+    pub fn emergency_stop(&self) -> bool {
+        let flipped = {
             let _transition = lock_mutex(&self.transition);
             self.emergency.store(true, Ordering::SeqCst);
-            self.stop_locked(Some("Emergency stop"));
-        }
+            self.stop_locked(Some("Emergency stop"))
+        };
         wake_ui();
+        flipped
     }
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    pub fn request_exit(&self) {
+    /// Request exit and stop any live run. Returns true when a
+    /// run actually flipped off.
+    pub fn request_exit(&self) -> bool {
         let flipped = {
             let _transition = lock_mutex(&self.transition);
             self.exit_requested.store(true, Ordering::SeqCst);
@@ -223,6 +271,7 @@ impl SharedState {
         if flipped {
             wake_ui();
         }
+        flipped
     }
 
     pub fn exit_requested(&self) -> bool {
@@ -385,6 +434,44 @@ mod tests {
         shared.stop(None);
         assert!(!shared.is_running());
         assert!(lock_mutex(&shared.stats).run_started.is_none());
+    }
+
+    #[test]
+    fn generation_bumps_only_on_a_real_begin() {
+        let s = SharedState::new(ConfigFile::default());
+        let g0 = s.run_generation();
+        assert!(s.start());
+        let g1 = s.run_generation();
+        assert_ne!(g0, g1, "a begin starts a new epoch");
+        // A begin that flips nothing must not bump: the live
+        // run's engine would read it as superseded and drop out.
+        assert!(!s.start());
+        assert!(!s.start_hold());
+        assert_eq!(s.run_generation(), g1);
+        // Stop alone is not a new epoch; the next begin is, so
+        // stop -> restart inside an engine wait is detectable.
+        assert!(s.stop(None));
+        assert_eq!(s.run_generation(), g1);
+        assert!(s.start_by_trigger());
+        assert_ne!(s.run_generation(), g1);
+        assert!(s.stop(None));
+    }
+
+    #[test]
+    fn transitions_report_whether_they_flipped() {
+        let s = SharedState::new(ConfigFile::default());
+        assert!(!s.stop(None), "nothing to stop");
+        assert!(s.start());
+        assert!(!s.start(), "already running");
+        assert!(s.stop(None));
+        assert!(!s.stop(None), "already stopped");
+        assert!(s.start_hold());
+        assert!(s.emergency_stop());
+        assert!(!s.emergency_stop(), "latch set, no run to flip");
+        assert!(s.start());
+        assert!(s.request_exit());
+        assert!(!s.start(), "exiting rejects restarts");
+        assert!(!s.request_exit(), "no run left to flip");
     }
 
     #[test]

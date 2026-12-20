@@ -10,9 +10,31 @@
 //! cursor, and a mint ring + burst at the cursor's tip, centred by
 //! the glyph's bounding box on a 256-unit grid.
 
+/// Which framing of the mark to render. The approved artwork pads
+/// the glyph inside its tile; at tray/titlebar sizes (16-32 px)
+/// that padding shrank the glyph to a few pixels and it read
+/// small next to neighbouring icons, so small surfaces use the
+/// full-frame variant: same mark, glyph scaled up to fill the
+/// tile, bolder ring/burst strokes.
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
+    Approved,
+    Tray,
+}
+
 /// RGBA pixels for a square icon (`size` x `size`, 4 bytes per pixel).
 /// `active` adds a mint status dot in the lower-right corner.
 pub fn rgba(size: u32, active: bool) -> Vec<u8> {
+    render(size, active, Variant::Approved)
+}
+
+/// Full-frame variant for the tray and the window icon, where the
+/// mark is shown at 16-32 px.
+pub fn tray_rgba(size: u32, active: bool) -> Vec<u8> {
+    render(size, active, Variant::Tray)
+}
+
+fn render(size: u32, active: bool, variant: Variant) -> Vec<u8> {
     let size = size.max(16) as usize;
     let mut out = Vec::with_capacity(size * size * 4);
     // 4x4 supersampling keeps the rounded tile, cursor and dot smooth
@@ -28,7 +50,7 @@ pub fn rgba(size: u32, active: bool) -> Vec<u8> {
                 for sx in 0..SS {
                     let nx = (x as f64 + (sx as f64 + 0.5) / SS as f64) / size as f64;
                     let ny = (y as f64 + (sy as f64 + 0.5) / SS as f64) / size as f64;
-                    let (sr, sg, sb, sa) = sample(nx, ny, active);
+                    let (sr, sg, sb, sa) = sample(nx, ny, active, variant);
                     r += sr * sa;
                     g += sg * sa;
                     b += sb * sa;
@@ -59,7 +81,9 @@ pub fn egui_icon(size: u32) -> egui::IconData {
     // dimensions must be the clamped size, not the argument.
     let size = size.max(16);
     egui::IconData {
-        rgba: rgba(size, false),
+        // The window icon is shown small (titlebar, taskbar), so
+        // it uses the full-frame variant like the tray.
+        rgba: tray_rgba(size, false),
         width: size,
         height: size,
     }
@@ -75,36 +99,60 @@ const CURSOR: (f64, f64, f64) = (235.0, 241.0, 248.0);
 const MINT: (f64, f64, f64) = (96.0, 232.0, 170.0);
 
 /// One supersampled point. Returns (r, g, b, alpha).
-fn sample(nx: f64, ny: f64, active: bool) -> (f64, f64, f64, f64) {
+fn sample(nx: f64, ny: f64, active: bool, variant: Variant) -> (f64, f64, f64, f64) {
     let (x, y) = (nx * 256.0, ny * 256.0);
+    let tray = variant == Variant::Tray;
 
-    // Rounded tile: inset 4, corner radius 56, 2-unit outline.
-    let sd = sd_round_rect(x, y, 4.0, 252.0, 56.0);
+    // Rounded tile. Approved: inset 4, radius 56, 2-unit outline.
+    // Tray: full frame, radius 40, 3-unit outline.
+    let sd = if tray {
+        sd_round_rect(x, y, 0.0, 256.0, 40.0)
+    } else {
+        sd_round_rect(x, y, 4.0, 252.0, 56.0)
+    };
     if sd > 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    let (mut r, mut g, mut b) = if sd >= -2.0 { STROKE } else { TILE };
+    let outline = if tray { 3.0 } else { 2.0 };
+    let (mut r, mut g, mut b) = if sd >= -outline { STROKE } else { TILE };
+
+    // Glyph space: the tray variant scales the glyph 1.34x around
+    // its bounding-box centre (128.85, 129.4), centred in the
+    // frame, so it fills the tile instead of floating in padding.
+    let (gx, gy) = if tray {
+        (128.85 + (x - 128.0) / 1.34, 129.4 + (y - 128.0) / 1.34)
+    } else {
+        (x, y)
+    };
+    // Stroke half-widths in glyph space. Tray strokes are bolder
+    // on screen (ring ~7, burst ~9 units) so they survive 16 px.
+    let (ring_half, burst_half) = if tray { (2.45, 3.05) } else { (2.25, 3.25) };
 
     // Burst rays on top, then cursor, then ring — the same stacking
     // as the master artwork.
-    if on_burst(x, y) {
+    if on_burst(gx, gy, burst_half) {
         (r, g, b) = MINT;
-    } else if inside_cursor(x, y) {
+    } else if inside_cursor(gx, gy) {
         (r, g, b) = CURSOR;
-    } else if on_ring(x, y) {
+    } else if on_ring(gx, gy, ring_half) {
         (r, g, b) = MINT;
     }
 
     if active {
-        let dx = nx - 0.775;
-        let dy = ny - 0.775;
-        if dx * dx + dy * dy <= 0.083 * 0.083 {
+        let (c, rim, core) = if tray {
+            (0.80, 0.09, 0.07)
+        } else {
+            (0.775, 0.083, 0.062)
+        };
+        let dx = nx - c;
+        let dy = ny - c;
+        if dx * dx + dy * dy <= rim * rim {
             // Dark rim keeps the dot readable on a dark taskbar.
             r = 9.0;
             g = 20.0;
             b = 15.0;
         }
-        if dx * dx + dy * dy <= 0.062 * 0.062 {
+        if dx * dx + dy * dy <= core * core {
             r = 96.0;
             g = 232.0;
             b = 170.0;
@@ -152,16 +200,16 @@ fn inside_cursor(x: f64, y: f64) -> bool {
     inside
 }
 
-/// The ring at the tip: radius 17, stroke 4.5.
-fn on_ring(x: f64, y: f64) -> bool {
+/// The ring at the tip: radius 17.
+fn on_ring(x: f64, y: f64, half_stroke: f64) -> bool {
     let dx = x - TIP.0;
     let dy = y - TIP.1;
-    ((dx * dx + dy * dy).sqrt() - 17.0).abs() <= 2.25
+    ((dx * dx + dy * dy).sqrt() - 17.0).abs() <= half_stroke
 }
 
 /// The burst: seven rays fanning up from the tip, from radius 24 to
-/// 38, stroke 6.5 with round caps.
-fn on_burst(x: f64, y: f64) -> bool {
+/// 38, round caps.
+fn on_burst(x: f64, y: f64, half_stroke: f64) -> bool {
     let mut a = -165.0f64;
     while a <= -15.0 {
         let rad = a.to_radians();
@@ -174,7 +222,7 @@ fn on_burst(x: f64, y: f64) -> bool {
             TIP.0 + 38.0 * ca,
             TIP.1 + 38.0 * sa,
         );
-        if d <= 3.25 {
+        if d <= half_stroke {
             return true;
         }
         a += 25.0;
@@ -295,6 +343,64 @@ mod tests {
     #[test]
     fn active_icon_differs_from_idle_icon() {
         assert_ne!(rgba(32, true), rgba(32, false));
+    }
+
+    #[test]
+    fn tray_variant_fills_the_frame() {
+        // Bright/mint glyph coverage at 16 px: the full-frame
+        // variant must cover clearly more of the canvas than the
+        // padded approved mark (that smallness is the bug).
+        let coverage = |px: &[u8]| {
+            px.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 127 && (p[0] > 120 || p[1] > 150))
+                .count()
+        };
+        let approved = coverage(&rgba(16, false));
+        let tray = coverage(&tray_rgba(16, false));
+        assert!(
+            tray >= approved * 3 / 2,
+            "tray glyph {tray} vs approved {approved} at 16px"
+        );
+        assert!(tray_rgba(16, false)[3] < 64, "corner mostly transparent");
+        assert_ne!(tray_rgba(32, true), tray_rgba(32, false));
+        let px = tray_rgba(256, false);
+        let has = |want: [u8; 3]| {
+            px.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] == want[0] && p[1] == want[1] && p[2] == want[2] && p[3] == 255)
+        };
+        assert!(has([235, 241, 248]), "cursor colour present");
+        assert!(has([96, 232, 170]), "mint present");
+    }
+
+    /// Proof dump: `cargo test -- --ignored dump_icon_proof`
+    /// writes PPMs of both variants at tray sizes.
+    #[test]
+    #[ignore]
+    fn dump_icon_proof() {
+        let dir = std::path::Path::new("target/icon-proof");
+        std::fs::create_dir_all(dir).unwrap();
+        for size in [16u32, 20, 24, 32, 48, 256] {
+            for (name, px) in [
+                ("approved", rgba(size, false)),
+                ("tray", tray_rgba(size, false)),
+                ("tray-active", tray_rgba(size, true)),
+            ] {
+                let mut ppm = format!("P6\n{size} {size}\n255\n").into_bytes();
+                for p in px.as_chunks::<4>().0 {
+                    // Composite over a dark taskbar grey.
+                    let a = p[3] as u32;
+                    for &c in p.iter().take(3) {
+                        ppm.push(((c as u32 * a + 32 * (255 - a)) / 255) as u8);
+                    }
+                }
+                std::fs::write(dir.join(format!("{name}-{size}.ppm")), ppm).unwrap();
+                std::fs::write(dir.join(format!("{name}-{size}.rgba")), &px).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -372,4 +372,14 @@ mod tests {
             assert!((1.0..=500.0).contains(&h));
         }
     }
+
+    #[test]
+    fn pause_sampler_stays_within_25_percent() {
+        let mut r = rng();
+        for _ in 0..1000 {
+            let v = sample_pause_ms(2000.0, &mut r);
+            assert!((1500.0..=2500.0).contains(&v), "{v}");
+        }
+        assert_eq!(sample_pause_ms(0.0, &mut r), 0.0);
+    }
 }

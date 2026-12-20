@@ -11,7 +11,7 @@ use std::sync::Mutex;
 /// Append one line to the log beside the config file.
 pub fn log(msg: &str) {
     static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::state::lock_mutex(&LOCK);
     let path = crate::config::config_path().with_extension("log");
     // Rotate once past ~64 KB so the file can never grow wild.
     if std::fs::metadata(&path)

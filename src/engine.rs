@@ -64,10 +64,21 @@ mod imp {
         (ms * freq as f64 / 1000.0) as i64
     }
 
+    /// True when the run this engine entry belongs to was
+    /// stopped and a NEW run begun while the engine was still
+    /// inside the old run's wait. The old run's locals must be
+    /// dropped, and nothing from the old run may stop the new
+    /// one.
+    fn superseded(shared: &SharedState, generation: u64) -> bool {
+        shared.run_generation() != generation
+    }
+
     /// Hybrid wait until an absolute QPC deadline. Returns false when
-    /// the run stopped or `abort` became true while waiting.
+    /// the run stopped, was superseded by a newer run, or `abort`
+    /// became true while waiting.
     fn wait_until(
         shared: &SharedState,
+        generation: u64,
         deadline: i64,
         freq: i64,
         timer: Option<HANDLE>,
@@ -76,6 +87,7 @@ mod imp {
         loop {
             if !shared.running.load(Ordering::SeqCst)
                 || shared.emergency.load(Ordering::SeqCst)
+                || superseded(shared, generation)
                 || abort()
             {
                 return false;
@@ -114,7 +126,7 @@ mod imp {
 
     fn send_input(inputs: &[INPUT]) -> usize {
         static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::state::lock_mutex(&SEND_LOCK);
         // SAFETY: Win32 FFI with valid arguments; no references are held across the call.
         unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize }
     }
@@ -180,7 +192,14 @@ mod imp {
         shared: &SharedState,
         profile: &crate::config::Profile,
         corner: &CornerWatch,
+        move_watch: &MoveWatch,
+        generation: u64,
     ) {
+        // A superseded run stops nothing: the live run is a
+        // newer one and this abort belongs to the old locals.
+        if superseded(shared, generation) {
+            return;
+        }
         if stop_for_hold_release(shared, profile) {
             return;
         }
@@ -188,6 +207,73 @@ mod imp {
             shared.stop(Some(
                 "Safety corner stop — move the mouse away from the top-left corner",
             ));
+            return;
+        }
+        if move_watch.tripped() {
+            shared.stop(Some("You moved the mouse"));
+        }
+    }
+
+    /// Stop-on-move watch: where the engine last parked the
+    /// pointer, checked throttled from inside waits (not only
+    /// at click time, so a long interval or rest still stops
+    /// promptly when the user grabs the mouse).
+    struct MoveWatch {
+        parked: std::cell::Cell<Option<(i32, i32)>>,
+        last_sample: std::cell::Cell<Option<Instant>>,
+        tripped: std::cell::Cell<bool>,
+    }
+
+    impl MoveWatch {
+        fn new() -> Self {
+            Self {
+                parked: std::cell::Cell::new(None),
+                last_sample: std::cell::Cell::new(None),
+                tripped: std::cell::Cell::new(false),
+            }
+        }
+
+        fn set_parked(&self, parked: Option<(i32, i32)>) {
+            self.parked.set(parked);
+            if parked.is_none() {
+                self.tripped.set(false);
+            }
+        }
+
+        fn tripped(&self) -> bool {
+            self.tripped.get()
+        }
+
+        /// Throttled (~50 ms, like the corner watch) parked
+        /// check for the abort closure. Cheap: one cursor read
+        /// per throttle window, none when the feature is off.
+        fn check(&self, profile: &crate::config::Profile) -> bool {
+            if self.tripped.get() {
+                return true;
+            }
+            if profile.position.mode == PositionMode::Cursor
+                || !profile.position.stop_on_move
+                || !matches!(profile.click.target, PressTarget::Mouse(_))
+            {
+                return false;
+            }
+            let Some(left) = self.parked.get() else {
+                return false;
+            };
+            let now = Instant::now();
+            if matches!(self.last_sample.get(), Some(t) if now.duration_since(t) < Duration::from_millis(50))
+            {
+                return false;
+            }
+            self.last_sample.set(Some(now));
+            if let Some(at) = get_cursor_pos() {
+                let (dx, dy) = (at.0 - left.0, at.1 - left.1);
+                if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64) > 24 * 24 {
+                    self.tripped.set(true);
+                    return true;
+                }
+            }
+            false
         }
     }
 
@@ -423,9 +509,11 @@ mod imp {
     }
 
     pub fn spawn_engine(shared: Arc<SharedState>) {
+        let thread_shared = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("klick-engine".to_string())
             .spawn(move || {
+                let shared = thread_shared;
                 let freq = qpc_freq();
                 // SAFETY: Win32 FFI with valid arguments; no references are held across the call.
                 let hr_timer = unsafe {
@@ -449,6 +537,11 @@ mod imp {
                         shared.wait_for_run();
                         continue;
                     }
+                    // This entry's epoch: every wait and loop top
+                    // below checks it, so a stop -> restart that
+                    // lands mid-wait drops these locals instead
+                    // of leaking them into the new run.
+                    let generation = shared.run_generation();
 
                     // SAFETY: Win32 FFI with valid arguments; no references are held across the call.
                     unsafe {
@@ -483,11 +576,16 @@ mod imp {
                     crate::hotkey::set_click_target(
                         &crate::state::lock_read(&shared.profile).click.target,
                     );
-                    let mut parked_at: Option<(i32, i32)> = None;
+                    let move_watch = MoveWatch::new();
+                    let mut duration_deadline: Option<i64> = None;
+                    let mut duration_for_version: Option<u64> = None;
                     let mut last_admin_check = Instant::now() - Duration::from_secs(2);
 
                     loop {
-                        if !shared.is_running() || shared.emergency.load(Ordering::SeqCst) {
+                        if !shared.is_running()
+                            || shared.emergency.load(Ordering::SeqCst)
+                            || superseded(&shared, generation)
+                        {
                             break;
                         }
                         let version = shared.profile_version();
@@ -497,9 +595,16 @@ mod imp {
                         }
                         let profile = &cached.as_ref().unwrap().1;
 
-                        let abort = || hold_released(&shared, profile) || corner.tripped(&shared);
+                        let abort = || {
+                            // Evaluate all three: each watch keeps
+                            // its own throttle/timer state current.
+                            let hold = hold_released(&shared, profile);
+                            let corner_tripped = corner.tripped(&shared);
+                            let moved = move_watch.check(profile);
+                            hold || corner_tripped || moved
+                        };
                         if abort() {
-                            stop_for_abort(&shared, profile, &corner);
+                            stop_for_abort(&shared, profile, &corner, &move_watch, generation);
                             break;
                         }
 
@@ -521,13 +626,21 @@ mod imp {
                             break;
                         }
 
-                        let duration_deadline = if profile.repeat.limit_time {
-                            let remaining =
-                                profile.repeat.duration_secs - run_elapsed.as_secs_f64();
-                            Some(qpc() + ms_to_ticks((remaining * 1000.0).max(0.0), freq))
-                        } else {
-                            None
-                        };
+                        // The shared duration deadline is computed
+                        // ONCE per profile version (run entry, or a
+                        // settings edit mid-run), not recomputed
+                        // every cycle from a fresh elapsed sample.
+                        if duration_for_version != Some(version) {
+                            duration_for_version = Some(version);
+                            duration_deadline = if profile.repeat.limit_time {
+                                let remaining =
+                                    profile.repeat.duration_secs - run_elapsed.as_secs_f64();
+                                Some(qpc() + ms_to_ticks((remaining * 1000.0).max(0.0), freq))
+                            } else {
+                                None
+                            };
+                        }
+                        let duration_deadline = duration_deadline;
 
                         // Long randomized rest after N seconds of clicking.
                         if !first_click
@@ -541,8 +654,8 @@ mod imp {
                             if let Some(cap) = duration_deadline {
                                 until = until.min(cap);
                             }
-                            if !wait_until(&shared, until, freq, hr_timer, &abort) {
-                                stop_for_abort(&shared, profile, &corner);
+                            if !wait_until(&shared, generation, until, freq, hr_timer, &abort) {
+                                stop_for_abort(&shared, profile, &corner, &move_watch, generation);
                                 break;
                             }
                             last_pause_check = Instant::now();
@@ -553,14 +666,14 @@ mod imp {
                         // Speed ramp: start at ramp_start_pct and ease to full
                         // speed over ramp_secs. A longer interval = slower.
                         let ramp_factor = match first_click_at {
-                            Some(t0) if profile.random.ramp_secs > 0.1 => {
+                            Some(t0) if profile.random.ramp_secs > 0.0 => {
                                 let start =
                                     (profile.random.ramp_start_pct / 100.0).clamp(0.01, 1.0);
                                 let t = (t0.elapsed().as_secs_f64() / profile.random.ramp_secs)
                                     .clamp(0.0, 1.0);
                                 start + (1.0 - start) * t
                             }
-                            None if profile.random.ramp_secs > 0.1 => {
+                            None if profile.random.ramp_secs > 0.0 => {
                                 (profile.random.ramp_start_pct / 100.0).clamp(0.01, 1.0)
                             }
                             _ => 1.0,
@@ -596,8 +709,8 @@ mod imp {
                                 wait_deadline = cap;
                             }
                         }
-                        if !wait_until(&shared, wait_deadline, freq, hr_timer, &abort) {
-                            stop_for_abort(&shared, profile, &corner);
+                        if !wait_until(&shared, generation, wait_deadline, freq, hr_timer, &abort) {
+                            stop_for_abort(&shared, profile, &corner, &move_watch, generation);
                             break;
                         }
                         if wait_deadline < next_deadline {
@@ -630,9 +743,9 @@ mod imp {
                             // is otherwise yanked back on every click.
                             if profile.position.mode != PositionMode::Cursor
                                 && profile.position.stop_on_move
-                                && !profile.position.return_cursor
                             {
-                                if let (Some(left), Some(now)) = (parked_at, original) {
+                                if let (Some(left), Some(now)) = (move_watch.parked.get(), original)
+                                {
                                     let (dx, dy) = (now.0 - left.0, now.1 - left.1);
                                     if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64)
                                         > 24 * 24
@@ -645,11 +758,19 @@ mod imp {
                             if let Some((x, y)) = pick_point(profile, &mut route, &mut rng) {
                                 restore_to = original;
                                 set_cursor_pos(x, y);
-                                corner.ours.set(Some((x, y)));
-                                parked_at = Some((x, y));
+                                // Read back where the pointer
+                                // ACTUALLY landed: SetCursorPos
+                                // clamps to the virtual screen, so
+                                // storing the requested point would
+                                // make stop-on-move and the corner
+                                // watch compare against a place the
+                                // pointer never was (false stops).
+                                let actual = get_cursor_pos().unwrap_or((x, y));
+                                corner.ours.set(Some(actual));
+                                move_watch.set_parked(Some(actual));
                             } else {
                                 corner.ours.set(None);
-                                parked_at = None;
+                                move_watch.set_parked(None);
                             }
                         }
 
@@ -675,7 +796,7 @@ mod imp {
                         let mut run_clicks = run_clicks;
                         let mut delivered = 0u32;
                         for i in 0..presses {
-                            if !shared.is_running() {
+                            if !shared.is_running() || superseded(&shared, generation) {
                                 break;
                             }
                             if i > 0
@@ -690,8 +811,14 @@ mod imp {
                                 if let Some(d) = duration_deadline {
                                     gap = gap.min(d);
                                 }
-                                if !wait_until(&shared, gap, freq, hr_timer, &abort) {
-                                    stop_for_abort(&shared, profile, &corner);
+                                if !wait_until(&shared, generation, gap, freq, hr_timer, &abort) {
+                                    stop_for_abort(
+                                        &shared,
+                                        profile,
+                                        &corner,
+                                        &move_watch,
+                                        generation,
+                                    );
                                     break;
                                 }
                                 if gap < gap_target {
@@ -707,14 +834,26 @@ mod imp {
                                 &mut rng,
                             ) * hold_scale)
                                 .clamp(0.5, hold_cap.max(0.5));
-                            if let Some(down_at) =
-                                do_click(&shared, profile, hold, &env, duration_deadline, &abort)
-                            {
-                                let mut st = crate::state::lock_mutex(&shared.stats);
-                                if i == 0 {
-                                    st.record_cycle(down_at, presses, contiguous);
+                            if let Some(down_at) = do_click(
+                                &shared,
+                                generation,
+                                profile,
+                                hold,
+                                &env,
+                                duration_deadline,
+                                &abort,
+                            ) {
+                                // A click that landed across a
+                                // stop -> restart belongs to the
+                                // old run; do not count it into
+                                // the new run's fresh stats.
+                                if !superseded(&shared, generation) {
+                                    let mut st = crate::state::lock_mutex(&shared.stats);
+                                    if i == 0 {
+                                        st.record_cycle(down_at, presses, contiguous);
+                                    }
+                                    run_clicks = st.record_click();
                                 }
-                                run_clicks = st.record_click();
                                 delivered += 1;
                             }
                         }
@@ -724,7 +863,11 @@ mod imp {
                             if let Some((x, y)) = restore_to {
                                 set_cursor_pos(x, y);
                                 corner.ours.set(None);
-                                parked_at = None;
+                                // Parked = where we left the
+                                // pointer, so stop-on-move still
+                                // fires if the user grabs it
+                                // between clicks.
+                                move_watch.set_parked(get_cursor_pos().or(Some((x, y))));
                             }
                         }
                         if first_click_at.is_none() {
@@ -737,7 +880,10 @@ mod imp {
                             burst_count += delivered;
                         }
                         if burst > 0 && burst_count >= burst {
-                            burst_count = 0;
+                            // Carry the excess (a double press can
+                            // overshoot an odd N) so rests average
+                            // out to every N presses.
+                            burst_count -= burst;
                             // A run that just reached its click
                             // limit stops at the top of the loop
                             // instead of resting first: resting
@@ -747,17 +893,22 @@ mod imp {
                             let limit_hit =
                                 profile.repeat.limit_clicks && run_clicks >= profile.repeat.count;
                             if profile.random.burst_pause_ms > 0.0 && !limit_hit {
-                                // Rest = the burst pause, measured from
-                                // when the next click would have been due.
-                                let due =
-                                    next_deadline + ms_to_ticks(profile.click.interval_ms, freq);
-                                let mut until =
-                                    due + ms_to_ticks(profile.random.burst_pause_ms, freq);
+                                // Rest = the burst pause as the
+                                // silent gap after the last click,
+                                // same convention as Pause every.
+                                let mut until = next_deadline
+                                    + ms_to_ticks(profile.random.burst_pause_ms, freq);
                                 if let Some(cap) = duration_deadline {
                                     until = until.min(cap);
                                 }
-                                if !wait_until(&shared, until, freq, hr_timer, &abort) {
-                                    stop_for_abort(&shared, profile, &corner);
+                                if !wait_until(&shared, generation, until, freq, hr_timer, &abort) {
+                                    stop_for_abort(
+                                        &shared,
+                                        profile,
+                                        &corner,
+                                        &move_watch,
+                                        generation,
+                                    );
                                     break;
                                 }
                                 resume_after_rest = true;
@@ -780,6 +931,10 @@ mod imp {
             crate::diag::log(&format!(
                 "Klick: failed to spawn the click engine thread: {e}"
             ));
+            shared.set_startup_warning(
+                "The click engine could not start — clicking will not work. Restart Klick."
+                    .to_string(),
+            );
         }
     }
 
@@ -797,6 +952,7 @@ mod imp {
     /// it did not land.
     fn do_click(
         shared: &SharedState,
+        generation: u64,
         profile: &crate::config::Profile,
         hold_ms: f64,
         env: &Env,
@@ -815,7 +971,7 @@ mod imp {
             if let Some(cap) = cap {
                 up_at = up_at.min(cap);
             }
-            let _ = wait_until(shared, up_at, freq, env.timer, abort);
+            let _ = wait_until(shared, generation, up_at, freq, env.timer, abort);
             if INJECTED_KEY.swap(0, Ordering::SeqCst) == key
                 && send_input(&[key_input(key, true)]) != 1
             {
@@ -841,7 +997,7 @@ mod imp {
         if let Some(cap) = cap {
             up_at = up_at.min(cap);
         }
-        let _ = wait_until(shared, up_at, freq, env.timer, abort);
+        let _ = wait_until(shared, generation, up_at, freq, env.timer, abort);
 
         if INJECTED_BUTTON.swap(NO_BUTTON, Ordering::SeqCst) == button_index(click_button)
             && send_input(&[mouse_input(0, 0, up_data, up_flag)]) != 1

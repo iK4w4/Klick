@@ -110,7 +110,7 @@ mod imp {
     fn tray_icon(active: bool) -> Option<tray_icon::Icon> {
         // 32px is the size Windows asks for; the generator
         // supersamples, so the rounded tile stays smooth.
-        tray_icon::Icon::from_rgba(icon::rgba(32, active), 32, 32).ok()
+        tray_icon::Icon::from_rgba(icon::tray_rgba(32, active), 32, 32).ok()
     }
 
     impl Tray {
@@ -122,22 +122,22 @@ mod imp {
             if let Ok(mut slot) = TRAY_WAKE_CTX.lock() {
                 *slot = Some(ctx.clone());
             }
-            MenuEvent::set_event_handler(Some(|ev| {
-                if let Ok(slot) = TRAY_WAKE_CTX.lock() {
-                    if let Some(c) = &*slot {
-                        c.request_repaint();
-                    }
+            // Send FIRST, then wake: waking first lets the UI
+            // frame run and drain an empty channel, after which
+            // the queued event sits unseen until some unrelated
+            // repaint (a lost wake, worst while hidden). The
+            // context is cloned out and the lock dropped before
+            // request_repaint, so foreign code never runs under
+            // the lock.
+            fn forward_and_wake(ev: TrayUiEvent) {
+                let _ = tray_events().0.send(ev);
+                let ctx = TRAY_WAKE_CTX.lock().ok().and_then(|slot| slot.clone());
+                if let Some(c) = ctx {
+                    c.request_repaint();
                 }
-                let _ = tray_events().0.send(TrayUiEvent::Menu(ev));
-            }));
-            TrayIconEvent::set_event_handler(Some(|ev| {
-                if let Ok(slot) = TRAY_WAKE_CTX.lock() {
-                    if let Some(c) = &*slot {
-                        c.request_repaint();
-                    }
-                }
-                let _ = tray_events().0.send(TrayUiEvent::Icon(ev));
-            }));
+            }
+            MenuEvent::set_event_handler(Some(|ev| forward_and_wake(TrayUiEvent::Menu(ev))));
+            TrayIconEvent::set_event_handler(Some(|ev| forward_and_wake(TrayUiEvent::Icon(ev))));
 
             let show_item = MenuItem::new("Show window", true, None);
             let exit_item = MenuItem::new("Exit", true, None);

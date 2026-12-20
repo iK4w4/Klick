@@ -1,95 +1,186 @@
-//! One palette, one set of metrics. Klick keeps a calm
-//! slate surface, a mint accent for "live", and soft, low-contrast
-//! cards. Both themes are kept current so switching is instant.
+//! Klick in Folio's design language, remastered (round 3).
+//!
+//! Round 2 ran Folio's derivation at full tint and the whole window
+//! washed green: bg, panels and fields were one hue at one volume.
+//! The remaster keeps the derivation but deepens and desaturates the
+//! base slots, so the hierarchy reads by lightness — darkest bg,
+//! panel a step up, fields recessed into the panel — and mint is
+//! reserved for the accent alone.
+//!
+//! Folio is a derivation, not a fixed scheme: six palette slots turn
+//! into every token (see ds12-audit/FOLIO-STYLE.md for the measured
+//! values). Klick keeps its mint in the accent slots and runs the
+//! same formulas: deep tinted bg, glass panels a step up, cream-mint
+//! text, muted/faint as mixes toward bg, and accent as a 135°
+//! gradient. The backdrop is deliberately flat: decorative glows
+//! behind opaque panels only showed in the margins and read as a
+//! green leak around the panel corners.
 
-use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke, TextStyle, Visuals};
 
-pub const ACCENT_DARK: Color32 = Color32::from_rgb(92, 242, 176);
-pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(9, 143, 98);
+fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t)
+}
+
+// Palette slots, Folio stack order. Slot 4 is Klick's shipped mint,
+// slot 3 its deeper gradient end, slot 5 the cream-mint text colour.
+const S1: Color32 = Color32::from_rgb(0x0E, 0x14, 0x11);
+const S2: Color32 = Color32::from_rgb(0x2A, 0x4A, 0x3A);
+const S3: Color32 = Color32::from_rgb(0x12, 0xC9, 0x86);
+const S4: Color32 = Color32::from_rgb(0x5C, 0xF2, 0xB0);
+const S5: Color32 = Color32::from_rgb(0xE2, 0xF7, 0xEA);
 
 pub fn body_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(9, 12, 17)
+        S1
     } else {
-        Color32::from_rgb(243, 246, 250)
+        // 0.30 (not 0.42): panel-vs-body separation in light was
+        // only 1.04:1, so panels separated mainly by their shadow.
+        mix(S5, Color32::WHITE, 0.30)
     }
 }
 
-pub fn card_fill(dark: bool) -> Color32 {
+/// Folio `glass_solid`: the panel fill.
+pub fn panel_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(18, 23, 31)
+        mix(S1, S2, 0.34)
     } else {
-        Color32::WHITE
+        mix(S5, Color32::WHITE, 0.78)
     }
 }
 
-pub fn card_stroke(dark: bool) -> Color32 {
+/// Folio `raised`.
+pub fn raised_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(32, 41, 53)
+        mix(S1, S2, 0.52)
     } else {
-        Color32::from_rgb(220, 226, 234)
+        mix(S5, Color32::WHITE, 0.18)
     }
 }
 
+/// Folio `glass_border`: text colour at 16% (dark) / slot1 at 12%.
+pub fn glass_border(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgba_unmultiplied(S5.r(), S5.g(), S5.b(), 48)
+    } else {
+        Color32::from_rgba_unmultiplied(S1.r(), S1.g(), S1.b(), 46)
+    }
+}
+
+/// Folio `glass_highlight`: 1 px line inside the top edge.
+pub fn highlight(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgba_unmultiplied(S5.r(), S5.g(), S5.b(), 26)
+    } else {
+        Color32::from_white_alpha(128)
+    }
+}
+
+pub fn border(dark: bool) -> Color32 {
+    if dark {
+        mix(S1, S5, 0.14)
+    } else {
+        mix(S1, body_fill(false), 0.82)
+    }
+}
+
+pub fn border_strong(dark: bool) -> Color32 {
+    // Stepped so field/test-pad boundaries read ~3:1 on the panel
+    // in both themes (the old mixes measured 2.3:1 / 2.0:1).
+    mix(
+        body_fill(dark),
+        strong_text(dark),
+        if dark { 0.40 } else { 0.44 },
+    )
+}
+
+/// Recessed field: bg at 40% over the panel, as a solid.
 pub fn field_fill(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(11, 15, 21)
-    } else {
-        Color32::from_rgb(238, 242, 247)
-    }
+    mix(panel_fill(dark), body_fill(dark), 0.55)
 }
 
 pub fn hover_fill(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(34, 43, 56)
-    } else {
-        Color32::from_rgb(228, 234, 242)
-    }
+    // Ghost recipe: glass + accent mix grows with hover.
+    mix(
+        panel_fill(dark),
+        accent2(dark),
+        if dark { 0.12 } else { 0.10 },
+    )
 }
 
 pub fn strong_text(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(234, 240, 247)
+        S5
     } else {
-        Color32::from_rgb(21, 28, 38)
+        S1
     }
 }
 
 pub fn muted_text(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(136, 150, 168)
+        mix(S5, S1, 0.32)
     } else {
-        Color32::from_rgb(99, 112, 128)
+        mix(S1, body_fill(false), 0.30)
     }
 }
 
 pub fn faint_text(dark: bool) -> Color32 {
+    // 0.40 both ways keeps small faint text at/above 4.5:1 on the
+    // panel, field and body fills (0.44/0.42 dipped below on the
+    // raised/body fills).
     if dark {
-        Color32::from_rgb(96, 109, 126)
+        mix(S5, S1, 0.40)
     } else {
-        Color32::from_rgb(140, 151, 166)
+        mix(S1, body_fill(false), 0.40)
     }
 }
 
+/// Gradient start (Folio dark accent = slot4; light seeds from slot3
+/// stepped darker so on-accent text clears contrast).
 pub fn accent(dark: bool) -> Color32 {
     if dark {
-        ACCENT_DARK
+        S4
     } else {
-        ACCENT_LIGHT
+        // Dark enough that white on-accent text clears contrast at
+        // the gradient's light end too.
+        rgb(0x08, 0x85, 0x5E)
+    }
+}
+
+/// Gradient end (slot3; light stepped darker).
+pub fn accent2(dark: bool) -> Color32 {
+    if dark {
+        S3
+    } else {
+        rgb(0x06, 0x70, 0x4F)
+    }
+}
+
+/// Accent as text, stepped to clear 4.5:1 on the panel.
+pub fn accent_text(dark: bool) -> Color32 {
+    if dark {
+        S4
+    } else {
+        rgb(0x07, 0x6B, 0x4A)
     }
 }
 
 pub fn accent_soft(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(24, 58, 47)
-    } else {
-        Color32::from_rgb(219, 246, 235)
-    }
+    // Choice-button chosen tint: glass + 14% accent.
+    mix(
+        panel_fill(dark),
+        accent2(dark),
+        if dark { 0.24 } else { 0.16 },
+    )
 }
 
 pub fn on_accent(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(7, 22, 16)
+        rgb(0x07, 0x1F, 0x16)
     } else {
         Color32::WHITE
     }
@@ -97,48 +188,76 @@ pub fn on_accent(dark: bool) -> Color32 {
 
 pub fn danger(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(255, 116, 110)
+        rgb(0xF8, 0x71, 0x71)
     } else {
-        Color32::from_rgb(193, 52, 45)
+        rgb(0xDC, 0x26, 0x26)
     }
 }
 
 pub fn danger_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(196, 64, 60)
+        rgb(0xC4, 0x40, 0x3C)
     } else {
-        Color32::from_rgb(206, 66, 58)
+        rgb(0xCE, 0x42, 0x3A)
     }
 }
 
 pub fn warn(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(255, 197, 92)
+        rgb(0xFB, 0xBF, 0x24)
     } else {
-        Color32::from_rgb(160, 106, 9)
+        // Amber-700: the 600 step washed out on the light panel.
+        rgb(0xB4, 0x53, 0x09)
     }
 }
 
 pub fn info(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(132, 198, 255)
+        rgb(0x84, 0xC6, 0xFF)
     } else {
-        Color32::from_rgb(24, 108, 176)
+        rgb(0x18, 0x6C, 0xB0)
     }
 }
 
+/// Switch off track: text at 16% over the panel, as a solid.
 pub fn switch_off(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(51, 62, 76)
-    } else {
-        Color32::from_rgb(200, 210, 222)
-    }
+    // Light needs a deeper track or the white knob edge vanishes
+    // against it (was 1.44:1).
+    mix(
+        panel_fill(dark),
+        strong_text(dark),
+        if dark { 0.16 } else { 0.26 },
+    )
 }
 
-/// Card surface radius.
-pub const CARD_R: f32 = 14.0;
-/// Corner radius of controls nested inside a card.
-pub const INNER_R: f32 = 9.0;
+// ---------------------------------------------------------------------------
+// Metrics (Folio spacing scale 4/8/12/16/24, target 32)
+// ---------------------------------------------------------------------------
+
+pub fn card_r() -> f32 {
+    20.0 // panel radius
+}
+
+pub fn inner_r() -> f32 {
+    11.0 // button radius
+}
+
+pub fn card_gap() -> f32 {
+    16.0
+}
+
+/// Panel shadow: neutral and tight. An accent-tinted, wide-blur
+/// shadow stacked in the 16 pt window margins and the inter-panel
+/// gap and read as green glow pouring around the corners; a plain
+/// dark shadow only separates the panel from the flat backdrop.
+pub fn panel_shadow(dark: bool) -> Shadow {
+    Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 34 } else { 22 }),
+    }
+}
 
 pub fn apply(ctx: &egui::Context, dark: bool) {
     use egui::Theme;
@@ -146,16 +265,39 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         let is_dark = theme == Theme::Dark;
         ctx.style_mut_of(theme, |style| {
             style.visuals = visuals(is_dark);
-            style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-            style.spacing.button_padding = egui::vec2(10.0, 6.0);
-            style.spacing.interact_size = egui::vec2(36.0, 30.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+            style.spacing.button_padding = egui::vec2(14.0, 7.0);
+            style.spacing.interact_size = egui::vec2(36.0, 34.0);
+            style.spacing.slider_rail_height = 6.0;
+            // Scroll bar always visible when content overflows
+            // (dormant opacity instead of fading to nothing), in
+            // allocated space so it never paints over a panel border.
+            style.spacing.scroll.floating = true;
+            style.spacing.scroll.floating_width = 6.0;
+            style.spacing.scroll.bar_width = 10.0;
+            style.spacing.scroll.bar_inner_margin = 4.0;
+            // No scroll fade: the default 20pt body-colour wash
+            // painted over panel content at the viewport edges.
+            style.spacing.scroll.fade.strength = 0.0;
+            style.spacing.scroll.fade.size = 0.0;
+            // The bar overlays the scroll frame's right margin
+            // (see App::draw) instead of allocating width, so its
+            // appearance never shifts the panels or flips the
+            // two-column layout at 912-923 wide.
+            style.spacing.scroll.floating_allocated_width = 0.0;
+            style.spacing.scroll.dormant_handle_opacity = 0.55;
+            style.spacing.scroll.dormant_background_opacity = 0.18;
+            style.spacing.scroll.active_handle_opacity = 0.8;
             style.spacing.indent = 14.0;
+            // Tooltips wrap inside a minimum-width window instead
+            // of the 500pt stock width overflowing it.
+            style.spacing.tooltip_width = 320.0;
             style
                 .text_styles
-                .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
+                .insert(TextStyle::Body, FontId::new(12.5, FontFamily::Proportional));
             style.text_styles.insert(
                 TextStyle::Button,
-                FontId::new(13.0, FontFamily::Name("bold".into())),
+                FontId::new(12.5, FontFamily::Name("bold".into())),
             );
             style.text_styles.insert(
                 TextStyle::Heading,
@@ -163,11 +305,11 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
             );
             style.text_styles.insert(
                 TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
+                FontId::new(11.0, FontFamily::Proportional),
             );
             style.text_styles.insert(
                 TextStyle::Monospace,
-                FontId::new(12.5, FontFamily::Monospace),
+                FontId::new(11.5, FontFamily::Monospace),
             );
         });
     }
@@ -182,73 +324,77 @@ fn visuals(dark: bool) -> Visuals {
     };
     let text = strong_text(dark);
     let muted = muted_text(dark);
-    let accent = accent(dark);
-    let card = card_fill(dark);
-    let border = card_stroke(dark);
-    let field = field_fill(dark);
 
     v.override_text_color = Some(text);
     v.panel_fill = body_fill(dark);
-    v.window_fill = card;
-    v.window_stroke = Stroke::new(1.0, border);
-    v.faint_bg_color = if dark {
-        Color32::from_rgb(22, 28, 37)
-    } else {
-        Color32::from_rgb(239, 243, 248)
-    };
-    v.extreme_bg_color = field;
+    v.window_fill = raised_fill(dark);
+    v.window_stroke = Stroke::new(1.0, glass_border(dark));
+    v.window_shadow = panel_shadow(dark);
+    v.popup_shadow = v.window_shadow;
+    v.faint_bg_color = raised_fill(dark);
+    v.extreme_bg_color = field_fill(dark);
     v.hyperlink_color = info(dark);
     v.warn_fg_color = warn(dark);
     v.error_fg_color = danger(dark);
-    v.selection.bg_fill = accent_soft(dark);
-    v.selection.stroke = Stroke::new(1.0, accent);
+    v.selection.bg_fill = accent2(dark);
+    // egui paints selected combo rows / selected text in the
+    // selection stroke colour: accent_text on accent2 measured
+    // 1.5:1 dark and 1.1:1 light (nearly invisible). On-accent
+    // is the readable pairing.
+    v.selection.stroke = Stroke::new(1.0, on_accent(dark));
+    // Stock popups/tooltips follow the app radii, and the text
+    // caret is accent instead of stock blue.
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(12);
+    v.text_cursor.stroke = Stroke::new(2.0, accent_text(dark));
+    // Locked-while-running / capture-gated areas dim once, gently:
+    // the default 0.5 washed selected segments and labels out.
+    v.disabled_alpha = 0.78;
     v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
 
-    let radius = CornerRadius::same(INNER_R.round() as u8);
-
-    v.widgets.noninteractive.bg_fill = card;
-    v.widgets.noninteractive.weak_bg_fill = card;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
+    // Stock controls (fields, combo boxes): recessed fill, quiet
+    // border, radius 12 — Folio's text field.
+    let field_r = CornerRadius::same(10);
+    v.widgets.noninteractive.bg_fill = panel_fill(dark);
+    v.widgets.noninteractive.weak_bg_fill = panel_fill(dark);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, glass_border(dark));
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, muted);
-    v.widgets.noninteractive.corner_radius = radius;
+    v.widgets.noninteractive.corner_radius = field_r;
 
-    v.widgets.inactive.bg_fill = if dark {
-        Color32::from_rgb(28, 35, 46)
-    } else {
-        Color32::from_rgb(236, 241, 246)
-    };
-    v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
+    v.widgets.inactive.bg_fill = field_fill(dark);
+    v.widgets.inactive.weak_bg_fill = field_fill(dark);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, border_strong(dark));
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
-    v.widgets.inactive.corner_radius = radius;
+    v.widgets.inactive.corner_radius = field_r;
 
-    v.widgets.hovered.bg_fill = hover_fill(dark);
-    v.widgets.hovered.weak_bg_fill = hover_fill(dark);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+    v.widgets.hovered.bg_fill = mix(field_fill(dark), accent2(dark), 0.08);
+    v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(border_strong(dark), accent2(dark), 0.40));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
-    v.widgets.hovered.corner_radius = radius;
+    v.widgets.hovered.corner_radius = field_r;
     v.widgets.hovered.expansion = 0.0;
 
-    v.widgets.active.bg_fill = accent;
-    v.widgets.active.weak_bg_fill = accent;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, accent);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, on_accent(dark));
-    v.widgets.active.corner_radius = radius;
+    v.widgets.active.bg_fill = accent(dark);
+    v.widgets.active.weak_bg_fill = accent(dark);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, accent2(dark));
+    v.widgets.active.fg_stroke = Stroke::new(2.0, on_accent(dark));
+    v.widgets.active.corner_radius = field_r;
 
     v.widgets.open.bg_fill = v.widgets.hovered.bg_fill;
     v.widgets.open.weak_bg_fill = v.widgets.hovered.weak_bg_fill;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, accent);
+    v.widgets.open.bg_stroke = v.widgets.hovered.bg_stroke;
     v.widgets.open.fg_stroke = Stroke::new(1.0, text);
-    v.widgets.open.corner_radius = radius;
+    v.widgets.open.corner_radius = field_r;
 
     v
 }
 
-/// Small uppercase caption.
+/// Section caption: 11 semibold muted (Folio section label).
 pub fn caption(text: &str, dark: bool) -> egui::RichText {
     egui::RichText::new(text.to_uppercase())
         .font(egui::FontId::new(
-            10.5,
+            11.5,
             egui::FontFamily::Name("bold".into()),
         ))
         .color(muted_text(dark))
