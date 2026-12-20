@@ -49,9 +49,14 @@ pub fn wake_ui() {
 /// idle window still costs zero wakeups.
 static UI_TICK: (Mutex<Option<std::time::Instant>>, Condvar) = (Mutex::new(None), Condvar::new());
 static UI_TICK_THREAD: std::sync::Once = std::sync::Once::new();
+static UI_TICK_SPAWN_FAILED: AtomicBool = AtomicBool::new(false);
+static UI_TICK_FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Publish (or clear, with `None`) the next timed UI wake.
-pub fn arm_ui_tick(after: Option<std::time::Duration>) {
+/// A watchdog that could not spawn is a startup warning, not
+/// a log line: without it time-based text can freeze until
+/// the next input event, and the user must be told.
+pub fn arm_ui_tick(after: Option<std::time::Duration>, shared: &SharedState) {
     UI_TICK_THREAD.call_once(|| {
         let spawned = std::thread::Builder::new()
             .name("klick-ui-tick".into())
@@ -81,8 +86,17 @@ pub fn arm_ui_tick(after: Option<std::time::Duration>) {
             });
         if spawned.is_err() {
             crate::diag::log("Klick: UI tick watchdog failed to start");
+            UI_TICK_SPAWN_FAILED.store(true, Ordering::SeqCst);
         }
     });
+    if UI_TICK_SPAWN_FAILED.load(Ordering::SeqCst)
+        && !UI_TICK_FAILURE_REPORTED.swap(true, Ordering::SeqCst)
+    {
+        shared.set_startup_warning(
+            "A background timer could not start — on-screen times may not update on their own. Restart Klick."
+                .to_string(),
+        );
+    }
     let (lock, cvar) = &UI_TICK;
     *lock_mutex(lock) = after.map(|d| std::time::Instant::now() + d);
     cvar.notify_all();
@@ -194,11 +208,17 @@ impl SharedState {
                 );
                 self.emergency.store(false, Ordering::SeqCst);
                 *lock_write(&self.auto_stop_reason) = None;
-                lock_mutex(&self.stats).begin_run(target_interval_ms, jitter_on);
-                // New epoch BEFORE the run goes live, so an
-                // engine still unwinding the previous run sees
-                // the mismatch and drops its stale locals.
+                // New epoch BEFORE the stats reset and before
+                // the run goes live. The order against the
+                // stats lock is load-bearing: the engine
+                // re-checks the generation while holding that
+                // lock before recording, so either it records
+                // into the old run and this reset wipes it, or
+                // it sees the new epoch and records nothing.
+                // Bumping after the reset left a window where
+                // an old click landed in the new run's stats.
                 self.run_generation.fetch_add(1, Ordering::SeqCst);
+                lock_mutex(&self.stats).begin_run(target_interval_ms, jitter_on);
                 self.running.store(true, Ordering::SeqCst);
                 let (lock, cvar) = &self.run_signal;
                 *lock_mutex(lock) = true;
@@ -221,9 +241,49 @@ impl SharedState {
         self.run_generation.load(Ordering::SeqCst)
     }
 
+    /// Record one landed click for run `generation`, or
+    /// nothing when that run was superseded. The generation
+    /// is re-checked WHILE HOLDING the stats lock: checking
+    /// before the lock left a stop -> restart window where
+    /// the old run's click landed in the new run's fresh
+    /// stats. Returns the run's click count when recorded.
+    pub fn record_click_if_current(&self, generation: u64) -> Option<u64> {
+        let mut stats = lock_mutex(&self.stats);
+        if self.run_generation() != generation {
+            return None;
+        }
+        Some(stats.record_click())
+    }
+
+    /// Record a click cycle for run `generation`, with the
+    /// same under-lock generation re-check as
+    /// `record_click_if_current`.
+    pub fn record_cycle_if_current(
+        &self,
+        generation: u64,
+        at: std::time::Instant,
+        delivered: u32,
+        contiguous: bool,
+    ) -> bool {
+        let mut stats = lock_mutex(&self.stats);
+        if self.run_generation() != generation {
+            return false;
+        }
+        stats.record_cycle(at, delivered, contiguous);
+        true
+    }
+
     /// Record a background-thread spawn failure for the UI.
+    /// First warning wins: the engine spawns before the tray and
+    /// the other helpers, so the earliest failure is the most
+    /// serious one (a dead engine must not be hidden behind a
+    /// later tray warning in the single footer slot).
     pub fn set_startup_warning(&self, message: String) {
-        *lock_write(&self.startup_warning) = Some(message);
+        let mut slot = lock_write(&self.startup_warning);
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+        drop(slot);
         wake_ui();
     }
 
@@ -423,6 +483,19 @@ mod tests {
     }
 
     #[test]
+    fn first_startup_warning_wins() {
+        // The engine spawns first; a later tray/helper failure
+        // must not hide the dead-engine warning.
+        let s = SharedState::new(ConfigFile::default());
+        s.set_startup_warning("engine dead".to_string());
+        s.set_startup_warning("tray failed".to_string());
+        assert_eq!(
+            lock_read(&s.startup_warning).as_deref(),
+            Some("engine dead")
+        );
+    }
+
+    #[test]
     fn hold_run_flag_matches_how_it_started() {
         // A Hold-mode run started from the UI is a normal run
         // (it must not stop instantly); only the hotkey-held
@@ -505,6 +578,27 @@ mod tests {
         assert_eq!(s.run_generation(), g1);
         assert!(s.start_by_trigger());
         assert_ne!(s.run_generation(), g1);
+        assert!(s.stop(None));
+    }
+
+    #[test]
+    fn superseded_run_cannot_record_into_the_new_run() {
+        // The stats race: a click from the old run that lands
+        // across a stop -> restart must not count into the
+        // new run, for clicks or cycles.
+        let s = SharedState::new(ConfigFile::default());
+        assert!(s.start());
+        let old = s.run_generation();
+        assert_eq!(s.record_click_if_current(old), Some(1));
+        assert!(s.record_cycle_if_current(old, std::time::Instant::now(), 1, false));
+        assert!(s.stop(None));
+        assert!(s.start());
+        let new = s.run_generation();
+        assert_ne!(old, new);
+        assert_eq!(s.record_click_if_current(old), None);
+        assert!(!s.record_cycle_if_current(old, std::time::Instant::now(), 1, true));
+        assert_eq!(lock_mutex(&s.stats).run_clicks, 0);
+        assert_eq!(s.record_click_if_current(new), Some(1));
         assert!(s.stop(None));
     }
 

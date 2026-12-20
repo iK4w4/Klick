@@ -18,7 +18,7 @@
 //! The binding type itself is pure logic and unit-tested on any OS; only
 //! the `#[cfg(windows)]` implementation below touches Win32.
 
-use crate::config::ClickButton;
+use crate::config::{ClickButton, PositionMode, PressTarget};
 use crate::state::SharedState;
 use std::sync::Arc;
 
@@ -188,6 +188,26 @@ pub fn mouse_button_vk(b: ClickButton) -> i32 {
     }
 }
 
+/// True while a live run moves the cursor itself: a mouse
+/// target in Spot / Area / Route mode. The hook watchdog's
+/// own-activity probe must not count that movement as the
+/// user working the mouse, or typing during a long-interval
+/// run false-reinstalls the healthy mouse hook.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn engine_moves_cursor(running: bool, target: Option<PressTarget>, mode: PositionMode) -> bool {
+    running && matches!(target, Some(PressTarget::Mouse(_))) && mode != PositionMode::Cursor
+}
+
+/// True when an async-down reading is the engine's own
+/// injected press, not the user: the current click target
+/// while a run is live. The watchdog's own-activity probes
+/// skip it, or a long press hold false-reinstalls the
+/// healthy hook for that device.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn activity_is_own_press(running: bool, target: Option<PressTarget>, pressed: PressTarget) -> bool {
+    running && target == Some(pressed)
+}
+
 // ---------------------------------------------------------------------------
 // PHYSICAL HELD STATE — what Hold mode reads.
 //
@@ -303,6 +323,27 @@ pub fn clear_pad_rect() {
     for slot in &PAD_RECT {
         slot.store(0, Relaxed);
     }
+}
+
+/// One key press recorded for a capture, stamped at press
+/// time with whether it WAS the emergency chord. Sampling
+/// the modifiers when the UI polls the slot is too late: a
+/// fast Ctrl+Shift+F12 released before the poll read as a
+/// plain F12 and answered the capture. The stamp is
+/// emergency-only — a plain F12 press stamps `false` and
+/// still answers a trigger capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedKeyPress {
+    pub vk: u32,
+    pub emergency_chord: bool,
+}
+
+/// Must this captured key be refused as a capture answer
+/// because it is the emergency chord? The press-time stamp
+/// decides; modifiers still held at poll time are the
+/// fallback for a press a path recorded without a stamp.
+pub fn capture_is_emergency_chord(press: CapturedKeyPress, modifiers_held_now: bool) -> bool {
+    press.vk == 0x7B && (press.emergency_chord || modifiers_held_now)
 }
 
 /// Ctrl+Shift held right now, from the hook-maintained key
@@ -890,7 +931,14 @@ mod imp {
     }
 
     fn is_our_injection(injected: bool, t: crate::config::PressTarget) -> bool {
-        injected && TARGET_CODE.load(Ordering::Relaxed) == target_code(&t)
+        // The click target's injected events are ours; so is
+        // an injected press the engine latch still owns after
+        // a stop (target changed since it went down). The
+        // injected flag keeps physical presses — and other
+        // apps' remapped buttons — visible either way.
+        injected
+            && (TARGET_CODE.load(Ordering::Relaxed) == target_code(&t)
+                || crate::engine::injected_suppression().contains(&t))
     }
 
     fn key_down(vk: i32) -> bool {
@@ -1502,14 +1550,30 @@ mod imp {
             unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok() }
         };
         // Own-device activity: any mouse button held, or the
-        // cursor moved since the last watchdog tick.
+        // cursor moved since the last watchdog tick. Engine-
+        // aware: while a run is live, the engine's own cursor
+        // moves (Spot / Area / Route) and its injected target
+        // button held down are not the user working the mouse
+        // — counting them false-reinstalled the healthy hook
+        // whenever the user typed during a long-interval run.
         let last_cursor = std::cell::Cell::new((i32::MIN, i32::MIN));
         let mouse_activity = move || {
+            let (running, target, mode) = HOOK_SHARED.get().map_or(
+                (false, None, crate::config::PositionMode::Cursor),
+                |shared| {
+                    let profile = crate::state::lock_read(&shared.profile);
+                    (
+                        shared.is_running(),
+                        Some(profile.click.target),
+                        profile.position.mode,
+                    )
+                },
+            );
             let mut pt = POINT::default();
             // SAFETY: Win32 FFI with a valid out-pointer.
             let moved = unsafe { GetCursorPos(&mut pt) }.is_ok()
                 && last_cursor.replace((pt.x, pt.y)) != (pt.x, pt.y);
-            moved
+            (moved && !super::engine_moves_cursor(running, target, mode))
                 || [
                     ClickButton::Left,
                     ClickButton::Right,
@@ -1518,7 +1582,14 @@ mod imp {
                     ClickButton::X2,
                 ]
                 .iter()
-                .any(|b| key_down(physical_vk(*b)))
+                .any(|b| {
+                    key_down(physical_vk(*b))
+                        && !super::activity_is_own_press(
+                            running,
+                            target,
+                            crate::config::PressTarget::Mouse(*b),
+                        )
+                })
         };
         if !run_hook_loop("mouse", &MOUSE_HOOK_TICK, install, mouse_activity) {
             let buttons = [
@@ -1536,8 +1607,17 @@ mod imp {
                         Some(crate::state::lock_read(&shared.profile).click.target),
                     )
                 });
+                // The engine's injected press (and its short
+                // post-release grace): edges on it are ours
+                // even after the run stopped — the stop can
+                // land between the injected down and this
+                // poll sampling it, and `running` alone then
+                // let our own click answer a capture or
+                // re-trigger a run.
+                let injected = crate::engine::injected_suppression();
                 for (i, b) in buttons.iter().enumerate() {
                     let down = key_down(physical_vk(*b));
+                    let pressed = crate::config::PressTarget::Mouse(*b);
                     // Freeze the held latch for the current click
                     // target while a run is live: this poll reads
                     // the async table, which the app's own clicks
@@ -1549,7 +1629,9 @@ mod imp {
                     // degraded path a trigger==target Hold run
                     // then ends by emergency stop / tray / limit,
                     // and reconcile heals the latch between runs.
-                    if !(running && target == Some(crate::config::PressTarget::Mouse(*b))) {
+                    // The same freeze covers an injected press
+                    // still outstanding after a stop.
+                    if !(running && target == Some(pressed)) && !injected.contains(&pressed) {
                         super::set_held_mouse(*b, down);
                     }
                     if down && !prev[i] {
@@ -1559,9 +1641,13 @@ mod imp {
                         // While a run is live, an edge on the
                         // click TARGET is the clicker itself —
                         // never a capture answer or a trigger (it
-                        // would toggle its own run off).
+                        // would toggle its own run off). After a
+                        // stop, the injected latch (plus grace)
+                        // says the same for the press that was
+                        // still outstanding; a physical press
+                        // after that is seen normally.
                         let own_click =
-                            running && target == Some(crate::config::PressTarget::Mouse(*b));
+                            injected.contains(&pressed) || (running && target == Some(pressed));
                         if !own_click {
                             record_button_press(*b);
                             let t = crate::config::PressTarget::Mouse(*b);
@@ -1580,22 +1666,29 @@ mod imp {
 
     // ---- low-level keyboard hook: held state + key capture ----
 
-    static KEY_CAPTURE: std::sync::OnceLock<std::sync::Mutex<Option<u32>>> =
+    static KEY_CAPTURE: std::sync::OnceLock<std::sync::Mutex<Option<super::CapturedKeyPress>>> =
         std::sync::OnceLock::new();
 
+    /// Record a press for capture, stamping NOW whether it
+    /// is the emergency chord (see `CapturedKeyPress`): by
+    /// the time the UI polls, a fast chord may be released.
     fn record_key_press(vk: u32) {
         // Pure modifiers are never a target by themselves.
         if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
             return;
         }
+        let press = super::CapturedKeyPress {
+            vk,
+            emergency_chord: is_emergency_chord(crate::config::PressTarget::Key { key: vk }),
+        };
         let slot = KEY_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
-            *guard = Some(vk);
+            *guard = Some(press);
         }
     }
 
     /// Drain the last recorded physical key press, if any.
-    pub fn poll_key_capture() -> Option<u32> {
+    pub fn poll_key_capture() -> Option<super::CapturedKeyPress> {
         let slot = KEY_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
         slot.lock().ok().and_then(|mut g| g.take())
     }
@@ -1668,7 +1761,25 @@ mod imp {
             unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0).ok() }
         };
         // Own-device activity: any non-mouse key held.
-        let keyboard_activity = || (0x08..=0xFE).any(key_down);
+        // Engine-aware, like the mouse probe: the engine's
+        // injected key target held down during a press is not
+        // the user typing.
+        let keyboard_activity = || {
+            let (running, target) = HOOK_SHARED.get().map_or((false, None), |shared| {
+                (
+                    shared.is_running(),
+                    Some(crate::state::lock_read(&shared.profile).click.target),
+                )
+            });
+            (0x08..=0xFE).any(|vk| {
+                key_down(vk)
+                    && !super::activity_is_own_press(
+                        running,
+                        target,
+                        crate::config::PressTarget::Key { key: vk as u32 },
+                    )
+            })
+        };
         if !run_hook_loop("keyboard", &KEY_HOOK_TICK, install, keyboard_activity) {
             // Fallback: poll every VK (rising edge = press). Own
             // injected keys are visible to this poll — a degraded
@@ -1684,15 +1795,20 @@ mod imp {
                         Some(crate::state::lock_read(&shared.profile).click.target),
                     )
                 });
+                // Injected press still outstanding (or in its
+                // release grace) after a stop: ours, exactly
+                // as in the mouse fallback.
+                let injected = crate::engine::injected_suppression();
                 for vk in 0x08u32..=0xFE {
                     let down = key_down(vk as i32);
                     let i = vk as usize;
+                    let pressed = crate::config::PressTarget::Key { key: vk };
                     // Freeze the click target's latch while a run
                     // is live, exactly as the mouse fallback:
                     // our own injected key-ups clear the async
                     // table mid-hold and would stop a
                     // trigger==target Hold run after one press.
-                    if !(running && target == Some(crate::config::PressTarget::Key { key: vk })) {
+                    if !(running && target == Some(pressed)) && !injected.contains(&pressed) {
                         super::set_held_key(vk, down);
                     }
                     if down && !prev[i] {
@@ -1701,14 +1817,16 @@ mod imp {
                         // tell the app's own injected keys from
                         // physical ones, so while a run is live
                         // an edge on the click TARGET key is the
-                        // clicker itself. (Trade-off, same as
-                        // the mouse path: in fallback mode a
-                        // trigger that IS the target cannot stop
-                        // its own Toggle run — the hook path,
-                        // which filters injected events exactly,
-                        // has no such limit.)
+                        // clicker itself, and after a stop the
+                        // injected latch says the same for the
+                        // press still outstanding. (Trade-off,
+                        // same as the mouse path: in fallback
+                        // mode a trigger that IS the target
+                        // cannot stop its own Toggle run — the
+                        // hook path, which filters injected
+                        // events exactly, has no such limit.)
                         let own_click =
-                            running && target == Some(crate::config::PressTarget::Key { key: vk });
+                            injected.contains(&pressed) || (running && target == Some(pressed));
                         if !own_click {
                             if vk == 0x1B {
                                 super::note_escape_press();
@@ -1864,13 +1982,30 @@ mod imp {
     /// `seed_key_scan`). The UI polls this every frame while it listens
     /// for a key, so a key press registers even if the hook is blocked
     /// or slow.
-    pub fn poll_async_key_edge(prev: &mut [bool; 256]) -> Option<u32> {
+    pub fn poll_async_key_edge(prev: &mut [bool; 256]) -> Option<super::CapturedKeyPress> {
         let mut found = None;
+        // Our own injected key (outstanding, or in its
+        // release grace after a stop) must never answer a
+        // capture: this table cannot tell it from physical.
+        let injected = crate::engine::injected_suppression();
         for vk in 0x08u32..=0xFE {
             let down = key_down(vk as i32);
             let i = vk as usize;
-            if down && !prev[i] && found.is_none() && capturable_vk(vk) {
-                found = Some(vk);
+            if down
+                && !prev[i]
+                && found.is_none()
+                && capturable_vk(vk)
+                && !injected.contains(&crate::config::PressTarget::Key { key: vk })
+            {
+                found = Some(super::CapturedKeyPress {
+                    vk,
+                    // Stamped at the edge this poll sees; the
+                    // hook slot's stamp covers a chord
+                    // released before this frame.
+                    emergency_chord: is_emergency_chord(crate::config::PressTarget::Key {
+                        key: vk,
+                    }),
+                });
             }
             prev[i] = down;
         }
@@ -1944,6 +2079,14 @@ mod imp {
                 crate::diag::log("Klick: hotkey release missed by the hook; repaired");
             }
             super::TRIGGER_DOWN.store(out.down, Ordering::Relaxed);
+            // Our own injected press still outstanding after
+            // a stop (target changed since, so trigger ==
+            // injected): the async edge is the clicker, not
+            // the user. The tracker still follows the
+            // release, so the next physical press edges fresh.
+            if out.pressed && crate::engine::injected_suppression().contains(&trigger) {
+                continue;
+            }
             if out.pressed {
                 // The hook's press-time stamp is authoritative;
                 // sampling capture/emergency state now (up to
@@ -2013,7 +2156,7 @@ mod imp {
 
     pub fn spawn_hotkeys(_shared: Arc<SharedState>) {}
     pub fn set_click_target(_t: &crate::config::PressTarget) {}
-    pub fn poll_async_key_edge(_prev: &mut [bool; 256]) -> Option<u32> {
+    pub fn poll_async_key_edge(_prev: &mut [bool; 256]) -> Option<super::CapturedKeyPress> {
         None
     }
     pub fn seed_key_scan(_prev: &mut [bool; 256]) {}
@@ -2027,7 +2170,7 @@ mod imp {
         None
     }
     pub fn clear_button_capture() {}
-    pub fn poll_key_capture() -> Option<u32> {
+    pub fn poll_key_capture() -> Option<super::CapturedKeyPress> {
         None
     }
     pub fn clear_key_capture() {}
@@ -2161,6 +2304,34 @@ mod tests {
     }
 
     #[test]
+    fn fast_emergency_chord_stamp_survives_release_before_poll() {
+        // Pressed as Ctrl+Shift+F12, released before the UI
+        // poll: modifiers read up, but the press-time stamp
+        // still refuses it as a capture answer.
+        let chord = CapturedKeyPress {
+            vk: 0x7B,
+            emergency_chord: true,
+        };
+        assert!(capture_is_emergency_chord(chord, false));
+        // Plain F12 stamps false and answers normally when
+        // no modifiers are held at poll time either.
+        let plain = CapturedKeyPress {
+            vk: 0x7B,
+            emergency_chord: false,
+        };
+        assert!(!capture_is_emergency_chord(plain, false));
+        // Modifiers still held at poll time remain a fallback.
+        assert!(capture_is_emergency_chord(plain, true));
+        // The stamp is emergency-only: another key pressed
+        // with Ctrl+Shift held is a normal capture answer.
+        let other = CapturedKeyPress {
+            vk: 0x41,
+            emergency_chord: false,
+        };
+        assert!(!capture_is_emergency_chord(other, true));
+    }
+
+    #[test]
     fn tracker_press_is_seen_from_either_source() {
         // Hook first (the usual order).
         let mut t = TriggerTracker::default();
@@ -2273,6 +2444,48 @@ mod tests {
         note_escape_press();
         clear_escape_press();
         assert!(!poll_escape_press(), "clear drops a stale press");
+    }
+
+    #[test]
+    fn watchdog_activity_ignores_the_engines_own_input() {
+        use crate::config::{ClickButton, PositionMode, PressTarget};
+        let mouse = Some(PressTarget::Mouse(ClickButton::Left));
+        let key = Some(PressTarget::Key { key: 0x41 });
+        // Cursor movement is the engine's only while a mouse-
+        // target run is live in a position mode.
+        assert!(engine_moves_cursor(true, mouse, PositionMode::Area));
+        assert!(engine_moves_cursor(true, mouse, PositionMode::Fixed));
+        assert!(engine_moves_cursor(true, mouse, PositionMode::Points));
+        assert!(!engine_moves_cursor(true, mouse, PositionMode::Cursor));
+        assert!(!engine_moves_cursor(true, key, PositionMode::Area));
+        assert!(!engine_moves_cursor(false, mouse, PositionMode::Area));
+        assert!(!engine_moves_cursor(true, None, PositionMode::Area));
+        // Async-down is the engine's only for the live target.
+        assert!(activity_is_own_press(
+            true,
+            mouse,
+            PressTarget::Mouse(ClickButton::Left)
+        ));
+        assert!(!activity_is_own_press(
+            true,
+            mouse,
+            PressTarget::Mouse(ClickButton::Right)
+        ));
+        assert!(activity_is_own_press(
+            true,
+            key,
+            PressTarget::Key { key: 0x41 }
+        ));
+        assert!(!activity_is_own_press(
+            true,
+            key,
+            PressTarget::Key { key: 0x42 }
+        ));
+        assert!(!activity_is_own_press(
+            false,
+            mouse,
+            PressTarget::Mouse(ClickButton::Left)
+        ));
     }
 
     #[test]

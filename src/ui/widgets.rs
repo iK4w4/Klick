@@ -15,22 +15,79 @@ fn shadow_rect(ui: &Ui, rect: Rect, radius: f32, shadow: egui::Shadow) {
     ui.painter().add(egui::Shape::Rect(shape));
 }
 
+/// Fill + border as ONE rounded-rect shape. Painting them as two
+/// shapes double-antialiases the same edge and leaves the rough
+/// seam visible around buttons at 125% scaling; one shape lets
+/// egui tessellate the edge once, cleanly.
+pub fn rounded(ui: &Ui, rect: Rect, radius: f32, fill: Color32, stroke: Stroke) {
+    ui.painter()
+        .add(egui::Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        )));
+}
+
+/// Eased 0..1 state amount for hover/pressed/selected. Linear
+/// colour changes read as steps; a short ease-out makes every
+/// button settle instead of snapping.
+pub fn animated_bool(ui: &Ui, id: Id, on: bool, seconds: f32) -> f32 {
+    ui.ctx()
+        .animate_bool_with_time_and_easing(id, on, seconds, egui::emath::easing::quadratic_out)
+        .clamp(0.0, 1.0)
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
+}
+
 /// Visible keyboard-focus ring for the hand-built widgets (stock
 /// controls get theirs from the visuals; these paint themselves).
-pub fn focus_ring(ui: &Ui, dark: bool, rect: Rect, radius: f32) {
-    focus_ring_color(ui, rect, radius, theme::accent_text(dark));
+pub fn focus_ring(ui: &Ui, dark: bool, rect: Rect, radius: f32, id: Id) {
+    focus_ring_color(ui, rect, radius, theme::accent_text(dark), id);
 }
 
 /// Focus ring in an explicit colour — needed on the accent
 /// gradient (selected primary segment, hero button), where the
 /// accent-coloured ring was mint-on-mint and effectively invisible.
-pub fn focus_ring_color(ui: &Ui, rect: Rect, radius: f32, color: Color32) {
-    ui.painter().rect_stroke(
+pub fn focus_ring_color(ui: &Ui, rect: Rect, radius: f32, color: Color32, id: Id) {
+    // Eased in like every other state change, not instant.
+    let t = animated_bool(ui, id.with("focus-ring"), true, 0.12);
+    rounded(
+        ui,
         rect.shrink(1.0),
-        CornerRadius::same((radius - 1.0).max(1.0).round() as u8),
-        Stroke::new(2.0, color),
-        egui::StrokeKind::Inside,
+        (radius - 1.0).max(1.0),
+        Color32::TRANSPARENT,
+        Stroke::new(2.0, color.gamma_multiply(t)),
     );
+}
+
+/// Top highlight line with faded ends, inset past the corner
+/// arcs so it never double-edges with the border or ends in a
+/// square cut.
+pub fn highlight_line(ui: &Ui, rect: Rect, radius: f32, color: Color32) {
+    let y = rect.top() + 1.0;
+    let x0 = rect.left() + radius + 4.0;
+    let x1 = rect.right() - radius - 4.0;
+    if x1 <= x0 {
+        return;
+    }
+    let fade = ((x1 - x0) / 2.0).min(28.0);
+    let painter = ui.painter();
+    for (a, b, alpha) in [
+        (x0, x0 + fade, 0.35),
+        (x0 + fade, x1 - fade, 1.0),
+        (x1 - fade, x1, 0.35),
+    ] {
+        if b > a {
+            painter.line_segment(
+                [Pos2::new(a, y), Pos2::new(b, y)],
+                Stroke::new(1.0, color.gamma_multiply(alpha)),
+            );
+        }
+    }
 }
 
 /// Bold font shrunk just enough for `label` to fit `max_w`.
@@ -60,6 +117,11 @@ pub fn gradient_rect(ui: &Ui, rect: Rect, radius: f32, from: Color32, to: Color3
         .min(rect.width() / 2.0)
         .min(rect.height() / 2.0)
         .max(0.0);
+    // Dense corner arcs plus subdivided straight edges. The old
+    // 15-degree fan facets were visible on the tab pill and START
+    // at 125% scaling, and long fan triangles made the gradient
+    // derivative change visibly at each spoke.
+    let corner_steps = ((r * ui.ctx().pixels_per_point()).ceil() as usize).clamp(12, 32);
     let corners = [
         (Pos2::new(rect.right() - r, rect.top() + r), -90.0f32),
         (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0),
@@ -67,10 +129,25 @@ pub fn gradient_rect(ui: &Ui, rect: Rect, radius: f32, from: Color32, to: Color3
         (Pos2::new(rect.left() + r, rect.top() + r), 180.0),
     ];
     let mut pts: Vec<Pos2> = Vec::new();
-    for (centre, start) in corners {
-        for i in 0..=6 {
-            let a = (start + i as f32 * 15.0).to_radians();
+    for (corner_index, (centre, start)) in corners.iter().enumerate() {
+        for i in 0..=corner_steps {
+            let a = (start + i as f32 * 90.0 / corner_steps as f32).to_radians();
             pts.push(Pos2::new(centre.x + r * a.cos(), centre.y + r * a.sin()));
+        }
+        // Subdivide the straight edge to the next corner so the
+        // gradient interpolation stays smooth across wide buttons.
+        let next = corners[(corner_index + 1) % corners.len()].0;
+        let edge_start = *pts.last().unwrap();
+        let edge_end = match corner_index {
+            0 => Pos2::new(rect.right(), next.y),
+            1 => Pos2::new(next.x, rect.bottom()),
+            2 => Pos2::new(rect.left(), next.y),
+            _ => Pos2::new(next.x, rect.top()),
+        };
+        let edge_len = edge_start.distance(edge_end);
+        let edge_steps = (edge_len / 28.0).ceil().max(1.0) as usize;
+        for i in 1..edge_steps {
+            pts.push(edge_start.lerp(edge_end, i as f32 / edge_steps as f32));
         }
     }
     let diag = (rect.width() + rect.height()).max(1.0);
@@ -116,21 +193,14 @@ pub fn panel<R>(
             }
             add(ui)
         });
-    // Highlight inside the top edge, clipped to the straight run.
-    let rect = resp.response.rect;
-    let inset = theme::card_r();
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left() + inset, rect.top() + 1.0),
-            Pos2::new(rect.right() - inset, rect.top() + 1.0),
-        ],
-        Stroke::new(1.0, theme::highlight(dark)),
+    // Highlight inside the top edge, faded at the ends.
+    highlight_line(
+        ui,
+        resp.response.rect,
+        theme::card_r(),
+        theme::highlight(dark),
     );
     resp.inner
-}
-
-pub fn divider(ui: &mut Ui, dark: bool) {
-    divider_flex(ui, dark, 0.0);
 }
 
 /// Divider whose surrounding space absorbs a flex delta (positive
@@ -174,7 +244,7 @@ pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool) -> Response {
     let track = Rect::from_center_size(rect.center(), Vec2::new(40.0, 22.0));
     paint_switch(ui, dark, track, *on, resp.hovered(), resp.id);
     if resp.has_focus() {
-        focus_ring(ui, dark, rect, 17.0);
+        focus_ring(ui, dark, rect, 17.0, resp.id);
     }
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "Switch")
@@ -189,6 +259,17 @@ pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool) -> Response {
 /// setting row; here the panel pad is the left pad and the switch
 /// sits on the content's right edge). Whole row toggles.
 pub fn switch_row(ui: &mut Ui, dark: bool, title: &str, help: &str, on: &mut bool) -> bool {
+    switch_row_h(ui, dark, title, help, on, 40.0)
+}
+
+pub fn switch_row_h(
+    ui: &mut Ui,
+    dark: bool,
+    title: &str,
+    help: &str,
+    on: &mut bool,
+    min_h: f32,
+) -> bool {
     let width = ui.available_width();
     let text_w = (width - 40.0 - 16.0).max(80.0);
     let title_font = FontId::new(12.5, egui::FontFamily::Name("bold".into()));
@@ -217,7 +298,7 @@ pub fn switch_row(ui: &mut Ui, dark: bool, title: &str, help: &str, on: &mut boo
             .size()
             .y
     };
-    let height = (title_h + help_h + 12.0).max(40.0);
+    let height = (title_h + help_h + 12.0).max(min_h);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let text_top = rect.center().y - (title_h + help_h) / 2.0;
     let painter = ui.painter();
@@ -251,7 +332,13 @@ pub fn switch_row(ui: &mut Ui, dark: bool, title: &str, help: &str, on: &mut boo
     }
     paint_switch(ui, dark, switch_rect, *on, resp.hovered(), resp.id);
     if resp.has_focus() {
-        focus_ring(ui, dark, switch_rect.expand2(Vec2::new(0.0, 5.0)), 16.0);
+        focus_ring(
+            ui,
+            dark,
+            switch_rect.expand2(Vec2::new(0.0, 5.0)),
+            16.0,
+            resp.id,
+        );
     }
     if resp.hovered() && ui.is_enabled() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -280,26 +367,35 @@ fn paint_switch(ui: &Ui, dark: bool, rect: Rect, on: bool, hovered: bool, id: Id
             .lerp_to_gamma(theme::switch_off(dark), 0.55)
             .gamma_multiply(0.9);
         knob = theme::muted_text(dark);
-    } else if hovered {
-        fill = fill.gamma_multiply(1.10);
+    } else {
+        let hover = animated_bool(ui, id.with("hover"), hovered, 0.12);
+        fill = fill.gamma_multiply(1.0 + 0.10 * hover);
     }
+    rounded(
+        ui,
+        rect,
+        11.0,
+        fill,
+        Stroke::new(
+            1.0,
+            theme::strong_text(dark).gamma_multiply(0.22 * (1.0 - t)),
+        ),
+    );
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(11), fill);
-    if t < 0.99 {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(11),
-            Stroke::new(
-                1.0,
-                theme::strong_text(dark).gamma_multiply(0.22 * (1.0 - t)),
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
     let knob_x = rect.left() + 11.0 + t * (rect.width() - 22.0);
     let c = Pos2::new(knob_x, rect.center().y);
     painter.circle_filled(c + Vec2::new(0.0, 1.0), 8.0, Color32::from_black_alpha(28));
     painter.circle_filled(c, 8.0, knob);
+    // Knob edge: the white off-knob vanished against the light
+    // track (1.84:1); a quiet stroke keeps it defined.
+    painter.circle_stroke(
+        c,
+        7.5,
+        Stroke::new(
+            1.0,
+            theme::border_strong(dark).gamma_multiply(0.55 * (1.0 - t) + 0.15),
+        ),
+    );
 }
 
 /// Folio view pill: glass track, segments inset 3, one accent
@@ -341,8 +437,24 @@ fn segmented_styled<T: Copy + PartialEq>(
     let height = 34.0;
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let n = options.len() as f32;
+    let seg_w = (width - 6.0) / n;
+    let seg_at = |i: f32| {
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 3.0 + i * seg_w, rect.top() + 3.0),
+            Vec2::new(seg_w, height - 6.0),
+        )
+    };
+
+    // Interact first so hover/pressed can be painted smoothly in
+    // the same frame; painting first made state changes snap a
+    // frame late and left rough seams around the highlight.
+    let mut responses = Vec::with_capacity(options.len());
+    for i in 0..options.len() {
+        responses.push(ui.interact(seg_at(i as f32), id.with(i), Sense::click()));
+    }
+
     let painter = ui.painter().clone();
-    // Pill track: glass fill + border + highlight.
     shadow_rect(
         ui,
         rect,
@@ -354,42 +466,51 @@ fn segmented_styled<T: Copy + PartialEq>(
             color: Color32::from_black_alpha(24),
         },
     );
-    painter.rect_filled(
+    rounded(
+        ui,
         rect,
-        CornerRadius::same(17),
+        height / 2.0,
         theme::field_fill(dark).lerp_to_gamma(theme::panel_fill(dark), 0.35),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(17),
         Stroke::new(1.0, theme::glass_border(dark)),
-        egui::StrokeKind::Inside,
     );
 
-    let n = options.len() as f32;
-    let seg_w = (width - 6.0) / n;
     let current = options.iter().position(|(o, _)| o == value).unwrap_or(0);
-    let slide = ui
-        .ctx()
-        .animate_value_with_time(id.with("slide"), current as f32, 0.16)
-        .clamp(0.0, n - 1.0);
-    let seg_at = |i: f32| {
-        Rect::from_min_size(
-            Pos2::new(rect.left() + 3.0 + i * seg_w, rect.top() + 3.0),
-            Vec2::new(seg_w, height - 6.0),
-        )
-    };
-    // Sliding highlight.
+    let slide = animated_slide(ui, id.with("slide"), current as f32);
     let hl = seg_at(slide);
-    if quiet {
-        painter.rect_filled(hl, CornerRadius::same(14), theme::accent_soft(dark));
-        painter.rect_stroke(
-            hl,
-            CornerRadius::same(14),
-            Stroke::new(1.0, theme::accent2(dark).gamma_multiply(0.45)),
-            egui::StrokeKind::Inside,
+    let selected_hover = animated_bool(
+        ui,
+        id.with("selected-hover"),
+        responses[current].hovered() && ui.is_enabled(),
+        0.12,
+    );
+    let selected_pressed = animated_bool(
+        ui,
+        id.with("selected-pressed"),
+        responses[current].is_pointer_button_down_on() && ui.is_enabled(),
+        0.08,
+    );
+    if quiet || !ui.is_enabled() {
+        let fill = lerp_color(
+            theme::accent_soft(dark),
+            theme::accent_soft(dark).lerp_to_gamma(theme::accent2(dark), 0.16),
+            selected_hover,
         );
-    } else if ui.is_enabled() {
+        let fill = lerp_color(
+            fill,
+            theme::accent_soft(dark).lerp_to_gamma(theme::accent2(dark), 0.28),
+            selected_pressed,
+        );
+        rounded(
+            ui,
+            hl,
+            14.0,
+            fill,
+            Stroke::new(
+                1.0,
+                theme::accent2(dark).gamma_multiply(0.45 + 0.25 * selected_hover),
+            ),
+        );
+    } else {
         shadow_rect(
             ui,
             hl,
@@ -398,53 +519,82 @@ fn segmented_styled<T: Copy + PartialEq>(
                 offset: [0, 1],
                 blur: 5,
                 spread: 0,
-                color: theme::accent2(dark).gamma_multiply(0.18),
+                color: theme::accent2(dark)
+                    .gamma_multiply(0.09 + 0.05 * selected_hover - 0.04 * selected_pressed),
             },
         );
-        gradient_rect(
+        let lighten = 0.08 * selected_hover - 0.05 * selected_pressed;
+        let from = if lighten >= 0.0 {
+            theme::accent(dark).lerp_to_gamma(Color32::WHITE, lighten)
+        } else {
+            theme::accent(dark).lerp_to_gamma(theme::accent2(dark), -lighten * 2.0)
+        };
+        let to = if lighten >= 0.0 {
+            theme::accent2(dark).lerp_to_gamma(Color32::WHITE, lighten)
+        } else {
+            theme::accent2(dark).gamma_multiply(1.0 + lighten)
+        };
+        gradient_rect(ui, hl, hl.height() / 2.0, from, to);
+        rounded(
             ui,
             hl,
-            hl.height() / 2.0,
-            theme::accent(dark),
-            theme::accent2(dark),
-        );
-    } else {
-        // Locked (running / capture): quiet tint, but the chosen
-        // label below switches to accent text so it stays legible.
-        painter.rect_filled(hl, CornerRadius::same(14), theme::accent_soft(dark));
-        painter.rect_stroke(
-            hl,
-            CornerRadius::same(14),
-            Stroke::new(1.0, theme::accent2(dark).gamma_multiply(0.45)),
-            egui::StrokeKind::Inside,
+            14.0,
+            Color32::TRANSPARENT,
+            Stroke::new(
+                1.0,
+                theme::accent2(dark)
+                    .lerp_to_gamma(Color32::WHITE, 0.18)
+                    .gamma_multiply(0.45 + 0.25 * selected_hover),
+            ),
         );
     }
 
     let mut changed = false;
     for (i, (opt, label)) in options.iter().enumerate() {
         let r = seg_at(i as f32);
-        let resp = ui.interact(r, id.with(i), Sense::click());
+        let resp = &responses[i];
+        let hover = animated_bool(
+            ui,
+            id.with(("hover", i)),
+            resp.hovered() && ui.is_enabled(),
+            0.12,
+        );
+        let pressed = animated_bool(
+            ui,
+            id.with(("pressed", i)),
+            resp.is_pointer_button_down_on() && ui.is_enabled(),
+            0.08,
+        );
+        if *value != *opt && (hover > 0.01 || pressed > 0.01) {
+            let fill = lerp_color(
+                Color32::TRANSPARENT,
+                theme::hover_fill(dark).gamma_multiply(0.55),
+                hover,
+            );
+            let fill = lerp_color(fill, theme::accent_soft(dark), pressed * 0.65);
+            rounded(ui, r, 14.0, fill, Stroke::NONE);
+        }
         let under = (1.0 - (slide - i as f32).abs()).clamp(0.0, 1.0);
-        let base = if resp.hovered() && ui.is_enabled() {
-            theme::strong_text(dark)
-        } else {
-            theme::muted_text(dark)
-        };
+        let base = lerp_color(theme::muted_text(dark), theme::strong_text(dark), hover);
         let chosen = if quiet || !ui.is_enabled() {
             theme::accent_text(dark)
         } else {
             theme::on_accent(dark)
         };
-        let color = base.lerp_to_gamma(chosen, under);
+        let color = lerp_color(base, chosen, under);
         let font = fit_bold(ui, label, 12.0, (seg_w - 10.0).max(24.0));
-        painter.text(r.center(), Align2::CENTER_CENTER, *label, font, color);
+        painter.text(
+            r.center() + Vec2::new(0.0, 0.5 * pressed),
+            Align2::CENTER_CENTER,
+            *label,
+            font,
+            color,
+        );
         if resp.has_focus() {
-            // On the gradient highlight the ring must be the
-            // on-accent colour; accent-on-accent is invisible.
             if !quiet && ui.is_enabled() && *value == *opt {
-                focus_ring_color(ui, r, 14.0, theme::on_accent(dark));
+                focus_ring_color(ui, r, 14.0, theme::on_accent(dark), resp.id);
             } else {
-                focus_ring(ui, dark, r, 14.0);
+                focus_ring(ui, dark, r, 14.0, resp.id);
             }
         }
         let selected = *value == *opt;
@@ -463,6 +613,45 @@ fn segmented_styled<T: Copy + PartialEq>(
         ui.ctx().request_repaint();
     }
     changed
+}
+
+/// Cubic-eased slide between segment indices. egui's value
+/// animation is linear, which made the tab pill start and stop
+/// abruptly; this keeps the same duration with a smooth settle
+/// and correctly retargets mid-flight.
+fn animated_slide(ui: &Ui, id: Id, target: f32) -> f32 {
+    #[derive(Clone, Copy)]
+    struct Slide {
+        from: f32,
+        to: f32,
+        started: f64,
+        value: f32,
+    }
+    let now = ui.ctx().input(|i| i.time);
+    let mut slide = ui.ctx().data_mut(|data| {
+        *data.get_temp_mut_or_insert_with(id, || Slide {
+            from: target,
+            to: target,
+            started: now,
+            value: target,
+        })
+    });
+    if (slide.to - target).abs() > f32::EPSILON {
+        slide = Slide {
+            from: slide.value,
+            to: target,
+            started: now,
+            value: slide.value,
+        };
+    }
+    let t = ((now - slide.started) / 0.18).clamp(0.0, 1.0) as f32;
+    let eased = 1.0 - (1.0 - t).powi(3);
+    slide.value = slide.from + (slide.to - slide.from) * eased;
+    ui.ctx().data_mut(|data| data.insert_temp(id, slide));
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    slide.value
 }
 
 /// Folio choice button as a chip: chosen = accent tint + accent
@@ -511,52 +700,52 @@ fn chip_inner(
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
-    let painter = ui.painter();
-    let fill = if selected {
-        theme::accent_soft(dark)
-    } else if resp.hovered() && ui.is_enabled() {
-        theme::hover_fill(dark)
-    } else {
-        theme::panel_fill(dark).lerp_to_gamma(theme::accent2(dark), 0.04)
-    };
-    painter.rect_filled(rect, CornerRadius::same(11), fill);
-    let border = if selected {
-        theme::accent2(dark).gamma_multiply(0.65)
-    } else if resp.hovered() && ui.is_enabled() {
-        theme::glass_border(dark).lerp_to_gamma(theme::accent2(dark), 0.40)
-    } else {
-        theme::glass_border(dark)
-    };
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(11),
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
+    let hover = animated_bool(
+        ui,
+        resp.id.with("hover"),
+        interactive && resp.hovered() && ui.is_enabled(),
+        0.12,
     );
-    // Highlight top line.
-    painter.line_segment(
-        [
-            Pos2::new(rect.left() + 11.0, rect.top() + 1.0),
-            Pos2::new(rect.right() - 11.0, rect.top() + 1.0),
-        ],
-        Stroke::new(1.0, theme::highlight(dark)),
+    let pressed = animated_bool(
+        ui,
+        resp.id.with("pressed"),
+        interactive && resp.is_pointer_button_down_on() && ui.is_enabled(),
+        0.08,
+    );
+    let chosen = animated_bool(ui, resp.id.with("selected"), selected, 0.14);
+    let resting = theme::chip_fill(dark);
+    let mut fill = lerp_color(resting, theme::hover_fill(dark), hover);
+    fill = lerp_color(fill, theme::accent_soft(dark), chosen);
+    fill = lerp_color(
+        fill,
+        theme::accent_soft(dark).lerp_to_gamma(theme::accent2(dark), 0.18),
+        pressed,
+    );
+    let mut border = lerp_color(
+        theme::glass_border(dark),
+        theme::glass_border(dark).lerp_to_gamma(theme::accent2(dark), 0.40),
+        hover,
+    );
+    border = lerp_color(border, theme::accent2(dark).gamma_multiply(0.65), chosen);
+    rounded(ui, rect, 11.0, fill, Stroke::new(1.0, border));
+    highlight_line(
+        ui,
+        rect,
+        11.0,
+        theme::highlight(dark).gamma_multiply(0.75 + 0.25 * hover),
     );
     let font = fit_bold(ui, label, 12.0, (w - 12.0).max(20.0));
-    painter.text(
-        rect.center(),
+    let mut color = lerp_color(theme::muted_text(dark), theme::strong_text(dark), hover);
+    color = lerp_color(color, theme::accent_text(dark), chosen);
+    ui.painter().text(
+        rect.center() + Vec2::new(0.0, 0.5 * pressed),
         Align2::CENTER_CENTER,
         label,
         font,
-        if selected {
-            theme::accent_text(dark)
-        } else if resp.hovered() && ui.is_enabled() {
-            theme::strong_text(dark)
-        } else {
-            theme::muted_text(dark)
-        },
+        color,
     );
     if resp.has_focus() {
-        focus_ring(ui, dark, rect, 11.0);
+        focus_ring(ui, dark, rect, 11.0, resp.id);
     }
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -583,10 +772,13 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
         Sense::hover()
     };
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered() && enabled, 0.12)
-        .clamp(0.0, 1.0);
+    let hover = animated_bool(ui, resp.id.with("hover"), resp.hovered() && enabled, 0.12);
+    let pressed = animated_bool(
+        ui,
+        resp.id.with("pressed"),
+        resp.is_pointer_button_down_on() && enabled,
+        0.08,
+    );
     let radius = 14.0;
     let painter = ui.painter().clone();
     if enabled {
@@ -599,24 +791,36 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
                 blur: 12,
                 spread: 0,
                 color: if running {
-                    theme::danger_fill(dark).gamma_multiply(0.18 + 0.08 * hover)
+                    theme::danger_fill(dark).gamma_multiply(0.10 + 0.05 * hover - 0.04 * pressed)
                 } else {
-                    theme::accent2(dark).gamma_multiply(0.16 + 0.08 * hover)
+                    theme::accent2(dark).gamma_multiply(0.09 + 0.05 * hover - 0.04 * pressed)
                 },
             },
         );
         if running {
-            let fill = theme::danger_fill(dark)
+            let mut fill = theme::danger_fill(dark)
                 .lerp_to_gamma(theme::danger_fill(dark).gamma_multiply(1.12), hover);
-            painter.rect_filled(rect, CornerRadius::same(14), fill);
+            fill = fill.gamma_multiply(1.0 - 0.08 * pressed);
+            rounded(ui, rect, radius, fill, Stroke::NONE);
         } else {
-            let from = theme::accent(dark).lerp_to_gamma(Color32::WHITE, 0.10 * hover);
-            let to = theme::accent2(dark).lerp_to_gamma(Color32::WHITE, 0.10 * hover);
+            let lighten = 0.10 * hover - 0.06 * pressed;
+            let from = if lighten >= 0.0 {
+                theme::accent(dark).lerp_to_gamma(Color32::WHITE, lighten)
+            } else {
+                theme::accent(dark).lerp_to_gamma(theme::accent2(dark), -lighten * 2.0)
+            };
+            let to = if lighten >= 0.0 {
+                theme::accent2(dark).lerp_to_gamma(Color32::WHITE, lighten)
+            } else {
+                theme::accent2(dark).gamma_multiply(1.0 + lighten)
+            };
             gradient_rect(ui, rect, radius, from, to);
         }
-        painter.rect_stroke(
+        rounded(
+            ui,
             rect,
-            CornerRadius::same(14),
+            radius,
+            Color32::TRANSPARENT,
             Stroke::new(
                 1.0,
                 if running {
@@ -624,33 +828,22 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
                 } else {
                     theme::accent2(dark).lerp_to_gamma(Color32::WHITE, 0.25)
                 }
-                .gamma_multiply(0.55),
+                .gamma_multiply(0.55 + 0.20 * hover),
             ),
-            egui::StrokeKind::Inside,
         );
-        painter.line_segment(
-            [
-                Pos2::new(rect.left() + 14.0, rect.top() + 1.0),
-                Pos2::new(rect.right() - 14.0, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0, Color32::from_white_alpha(46)),
-        );
+        highlight_line(ui, rect, radius, Color32::from_white_alpha(46));
     } else {
-        painter.rect_filled(
+        rounded(
+            ui,
             rect,
-            CornerRadius::same(14),
-            theme::hover_fill(dark).gamma_multiply(0.7),
-        );
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(14),
+            radius,
+            theme::chip_fill(dark),
             Stroke::new(1.0, theme::glass_border(dark)),
-            egui::StrokeKind::Inside,
         );
     }
 
     let fg = if !enabled {
-        theme::muted_text(dark)
+        theme::disabled_text(dark)
     } else if running {
         Color32::WHITE
     } else {
@@ -663,7 +856,8 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
         .x;
     let group_w = 20.0 + 12.0 + text_w;
     let left = rect.center().x - group_w / 2.0;
-    let icon_center = Pos2::new(left + 10.0, rect.center().y);
+    let content_y = rect.center().y + 0.5 * pressed;
+    let icon_center = Pos2::new(left + 10.0, content_y);
     if running {
         painter.rect_filled(
             Rect::from_center_size(icon_center, Vec2::splat(11.0)),
@@ -680,7 +874,7 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
         painter.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
     }
     painter.text(
-        Pos2::new(left + 32.0, rect.center().y),
+        Pos2::new(left + 32.0, content_y),
         Align2::LEFT_CENTER,
         label,
         font,
@@ -697,6 +891,7 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
             } else {
                 theme::on_accent(dark)
             },
+            resp.id,
         );
     }
     if resp.hovered() && enabled {
@@ -794,12 +989,12 @@ pub fn sparkline(ui: &mut Ui, dark: bool, values: &[f32], target_cps: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(12), theme::field_fill(dark));
-    painter.rect_stroke(
-        rect.shrink(0.5),
-        CornerRadius::same(12),
+    rounded(
+        ui,
+        rect,
+        12.0,
+        theme::field_fill(dark),
         Stroke::new(1.0, theme::border(dark)),
-        egui::StrokeKind::Inside,
     );
     // Plot area inside the well, aligned to the panel grid.
     let plot = Rect::from_min_max(
@@ -812,8 +1007,17 @@ pub fn sparkline(ui: &mut Ui, dark: bool, values: &[f32], target_cps: f32) {
         .fold(target * 1.25, |m, v| m.max(v * 1.1))
         .max(1.0);
     let y_of = |v: f32| plot.bottom() - (v / peak).clamp(0.0, 1.0) * plot.height();
-    // Grid: two faint lines plus the baseline.
-    for frac in [1.0 / 3.0, 2.0 / 3.0] {
+    // Grid: two faint lines plus the baseline. Idle keeps
+    // only the baseline + dashed target: four horizontals in
+    // a 42pt well read as clutter with no line to judge.
+    for frac in if values.is_empty() {
+        [0.0, 0.0]
+    } else {
+        [1.0 / 3.0, 2.0 / 3.0]
+    } {
+        if frac == 0.0 {
+            continue;
+        }
         let y = plot.bottom() - frac * plot.height();
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
@@ -897,12 +1101,14 @@ pub fn progress_bar(ui: &mut Ui, dark: bool, frac: f32) {
     let h = 6.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
     let painter = ui.painter();
-    let r = CornerRadius::same(3);
-    painter.rect_filled(
+    rounded(
+        ui,
         rect,
-        r,
+        3.0,
         theme::panel_fill(dark).lerp_to_gamma(theme::strong_text(dark), 0.14),
+        Stroke::NONE,
     );
+    let _ = painter;
     let w = rect.width() * frac.clamp(0.0, 1.0);
     if w >= 1.0 {
         let fill = Rect::from_min_size(
@@ -926,36 +1132,28 @@ pub fn status_pill(ui: &mut Ui, dark: bool, running: bool, text: &str) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, text));
     let painter = ui.painter();
-    painter.rect_filled(
+    let active = animated_bool(ui, resp.id.with("running"), running, 0.16);
+    rounded(
+        ui,
         rect,
-        CornerRadius::same(14),
-        if running {
-            theme::accent_soft(dark)
-        } else {
-            theme::panel_fill(dark)
-        },
+        14.0,
+        lerp_color(theme::panel_fill(dark), theme::accent_soft(dark), active),
+        Stroke::new(
+            1.0,
+            lerp_color(
+                theme::glass_border(dark),
+                theme::accent2(dark).gamma_multiply(0.45),
+                active,
+            ),
+        ),
     );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(14),
-        Stroke::new(1.0, theme::glass_border(dark)),
-        egui::StrokeKind::Inside,
-    );
-    let dot = if running {
-        theme::accent(dark)
-    } else {
-        theme::faint_text(dark)
-    };
+    let dot = lerp_color(theme::faint_text(dark), theme::accent(dark), active);
     painter.circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 3.2, dot);
     painter.text(
         Pos2::new(rect.left() + 22.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
         font,
-        if running {
-            theme::accent_text(dark)
-        } else {
-            theme::muted_text(dark)
-        },
+        lerp_color(theme::muted_text(dark), theme::accent_text(dark), active),
     );
 }

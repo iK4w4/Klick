@@ -38,9 +38,10 @@ pub fn body_fill(dark: bool) -> Color32 {
     if dark {
         S1
     } else {
-        // 0.30 (not 0.42): panel-vs-body separation in light was
-        // only 1.04:1, so panels separated mainly by their shadow.
-        mix(S5, Color32::WHITE, 0.30)
+        // Deeper body so light panels separate from it by
+        // lightness too, not only by shadow/border (was
+        // 1.06:1 panel-vs-body).
+        mix(S5, Color32::WHITE, 0.16)
     }
 }
 
@@ -67,7 +68,10 @@ pub fn glass_border(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgba_unmultiplied(S5.r(), S5.g(), S5.b(), 48)
     } else {
-        Color32::from_rgba_unmultiplied(S1.r(), S1.g(), S1.b(), 46)
+        // Stronger in light: chip/quiet/segmented borders
+        // measured 1.47:1 and white chips vanished on the
+        // near-white panel.
+        Color32::from_rgba_unmultiplied(S1.r(), S1.g(), S1.b(), 78)
     }
 }
 
@@ -100,7 +104,34 @@ pub fn border_strong(dark: bool) -> Color32 {
 
 /// Recessed field: bg at 40% over the panel, as a solid.
 pub fn field_fill(dark: bool) -> Color32 {
-    mix(panel_fill(dark), body_fill(dark), 0.55)
+    // Light fields recess further (field-vs-panel was 1.03:1).
+    mix(
+        panel_fill(dark),
+        body_fill(dark),
+        if dark { 0.55 } else { 0.72 },
+    )
+}
+
+/// Resting fill for chips / quiet buttons. In light the old
+/// panel+4% accent was white-on-white; recess toward the body
+/// like a field, but less deep.
+pub fn chip_fill(dark: bool) -> Color32 {
+    if dark {
+        panel_fill(dark).lerp_to_gamma(accent2(dark), 0.04)
+    } else {
+        mix(panel_fill(dark), body_fill(dark), 0.48)
+    }
+}
+
+/// Dedicated disabled text: clearly inactive, but still
+/// at least 4.5:1 on panel/field fills before the alpha.
+/// (Muted text as the disabled hero measured 2.94:1 in light.)
+pub fn disabled_text(dark: bool) -> Color32 {
+    if dark {
+        mix(S5, S1, 0.36)
+    } else {
+        mix(S1, body_fill(false), 0.34)
+    }
 }
 
 pub fn hover_fill(dark: bool) -> Color32 {
@@ -226,7 +257,7 @@ pub fn switch_off(dark: bool) -> Color32 {
     mix(
         panel_fill(dark),
         strong_text(dark),
-        if dark { 0.16 } else { 0.26 },
+        if dark { 0.16 } else { 0.38 },
     )
 }
 
@@ -251,11 +282,14 @@ pub fn card_gap() -> f32 {
 /// gap and read as green glow pouring around the corners; a plain
 /// dark shadow only separates the panel from the flat backdrop.
 pub fn panel_shadow(dark: bool) -> Shadow {
+    // Tight enough to stay inside the scroll viewport on all
+    // sides (offset 6 / blur 18 clipped at the bottom and
+    // read heavier there, worse in light).
     Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [0, 3],
+        blur: 12,
         spread: 0,
-        color: Color32::from_black_alpha(if dark { 34 } else { 22 }),
+        color: Color32::from_black_alpha(if dark { 40 } else { 28 }),
     }
 }
 
@@ -273,8 +307,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
             // (dormant opacity instead of fading to nothing), in
             // allocated space so it never paints over a panel border.
             style.spacing.scroll.floating = true;
-            style.spacing.scroll.floating_width = 6.0;
-            style.spacing.scroll.bar_width = 10.0;
+            style.spacing.scroll.floating_width = 5.0;
+            style.spacing.scroll.bar_width = 8.0;
             style.spacing.scroll.bar_inner_margin = 4.0;
             // No scroll fade: the default 20pt body-colour wash
             // painted over panel content at the viewport edges.
@@ -285,9 +319,9 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
             // appearance never shifts the panels or flips the
             // two-column layout at 912-923 wide.
             style.spacing.scroll.floating_allocated_width = 0.0;
-            style.spacing.scroll.dormant_handle_opacity = 0.55;
-            style.spacing.scroll.dormant_background_opacity = 0.18;
-            style.spacing.scroll.active_handle_opacity = 0.8;
+            style.spacing.scroll.dormant_handle_opacity = 0.42;
+            style.spacing.scroll.dormant_background_opacity = 0.10;
+            style.spacing.scroll.active_handle_opacity = 0.85;
             style.spacing.indent = 14.0;
             // Tooltips wrap inside a minimum-width window instead
             // of the 500pt stock width overflowing it.
@@ -347,9 +381,11 @@ fn visuals(dark: bool) -> Visuals {
     v.window_corner_radius = CornerRadius::same(14);
     v.menu_corner_radius = CornerRadius::same(12);
     v.text_cursor.stroke = Stroke::new(2.0, accent_text(dark));
-    // Locked-while-running / capture-gated areas dim once, gently:
-    // the default 0.5 washed selected segments and labels out.
-    v.disabled_alpha = 0.78;
+    // Locked-while-running / capture-gated areas dim once.
+    // 0.70 reads clearly inactive; the old 0.78 looked near-
+    // enabled, and the default 0.5 washed labels out (locked
+    // settings must stay legible).
+    v.disabled_alpha = 0.70;
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Circle;
 
@@ -373,12 +409,19 @@ fn visuals(dark: bool) -> Visuals {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(border_strong(dark), accent2(dark), 0.40));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
     v.widgets.hovered.corner_radius = field_r;
+    // No expansion in any state: stock egui grows hovered/active
+    // widgets by a couple of points, which made fields and combo
+    // boxes jump and roughen their edges on press.
+    v.widgets.noninteractive.expansion = 0.0;
+    v.widgets.inactive.expansion = 0.0;
     v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.expansion = 0.0;
+    v.widgets.open.expansion = 0.0;
 
     v.widgets.active.bg_fill = accent(dark);
     v.widgets.active.weak_bg_fill = accent(dark);
     v.widgets.active.bg_stroke = Stroke::new(1.0, accent2(dark));
-    v.widgets.active.fg_stroke = Stroke::new(2.0, on_accent(dark));
+    v.widgets.active.fg_stroke = Stroke::new(1.0, on_accent(dark));
     v.widgets.active.corner_radius = field_r;
 
     v.widgets.open.bg_fill = v.widgets.hovered.bg_fill;

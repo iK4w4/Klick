@@ -6,7 +6,12 @@
 //! where and when to stop sit in a quiet setup panel beside it.
 //! **Advanced** (humanizer, pauses, press timing, pointer extras) and
 //! **Settings** (appearance, tray, safety, system) use the same two
-//! glass panels. Narrow windows stack the panels into one column.
+//! glass panels. The window frame is fixed at the default size:
+//! no resize grips, no maximize/fullscreen. The only smaller
+//! size possible is the monitor-work-area clamp on a display too
+//! small for the fixed frame; that clamped layout stacks the
+//! panels into one column rather than forcing part of the window
+//! off-screen.
 //!
 //! The UI is a pure *view* of `SharedState`: every frame clones the live
 //! profile / app settings, draws them into local copies, and writes back
@@ -28,11 +33,49 @@ use crate::tray::{Tray, TrayCommand};
 use egui::{Align, Id, Layout, Response, RichText, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Default inner size in logical points.
+/// Fixed inner size in logical points. This is the safe frame
+/// from the approved screenshot: exactly this size on any display
+/// whose work area can contain the framed window.
 pub const DEFAULT_W: f32 = 960.0;
 pub const DEFAULT_H: f32 = 660.0;
+pub const FIXED_W: f32 = DEFAULT_W;
+pub const FIXED_H: f32 = DEFAULT_H;
+
+/// The fixed size for a monitor whose largest fitting inner size
+/// is `capacity` logical points. Normally exactly 960x660. If
+/// the work area is smaller (small display, large taskbar, high
+/// scaling), the fixed size follows it down axis-by-axis so the
+/// whole framed window fits; saved sizes never widen it again.
+pub fn fixed_window_size(capacity: Option<(f32, f32)>) -> (f32, f32) {
+    let Some((capacity_w, capacity_h)) = capacity else {
+        return (FIXED_W, FIXED_H);
+    };
+    let axis = |fixed: f32, capacity: f32| {
+        if capacity.is_finite() && capacity > 0.0 {
+            fixed.min(capacity)
+        } else {
+            fixed
+        }
+    };
+    (axis(FIXED_W, capacity_w), axis(FIXED_H, capacity_h))
+}
+
+/// The exact fixed size `main` created the window with. App needs
+/// the same value for tray-only sessions and first-frame
+/// bookkeeping; recomputing from the cursor monitor could differ
+/// from the monitor eframe actually placed the window on.
+static INITIAL_WINDOW: OnceLock<(f32, f32)> = OnceLock::new();
+
+pub fn set_initial_window(size: (f32, f32)) {
+    let _ = INITIAL_WINDOW.set(size);
+}
+
+fn initial_window() -> Option<(f32, f32)> {
+    INITIAL_WINDOW.get().copied()
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -46,6 +89,18 @@ const PICK_DELAY: Duration = Duration::from_secs(3);
 /// 760 the right panel's rows (limits, route, armed About buttons)
 /// no longer fit and labels slid under their fields.
 const TWO_COL_MIN: f32 = 880.0;
+
+/// Fixed height of the Where details viewport in the stacked
+/// layout (the wide panel derives the same value from its
+/// inner height at 960x660). Mode details taller than this
+/// scroll inside the viewport, never the whole tab.
+const WHERE_DETAILS_H: f32 = 94.0;
+
+/// Gap between the speed field and its explanatory side text
+/// ("= one click every ..."), same in Per-second and Interval
+/// mode. The text hugs the field it explains; pinned to the
+/// panel's right edge it floated ~100pt away from the value.
+const SIDE_TEXT_GAP: f32 = 14.0;
 
 /// The one panel split every tab shares, so the divider sits in the
 /// same place on Clicker, Advanced and Settings.
@@ -104,10 +159,16 @@ impl Tab {
 /// One central rule, armed from both `logic()` and `draw()`:
 /// egui only repaints on input or a scheduled wake, so every
 /// age/elapsed/countdown/expiry readout needs a timer behind
-/// it. The Input check age is shown to a tenth of a second, so
-/// it ticks at 100 ms like the running stats — the old 1 s
-/// timer left it visibly frozen between mouse moves. Capture
-/// and pick polling keep their faster 16 ms cadence.
+/// it. The Input check age is shown to a tenth of a second
+/// while fresh, so it ticks at 100 ms like the running stats;
+/// once the last press is over a minute old (and the trigger
+/// is not held) the age shows whole seconds and ticks at 1 s
+/// instead of repainting at 10 fps forever. Capture and pick
+/// polling keep their faster 16 ms cadence. A pending fixed-
+/// frame correction (size mismatch or position clamp) ticks
+/// at 260 ms through this same watchdog schedule: its old
+/// standalone delayed repaint could be dropped inside
+/// egui/eframe, dropping the retry with it.
 #[derive(Debug, Clone, Copy, Default)]
 struct LiveText {
     window_visible: bool,
@@ -116,8 +177,11 @@ struct LiveText {
     toast_active: bool,
     reset_armed: bool,
     settings_tab: bool,
-    last_press_seen: bool,
+    /// Age of the last hotkey press, ms (`None` = no press yet).
+    last_press_age_ms: Option<u64>,
     trigger_held: bool,
+    /// A fixed-frame size/position correction is still owed.
+    frame_pending: bool,
 }
 
 fn live_repaint_interval(live: LiveText) -> Option<Duration> {
@@ -127,14 +191,80 @@ fn live_repaint_interval(live: LiveText) -> Option<Duration> {
     if live.busy {
         return Some(Duration::from_millis(16));
     }
+    let fresh_press = live.last_press_age_ms.is_some_and(|age| age <= 60_000);
     if live.running
         || live.toast_active
         || live.reset_armed
-        || (live.settings_tab && (live.last_press_seen || live.trigger_held))
+        || (live.settings_tab && (fresh_press || live.trigger_held))
     {
         return Some(Duration::from_millis(100));
     }
+    if live.frame_pending {
+        return Some(Duration::from_millis(260));
+    }
+    if live.settings_tab && live.last_press_age_ms.is_some() {
+        // Stale press age, trigger not held: whole seconds
+        // at 1 s (see `press_age_text`).
+        return Some(Duration::from_secs(1));
+    }
     None
+}
+
+/// Input check "last press" age text. A tenth of a second
+/// while fresh (the 100 ms tick), whole seconds past a
+/// minute (the 1 s tick), whole minutes past an hour.
+fn press_age_text(ago_secs: f64) -> String {
+    if ago_secs <= 60.0 {
+        format!("{ago_secs:.1} s ago")
+    } else if ago_secs < 3600.0 {
+        format!("{} s ago", ago_secs.floor() as u64)
+    } else {
+        format!("{} min ago", (ago_secs / 60.0).floor() as u64)
+    }
+}
+
+/// Does the reported inner size differ from the fixed size
+/// enough to owe a correction? Compared against the fixed
+/// size itself, never an absolute floor: a work-area clamp
+/// can legitimately fix an axis at or below 100 points, and
+/// that axis still needs its correction (and its
+/// minimize-to-tray arming) to work.
+fn frame_size_mismatch(size: (f32, f32), fixed: (f32, f32)) -> bool {
+    size.0.is_finite()
+        && size.1.is_finite()
+        && size.0 > 0.0
+        && size.1 > 0.0
+        && ((size.0 - fixed.0).abs() > 0.5 || (size.1 - fixed.1).abs() > 0.5)
+}
+
+/// Has the window been seen at (approximately) its fixed
+/// size? Same compare-to-fixed rule as
+/// `frame_size_mismatch`, with a point of rounding slack.
+fn at_fixed_frame_size(size: (f32, f32), fixed: (f32, f32)) -> bool {
+    size.0.is_finite()
+        && size.1.is_finite()
+        && size.0 > 0.0
+        && size.1 > 0.0
+        && (size.0 - fixed.0).abs() <= 1.0
+        && (size.1 - fixed.1).abs() <= 1.0
+}
+
+/// A capture answer that must be refused while listening
+/// continues, with the toast that explains it. F12 as the
+/// press TARGET is refused: the engine would inject F12,
+/// and with Ctrl+Shift held that self-triggers the
+/// emergency stop. (An existing config already carrying
+/// F12 as target is left exactly as it is; only capturing
+/// it anew is refused. F12 as the trigger stays allowed —
+/// the chord is distinct from the plain key.)
+fn capture_rejection(is_trigger: bool, target: PressTarget) -> Option<&'static str> {
+    if !is_trigger && target == (PressTarget::Key { key: 0x7B }) {
+        Some(
+            "F12 can't be the click target — Ctrl + Shift + F12 is the emergency stop. Press another key.",
+        )
+    } else {
+        None
+    }
 }
 
 /// Which screen point a countdown pick is collecting.
@@ -160,14 +290,12 @@ impl Pick {
 }
 
 /// Humanizer presets.
-/// Two-panel layout parameters for one tab: measurement slots,
-/// the fixed base height the stretch cap anchors to, how far the
-/// panels may stretch before centring instead, and the estimated
-/// row-gap count the extra height spreads through.
+/// Two-panel layout parameters for one tab: measurement slots
+/// and the estimated row-gap count the flex extra spreads
+/// through. The frame is fixed (or work-area-clamped smaller),
+/// so there is no tall/wide stretch cap or centring case left.
 struct PanelLayout {
     slots: (usize, usize),
-    base_natural: f32,
-    max_stretch: f32,
     est_gaps: (f32, f32),
     /// Fraction of each panel's flex extra distributed through
     /// row-gap stretch; the rest is explicit space the panel
@@ -175,6 +303,9 @@ struct PanelLayout {
     /// fractions sum to 1, so the extra height is distributed
     /// exactly once — never amplified.
     spacing_share: (f32, f32),
+    /// Base item spacing per panel (the Clicker setup panel
+    /// runs tighter so its fixed Where section gets the room).
+    base_spacing: (f32, f32),
 }
 
 struct Preset {
@@ -272,7 +403,25 @@ pub struct App {
     window_visible: bool,
     was_minimized: bool,
     saw_full_size: bool,
-    last_window: (f32, f32),
+    /// Current fixed size for the monitor the window is on:
+    /// 960x660 normally, work-area-clamped only when that cannot
+    /// fit. Updated live on monitor/scaling/taskbar changes.
+    fixed_size: (f32, f32),
+    /// Last exact-size correction sent to the OS. Physical-pixel
+    /// rounding can leave the reported logical size a fraction
+    /// away from the request; without this throttle that would
+    /// re-send InnerSize every frame and keep the UI awake.
+    last_frame_correction: Option<Instant>,
+    /// The reported size still differs from the fixed size:
+    /// a correction retry is owed. Folded into the live
+    /// repaint watchdog (`LiveText::frame_pending`) so the
+    /// retry cannot be dropped with a delayed repaint.
+    frame_mismatch_pending: bool,
+    /// The frame's position still needs clamping into the
+    /// monitor work area (first placement, fixed-size change,
+    /// show/restore). Cleared once checked; normal user
+    /// positioning is never fought frame by frame.
+    frame_position_pending: bool,
     cps_hist: std::collections::VecDeque<f32>,
     /// Target the sparkline samples were judged against
     /// (presses/sec), frozen when the run ends.
@@ -291,8 +440,6 @@ pub struct App {
     /// Click test pad: recent click times seen inside the pad.
     pad_clicks: std::collections::VecDeque<Instant>,
     pad_total: u64,
-    /// Window size last written to the settings file.
-    saved_window: (f32, f32),
     /// Measured natural content height per layout slot (two
     /// panels x three tabs, then single-column x three): the
     /// height the content takes with no flex distribution.
@@ -302,7 +449,25 @@ pub struct App {
     /// Estimates seed frame 1; measurement corrects them on
     /// frame 2.
     panel_natural: [f32; 9],
-    window_changed_at: Option<Instant>,
+    /// Last frame's two-panel geometry for layout regression
+    /// tests: (content top, content bottom drawn, inner height)
+    /// per panel, plus the Clicker setup sections' rects, the
+    /// route rows' button rects and the warning banner rect.
+    pub(crate) panel_spans: [(f32, f32, f32); 2],
+    pub(crate) section_rects: [Option<egui::Rect>; 3],
+    pub(crate) route_button_rects: Vec<(Option<egui::Rect>, egui::Rect)>,
+    pub(crate) warning_rect: Option<egui::Rect>,
+    pub(crate) divider_ys: Vec<f32>,
+    /// Test-only: force the row-gap stretch (gap-count probe).
+    #[cfg(test)]
+    flex_stretch_override: Option<f32>,
+    /// Measured height of everything in the Clicker setup
+    /// panel except the Where details viewport (Click, both
+    /// dividers, Where header, Stop-after). The viewport takes
+    /// the rest of the inner height, so switching Where mode
+    /// can never move the Click rows or the limits. Measured
+    /// from the previous frame; the seed only shapes frame 1.
+    where_rest: f32,
 }
 
 impl App {
@@ -336,23 +501,11 @@ impl App {
         let dark = cfg.app.dark_theme;
         let on_top = cfg.app.always_on_top;
         let start_minimized = cfg.app.start_minimized || LAUNCH_TO_TRAY.load(Ordering::SeqCst);
-        // The size main created the window with (same per-axis
-        // range check): last_window starts from it, so a session
-        // that never shows the window (tray only) saves the
-        // loaded size back instead of overwriting it with the
-        // default.
-        let loaded_window = (
-            if (380.0..=2000.0).contains(&cfg.app.window_w) {
-                cfg.app.window_w
-            } else {
-                DEFAULT_W
-            },
-            if (480.0..=1600.0).contains(&cfg.app.window_h) {
-                cfg.app.window_h
-            } else {
-                DEFAULT_H
-            },
-        );
+        // The exact fixed size main created the window with.
+        // Saved sizes are ignored by design; headless tests fall
+        // back to the same work-area resolver.
+        let fixed_size = initial_window()
+            .unwrap_or_else(|| fixed_window_size(crate::system::window_work_area_capacity()));
         drop(cfg);
 
         theme::apply(ctx, dark);
@@ -454,7 +607,12 @@ impl App {
             window_visible,
             was_minimized: false,
             saw_full_size: false,
-            last_window: loaded_window,
+            fixed_size,
+            last_frame_correction: None,
+            frame_mismatch_pending: false,
+            // First placement can park the frame partly
+            // outside the work area; correct it once shown.
+            frame_position_pending: true,
             cps_hist: std::collections::VecDeque::new(),
             cps_hist_target: 0.0,
             prev_run_clicks: 0,
@@ -466,11 +624,17 @@ impl App {
             last_scroll: (0.0, 0.0, 0.0),
             pad_clicks: std::collections::VecDeque::new(),
             pad_total: 0,
-            saved_window: (0.0, 0.0),
             panel_natural: [
-                511.0, 490.0, 400.0, 390.0, 470.0, 480.0, 1050.0, 820.0, 1010.0,
+                511.0, 486.0, 436.0, 433.0, 463.0, 501.0, 1050.0, 860.0, 1010.0,
             ],
-            window_changed_at: None,
+            panel_spans: [(0.0, 0.0, 0.0); 2],
+            section_rects: [None; 3],
+            route_button_rects: Vec::new(),
+            warning_rect: None,
+            divider_ys: Vec::new(),
+            #[cfg(test)]
+            flex_stretch_override: None,
+            where_rest: 392.0, // 486 inner - 94 details at 960x660
         }
     }
 
@@ -494,9 +658,12 @@ impl App {
         self.shared.sync_profile_to_config();
         {
             let mut cfg = lock_write(&self.shared.config);
-            let (w, h) = self.last_window;
-            cfg.app.window_w = w.clamp(380.0, 2000.0);
-            cfg.app.window_h = h.clamp(480.0, 1600.0);
+            // The frame is fixed and saved sizes are ignored on
+            // load; keep the compatibility fields truthful anyway
+            // (the current fixed/clamped size, never a transient
+            // OS size from a monitor move).
+            cfg.app.window_w = self.fixed_size.0;
+            cfg.app.window_h = self.fixed_size.1;
         }
         let cfg = lock_read(&self.shared.config).clone();
         if let Err(e) = crate::config::save_config(&cfg) {
@@ -574,6 +741,107 @@ impl App {
         }
     }
 
+    /// Keep the fixed frame matched to the monitor the window is
+    /// on now. Moving to a display whose work area cannot contain
+    /// 960x660 clamps the fixed size to what fits; moving back
+    /// restores exactly 960x660. Min and max are always the same
+    /// value, and resizable/maximize/fullscreen are re-asserted
+    /// off if the OS ever reports them (snap shortcuts, DPI
+    /// transitions). Hidden/minimized windows get the new limits
+    /// immediately and the exact size when shown again, so a tray
+    /// restore never flashes the wrong frame. Position is
+    /// clamped into the work area on a fixed-size change and
+    /// on show/restore/initial placement — size clamping alone
+    /// left the origin partly outside after a taskbar/monitor
+    /// change while hidden — but never fought frame by frame
+    /// against normal user positioning.
+    fn refresh_fixed_frame(&mut self, ctx: &egui::Context) {
+        let (minimized, maximized, fullscreen, rect) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.minimized.unwrap_or(false),
+                v.maximized.unwrap_or(false),
+                v.fullscreen.unwrap_or(false),
+                v.inner_rect,
+            )
+        });
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+        if fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+
+        // No capacity reading: keep the current fixed size,
+        // but still run the size/position corrections below
+        // (the position clamp does its own monitor lookup),
+        // or a pending correction would retry forever.
+        let fixed = crate::system::window_work_area_capacity()
+            .map(|capacity| fixed_window_size(Some(capacity)))
+            .unwrap_or(self.fixed_size);
+        let old = self.fixed_size;
+        let changed = (fixed.0 - old.0).abs() > 0.5 || (fixed.1 - old.1).abs() > 0.5;
+        if changed {
+            self.fixed_size = fixed;
+            // Relax both limits outward before pinning them to the
+            // new exact size. Sending a larger minimum while the
+            // old smaller maximum is still active (or the reverse
+            // on the other axis) can make winit clamp/reject one
+            // command when a monitor move grows one axis and
+            // shrinks the other.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                old.0.min(fixed.0),
+                old.1.min(fixed.1),
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                old.0.max(fixed.0),
+                old.1.max(fixed.1),
+            )));
+            let size = egui::vec2(fixed.0, fixed.1);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(size));
+            // The new size can push the existing origin out
+            // of the work area (or the change happened while
+            // hidden/minimized): position correction is owed
+            // once the window is shown at the new size.
+            self.frame_position_pending = true;
+            self.frame_mismatch_pending = true;
+        }
+
+        if !self.window_visible || minimized || maximized || fullscreen {
+            return;
+        }
+        if let Some(rect) = rect {
+            let size = (rect.width(), rect.height());
+            // Compared to the fixed size, not an absolute
+            // 100-point floor: a clamped axis at or below
+            // 100 still owes its correction.
+            let mismatch = frame_size_mismatch(size, self.fixed_size);
+            self.frame_mismatch_pending = mismatch;
+            let due = changed
+                || self
+                    .last_frame_correction
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
+            if mismatch && due {
+                self.last_frame_correction = Some(Instant::now());
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    self.fixed_size.0,
+                    self.fixed_size.1,
+                )));
+                // Resizing can move the origin out of the
+                // work area; re-check position after it.
+                // The retry itself rides the live-repaint
+                // watchdog (`frame_pending`, 260 ms), not a
+                // standalone delayed repaint egui can drop.
+                self.frame_position_pending = true;
+            }
+        }
+        if self.frame_position_pending && crate::system::clamp_own_window_into_work_area() {
+            self.frame_position_pending = false;
+        }
+    }
+
     fn show_window(&mut self, ctx: &egui::Context) {
         self.pick = None;
         crate::hotkey::set_pick_active(false);
@@ -581,6 +849,15 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.window_visible = true;
+        // A tray restore gets its exact-size correction now, not
+        // after the anti-spin throttle.
+        self.last_frame_correction = None;
+        // The monitor/taskbar may have changed while hidden
+        // in the tray, leaving the origin partly outside the
+        // work area: clamp position on show.
+        self.frame_position_pending = true;
+        self.refresh_fixed_frame(ctx);
+        ctx.request_repaint();
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
@@ -640,7 +917,8 @@ impl App {
         // A key comes from the keyboard hook or, if the hook missed it,
         // straight from the key table; both are drained every frame.
         let hook_key = crate::hotkey::poll_key_capture();
-        let key = hook_key.or(polled_key).map(|key| PressTarget::Key { key });
+        let key_press = hook_key.or(polled_key);
+        let key = key_press.map(|press| PressTarget::Key { key: press.vk });
         let target = if is_trigger {
             crate::hotkey::poll_button_capture()
                 .map(PressTarget::Mouse)
@@ -658,14 +936,28 @@ impl App {
         // The emergency chord is never a capture answer: it
         // stops runs, it does not become the trigger/target.
         // Keep listening (the chord's own latch already fired).
-        // Modifiers come from the hook latches, not egui: egui
-        // only sees keys while focused, so an unfocused chord
-        // used to answer the capture as plain F12.
-        if matches!(target, Some(PressTarget::Key { key: 0x7B }))
-            && (ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift)
-                || crate::hotkey::emergency_modifiers_held())
-        {
-            return;
+        // The press-time stamp decides: a fast chord released
+        // before this poll used to read as plain F12 because
+        // the modifiers were already up. Modifiers still held
+        // (hook latches, not egui — egui only sees keys while
+        // focused) remain the fallback.
+        if let Some(press) = key_press {
+            let modifiers_now = ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift)
+                || crate::hotkey::emergency_modifiers_held();
+            if target == Some(PressTarget::Key { key: press.vk })
+                && crate::hotkey::capture_is_emergency_chord(press, modifiers_now)
+            {
+                return;
+            }
+        }
+        // F12 as the press target is refused (keep listening):
+        // injected F12 with Ctrl+Shift held would self-trigger
+        // the emergency stop.
+        if let Some(target) = target {
+            if let Some(rejection) = capture_rejection(is_trigger, target) {
+                self.say(rejection);
+                return;
+            }
         }
         // A Left click on the banner's Cancel button cancels;
         // without this it answered trigger capture as Left
@@ -842,9 +1134,11 @@ impl App {
         {
             let mut cfg = lock_write(&self.shared.config);
             cfg.setup = fresh;
-            let mut app = AppSettings::default();
-            app.window_w = cfg.app.window_w;
-            app.window_h = cfg.app.window_h;
+            let app = AppSettings {
+                window_w: self.fixed_size.0,
+                window_h: self.fixed_size.1,
+                ..AppSettings::default()
+            };
             cfg.app = app;
         }
         self.shared.bump_profile_version();
@@ -917,9 +1211,13 @@ impl App {
                 .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)),
             reset_armed: self.reset_armed.is_some(),
             settings_tab: self.tab == Tab::Settings,
-            last_press_seen: crate::hotkey::LAST_PRESS_MS.load(Ordering::Relaxed) != 0,
+            last_press_age_ms: {
+                let last = crate::hotkey::LAST_PRESS_MS.load(Ordering::Relaxed);
+                (last != 0).then(|| crate::hotkey::monotonic_ms().saturating_sub(last))
+            },
             trigger_held: crate::hotkey::TRIGGER_DOWN.load(Ordering::Relaxed)
                 || crate::hotkey::target_down(&trigger),
+            frame_pending: self.frame_mismatch_pending || self.frame_position_pending,
         };
         let interval = live_repaint_interval(live);
         if let Some(interval) = interval {
@@ -929,7 +1227,7 @@ impl App {
         // dropped inside egui/eframe, which froze the Input
         // check age until the mouse moved. The watchdog wakes
         // the UI through the immediate path at the same tick.
-        crate::state::arm_ui_tick(interval);
+        crate::state::arm_ui_tick(interval, &self.shared);
     }
 
     // ------------------------------------------------------------------
@@ -1022,20 +1320,21 @@ impl App {
         let left_w = (width - right_w - 12.0).max(60.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let conflict = lock_read(&self.shared.hotkey_conflict).is_some();
+            // Priority order: a dead engine first, then the
+            // emergency-stop conflict, then save failures.
+            // Only the first shows, with a count for the rest:
+            // joined into one truncating line, later warnings
+            // were invisible except on hover. Startup warnings
+            // must be visible on every tab, not only Settings.
             let mut warn_parts: Vec<String> = Vec::new();
-            if conflict {
+            if let Some(warning) = lock_read(&self.shared.startup_warning).clone() {
+                warn_parts.push(warning);
+            }
+            if lock_read(&self.shared.hotkey_conflict).is_some() {
                 warn_parts.push("Emergency stop key is taken by another app".to_string());
             }
             if let Some(err) = &self.save_error {
                 warn_parts.push(err.clone());
-            }
-            // Startup warnings (engine/hotkey spawn failure)
-            // must be visible on every tab, not only Settings:
-            // a dead engine otherwise looks like a live run
-            // with zero clicks.
-            if let Some(warning) = lock_read(&self.shared.startup_warning).clone() {
-                warn_parts.push(warning);
             }
             if warn_parts.is_empty() {
                 ui.allocate_ui_with_layout(
@@ -1043,33 +1342,66 @@ impl App {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        ui.label(
-                            RichText::new("Emergency stop")
-                                .size(11.5)
-                                .color(theme::faint_text(dark)),
-                        );
-                        ui.label(
-                            theme::bold("Ctrl + Shift + F12", 11.5).color(theme::muted_text(dark)),
-                        );
+                        if left_w >= 196.0 {
+                            ui.label(
+                                RichText::new("Emergency stop")
+                                    .size(11.5)
+                                    .color(theme::faint_text(dark)),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                theme::bold("Ctrl + Shift + F12", 11.5)
+                                    .color(theme::muted_text(dark)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text("Emergency stop: Ctrl + Shift + F12");
                     },
                 );
             } else {
-                let full = warn_parts.join("  ·  ");
+                let full = warn_parts.join("\n");
+                let first = warn_parts[0].clone();
+                let more = warn_parts.len() - 1;
+                let suffix = if more > 0 {
+                    format!("  (+{more} more)")
+                } else {
+                    String::new()
+                };
+                // Reserve the count's width so truncation can
+                // never eat it.
+                let suffix_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        suffix.clone(),
+                        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                        theme::warn(dark),
+                    )
+                    .size()
+                    .x;
                 let resp = ui.allocate_ui_with_layout(
                     egui::vec2(left_w, 30.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(full.clone())
-                                    .size(11.5)
-                                    .color(theme::warn(dark)),
-                            )
-                            .truncate(),
-                        )
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((left_w - suffix_w).max(40.0), 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(first).size(11.5).color(theme::warn(dark)),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        if more > 0 {
+                            ui.label(RichText::new(suffix).size(11.5).color(theme::warn(dark)));
+                        }
                     },
                 );
-                resp.inner.on_hover_text(full);
+                resp.response.on_hover_text(full);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1140,9 +1472,11 @@ impl App {
         let mut cancel = false;
         egui::Area::new(Id::unique("kc_notice"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 66.0))
+            // Edges on the panel grid (x16..window-16) at every
+            // width; the old centred 760 aligned with nothing.
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(16.0, 66.0))
             .show(ctx, |ui| {
-                ui.set_width((window_w - 32.0).clamp(200.0, 760.0));
+                ui.set_width((window_w - 32.0).max(200.0));
                 egui::Frame::new()
                     .fill(theme::accent_soft(dark))
                     .stroke(egui::Stroke::new(
@@ -1156,17 +1490,36 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let text_w = (ui.available_width() - 80.0).max(80.0);
-                            ui.vertical(|ui| {
-                                ui.set_max_width(text_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(text)
-                                            .size(12.0)
-                                            .color(theme::strong_text(dark)),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                            // Text centred on the same line as
+                            // Cancel (it was top-aligned, ~9pt
+                            // above the button's centre).
+                            let text_h = ui
+                                .painter()
+                                .layout(
+                                    text.clone(),
+                                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                                    theme::strong_text(dark),
+                                    text_w,
+                                )
+                                .size()
+                                .y;
+                            let row_h = text_h.max(34.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_w, row_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(text_w, row_h));
+                                    ui.set_max_width(text_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .size(12.0)
+                                                .color(theme::strong_text(dark)),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let resp = mini_button(ui, dark, "Cancel", true);
                                 // Screen rect (physical px) for
@@ -1255,58 +1608,46 @@ impl App {
         dark: bool,
         layout: PanelLayout,
         data: &mut D,
-        left: impl FnOnce(&mut Self, &mut Ui, f32, &mut D) -> (f32, Option<f32>),
-        right: impl FnOnce(&mut Self, &mut Ui, f32, &mut D) -> (f32, Option<f32>),
+        left: impl FnOnce(&mut Self, &mut Ui, f32, f32, &mut D) -> (f32, Option<f32>),
+        right: impl FnOnce(&mut Self, &mut Ui, f32, f32, &mut D) -> (f32, Option<f32>),
     ) {
         let avail = ui.available_size();
         let gap = theme::card_gap();
-        // Cap the content width so a maximized window centres the
-        // panels instead of stretching every row full-width.
-        let content_w = avail.x.min(1180.0);
-        let x_offset = ((avail.x - content_w) / 2.0).max(0.0);
-        let (left_w, right_w) = panel_split(content_w);
+        let (left_w, right_w) = panel_split(avail.x);
         // Panel inner height: body height minus the panel's own
-        // vertical padding (18 top + 18 bottom in widgets::panel),
-        // capped so a very tall window centres the panels instead
-        // of stretching them into voids. Extra height is spread
-        // through every row gap (item spacing), never pooled in
-        // one empty band.
-        // The cap is anchored to a fixed base height, never to
-        // the measured naturals: feeding measurement back into
-        // the cap made the panel height oscillate frame to frame.
-        // The panel also never exceeds the body height, so
-        // nothing can slide beneath the footer.
-        let inner_h = (avail.y - 44.0)
-            .min(layout.base_natural + layout.max_stretch)
-            .max(0.0);
+        // vertical padding (18 top + 18 bottom in widgets::panel)
+        // and the scroll frame insets. The frame is fixed (or
+        // clamped smaller), so panels simply fill the body; flex
+        // extra spreads through row gaps, never pooled in a void,
+        // and the panel never exceeds the body height.
+        let inner_h = (avail.y - 44.0).max(0.0);
         let panel_h = inner_h + 36.0;
-        if avail.y > panel_h {
-            ui.add_space((avail.y - panel_h) / 2.0);
-        }
         let extras = (
             self.flex_extra(layout.slots.0, inner_h),
             self.flex_extra(layout.slots.1, inner_h),
         );
-        let stretch = (
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut stretch = (
             (extras.0 * layout.spacing_share.0 / layout.est_gaps.0).clamp(-3.0, 44.0),
             (extras.1 * layout.spacing_share.1 / layout.est_gaps.1).clamp(-3.0, 44.0),
         );
+        #[cfg(test)]
+        if let Some(s) = self.flex_stretch_override {
+            stretch = (s, s);
+        }
         let mut spans = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)];
         ui.horizontal_top(|ui| {
             let data = &mut *data;
             ui.spacing_mut().item_spacing.x = 0.0;
-            if x_offset > 0.0 {
-                ui.add_space(x_offset);
-            }
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, panel_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(left_w);
                     spans[0] = widgets::panel(ui, dark, Some(inner_h), |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0 + stretch.0;
+                        ui.spacing_mut().item_spacing.y = layout.base_spacing.0 + stretch.0;
                         let y0 = ui.cursor().top();
-                        let (distributed, measure_y1) = left(self, ui, extras.0, data);
+                        let (distributed, measure_y1) = left(self, ui, extras.0, inner_h, data);
                         (
                             y0,
                             measure_y1.unwrap_or_else(|| ui.cursor().top()),
@@ -1322,9 +1663,9 @@ impl App {
                 |ui| {
                     ui.set_width(right_w);
                     spans[1] = widgets::panel(ui, dark, Some(inner_h), |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0 + stretch.1;
+                        ui.spacing_mut().item_spacing.y = layout.base_spacing.1 + stretch.1;
                         let y0 = ui.cursor().top();
-                        let (distributed, measure_y1) = right(self, ui, extras.1, data);
+                        let (distributed, measure_y1) = right(self, ui, extras.1, inner_h, data);
                         (
                             y0,
                             measure_y1.unwrap_or_else(|| ui.cursor().top()),
@@ -1348,6 +1689,23 @@ impl App {
             spans[1].1,
             stretch.1 * layout.est_gaps.1 + spans[1].2,
         );
+        self.panel_spans = [
+            (spans[0].0, spans[0].1, inner_h),
+            (spans[1].0, spans[1].1, inner_h),
+        ];
+    }
+
+    /// Divider that records its line y for layout tests.
+    fn divider(&mut self, ui: &mut Ui, dark: bool) {
+        self.divider_delta(ui, dark, 0.0);
+    }
+
+    fn divider_delta(&mut self, ui: &mut Ui, dark: bool, delta: f32) {
+        // divider_flex: (6 + delta/2) top space, then the line
+        // at +0.5, plus the item spacing inserted first.
+        let y = ui.cursor().top() + ui.spacing().item_spacing.y + 6.5 + delta / 2.0;
+        self.divider_ys.push(y);
+        widgets::divider_flex(ui, dark, delta);
     }
 
     fn tab_clicker(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, app: &mut AppSettings) {
@@ -1364,14 +1722,17 @@ impl App {
                 dark,
                 PanelLayout {
                     slots: (0, 1),
-                    base_natural: 490.0,
-                    max_stretch: 360.0,
-                    est_gaps: (11.0, 13.0),
-                    spacing_share: (0.671, 1.0),
+                    // Measured insertion counts (stretch probe):
+                    // left 10, not 11. The setup panel does not
+                    // flex at all: Click pinned top, Stop-after
+                    // pinned bottom, fixed Where between them.
+                    est_gaps: (10.0, 13.0),
+                    spacing_share: (0.671, 0.0),
+                    base_spacing: (4.0, 1.5),
                 },
                 &mut (p, app),
-                |app_self, ui, extra, (p, app)| {
-                    // Tall window: the pad grows into a bigger
+                |app_self, ui, extra, _inner_h, (p, app)| {
+                    // Flex extra: the pad grows into a bigger
                     // target, the rest spreads over the two gaps.
                     // Fractions of the extra, normalized with
                     // the spacing share (0.671) to sum to 1:
@@ -1387,24 +1748,52 @@ impl App {
                     app_self.hero_card(ui, dark, p, true);
                     ui.add_space(12.0 + gap);
                     app_self.test_pad(ui, dark, p.click.target, 58.0 + pad_grow);
-                    // Warnings sit below the pad, as in one column.
-                    // Measure only to the pad's bottom: warnings
-                    // below it must never move the pad, so they
-                    // overflow into scroll instead of shrinking
-                    // the flex gaps above it.
+                    // Run warnings are an overlay banner (see
+                    // warning_banner): in flow below the pad they
+                    // landed below the fold, invisible.
                     let pad_bottom = app_self.pad_rect.map(|r| r.bottom());
-                    app_self.admin_banner(ui, dark);
-                    app_self.run_warnings(ui, dark);
                     (pad_grow + 2.0 * gap, pad_bottom)
                 },
-                |app_self, ui, _extra, (p, _app)| {
+                |app_self, ui, _extra, inner_h, (p, _app)| {
+                    // Fixed-height Where details viewport: Click
+                    // pinned at the top, Stop-after pinned at the
+                    // bottom, the viewport takes exactly what is
+                    // left. Spot/Area/Route/key-target switching
+                    // only changes what is inside the viewport
+                    // (scrolling internally when it overflows),
+                    // never the Click rows or the limits.
+                    let details_h = (inner_h - app_self.where_rest).clamp(48.0, 240.0);
+                    let top = ui.cursor().top();
                     enabled_ui(ui, !running, |ui| {
+                        let x = ui.available_rect_before_wrap();
+                        let y = ui.cursor().top();
                         app_self.click_card(ui, dark, p, true);
-                        widgets::divider(ui, dark);
-                        app_self.position_card(ui, dark, p, true);
-                        widgets::divider(ui, dark);
+                        app_self.section_rects[0] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x.left(), y),
+                            egui::pos2(x.right(), ui.cursor().top()),
+                        ));
+                        app_self.divider_delta(ui, dark, -8.0);
+                        let y = ui.cursor().top();
+                        app_self.position_card(ui, dark, p, true, details_h);
+                        app_self.section_rects[1] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x.left(), y),
+                            egui::pos2(x.right(), ui.cursor().top()),
+                        ));
+                        app_self.divider_delta(ui, dark, -8.0);
+                        let y = ui.cursor().top();
                         app_self.limits_card(ui, dark, p, true);
+                        app_self.section_rects[2] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x.left(), y),
+                            egui::pos2(x.right(), ui.cursor().top()),
+                        ));
                     });
+                    // Re-measure the fixed rest for next frame
+                    // (hint wraps at other widths change it).
+                    let rest = ui.cursor().top() - top - details_h;
+                    if (rest - app_self.where_rest).abs() > 0.75 {
+                        app_self.where_rest = rest;
+                        ui.ctx().request_repaint();
+                    }
                     (0.0, None)
                 },
             );
@@ -1425,14 +1814,15 @@ impl App {
             self.hero_card(ui, dark, p, true);
             ui.add_space(12.0);
             self.test_pad(ui, dark, p.click.target, 58.0);
-            self.admin_banner(ui, dark);
-            self.run_warnings(ui, dark);
         });
         enabled_ui(ui, !running, |ui| {
             ui.add_space(gap);
             self.click_card(ui, dark, p, false);
             ui.add_space(gap);
-            self.position_card(ui, dark, p, false);
+            // Same fixed details height as the wide panel, so
+            // switching Where mode never moves the limits card
+            // in the stack either.
+            self.position_card(ui, dark, p, false, WHERE_DETAILS_H);
             ui.add_space(gap);
             self.limits_card(ui, dark, p, false);
         });
@@ -1440,46 +1830,84 @@ impl App {
         self.flex_record(ui, 6, y0, y1, 3.0 * (gap - theme::card_gap()));
     }
 
-    /// Windows drops input into apps that run as administrator unless
-    /// the clicker is elevated too. Say so, with the fix one click away.
-    fn admin_banner(&mut self, ui: &mut Ui, dark: bool) {
-        if crate::system::is_elevated() {
+    /// Run warnings as a foreground overlay, like the notice
+    /// banner. In flow below the test pad they landed below
+    /// the fold (pad bottom flush with the panel), so the
+    /// admin block was invisible except for a scrollbar.
+    /// The overlay never moves the pad. It hides while a
+    /// capture/pick is listening (the notice banner owns the
+    /// top then), so a capture-answering press can never hit
+    /// Restart; Restart is also gated on the capture snapshot.
+    fn warning_banner(&mut self, ctx: &egui::Context, dark: bool, window_w: f32) {
+        if self.tab != Tab::Clicker || self.capture_blocks_input {
             return;
         }
-        // Only the proven admin block gets this banner; plain
-        // send failures get run_warnings' conditional wording.
-        // Showing both duplicated the message and asserted a
-        // cause that may not be the real one.
-        let blocked = self.shared.admin_blocked.load(Ordering::SeqCst);
-        if !blocked {
+        // Only the proven admin block gets the Restart banner;
+        // plain send failures get conditional wording. Showing
+        // both duplicated the message and asserted a cause
+        // that may not be the real one.
+        let blocked =
+            self.shared.admin_blocked.load(Ordering::SeqCst) && !crate::system::is_elevated();
+        let failures = self.shared.send_failures.load(Ordering::SeqCst);
+        if !blocked && failures == 0 {
             return;
         }
+        // Align to the panel grid: left panel in two columns,
+        // full content width when stacked.
+        let content_w = (window_w - 32.0).max(200.0);
+        let width = if content_w >= TWO_COL_MIN {
+            panel_split(content_w).0
+        } else {
+            content_w
+        };
         let mut restart = false;
-        egui::Frame::new()
-            .fill(theme::raised_fill(dark))
-            .stroke(egui::Stroke::new(1.0, theme::warn(dark).gamma_multiply(0.6)))
-            .corner_radius(16.0)
-            .inner_margin(egui::Margin::symmetric(18, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(theme::bold("Windows is blocking the clicks", 13.0).color(theme::warn(dark)));
-                ui.add_space(2.0);
-                widgets::hint(
-                    ui,
-                    dark,
-                    "The app you're clicking in runs as administrator, so it ignores input from normal apps. Restart Klick as administrator to fix it.",
-                );
-                ui.add_space(8.0);
-                if mini_button(ui, dark, "Restart as administrator", true).clicked() {
-                    restart = true;
-                }
+        egui::Area::new(Id::unique("kc_warning"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(16.0, 66.0))
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                let resp = egui::Frame::new()
+                    .fill(theme::raised_fill(dark))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        theme::warn(dark).gamma_multiply(0.6),
+                    ))
+                    .corner_radius(16.0)
+                    .shadow(theme::panel_shadow(dark))
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if blocked {
+                            ui.label(
+                                theme::bold("Windows is blocking the clicks", 13.0)
+                                    .color(theme::warn(dark)),
+                            );
+                            ui.add_space(2.0);
+                            widgets::hint(
+                                ui,
+                                dark,
+                                "The app you're clicking in runs as administrator, so it ignores input from normal apps. Restart Klick as administrator to fix it.",
+                            );
+                            ui.add_space(8.0);
+                            if mini_button(ui, dark, "Restart as administrator", true).clicked()
+                            {
+                                restart = true;
+                            }
+                        } else {
+                            widgets::hint(
+                                ui,
+                                dark,
+                                "Windows blocked some clicks. If the target app runs as administrator, run Klick as administrator too.",
+                            );
+                        }
+                    });
+                self.warning_rect = Some(resp.response.rect);
             });
-        ui.add_space(theme::card_gap());
-        if restart {
+        if restart && !self.capture_blocks_input {
             self.shared.stop(None);
             self.save_now();
             if crate::system::restart_as_admin() {
-                self.exit_app(ui.ctx());
+                self.exit_app(ctx);
             } else {
                 self.say("Restart cancelled.");
             }
@@ -1531,88 +1959,88 @@ impl App {
             self.pad_clicks.pop_front();
         }
         let hot = !self.pad_clicks.is_empty();
-        let painter = ui.painter();
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::same(16),
-            if hot {
-                theme::accent_soft(dark)
-            } else if resp.hovered() && ui.is_enabled() {
-                theme::hover_fill(dark)
-            } else {
-                theme::field_fill(dark)
-            },
+        let hover = widgets::animated_bool(
+            ui,
+            resp.id.with("hover"),
+            resp.hovered() && ui.is_enabled(),
+            0.12,
         );
+        let hot_amount = widgets::animated_bool(ui, resp.id.with("hot"), hot, 0.16);
+        let fill = theme::field_fill(dark)
+            .lerp_to_gamma(theme::hover_fill(dark), hover)
+            .lerp_to_gamma(theme::accent_soft(dark), hot_amount);
+        widgets::rounded(ui, rect, 16.0, fill, egui::Stroke::NONE);
         // Dashed border: the pad is a target, not a button — the
-        // dashes say "clicks land here" without shouting.
-        let dash_color = if hot {
-            theme::accent2(dark).gamma_multiply(0.8)
-        } else {
-            theme::border_strong(dark)
-        };
+        // dashes say "clicks land here" without shouting. Its
+        // corner radius matches the fill exactly; the old 9pt
+        // dash arc cut inside the 16pt fill corner and seamed.
+        let dash_color = theme::border_strong(dark)
+            .lerp_to_gamma(theme::accent2(dark).gamma_multiply(0.8), hot_amount);
         let dash = egui::Stroke::new(1.0, dash_color);
-        let r = 9.0;
-        let mut x = rect.left() + r;
-        while x < rect.right() - r {
-            let x2 = (x + 7.0).min(rect.right() - r);
-            painter.line_segment(
-                [
-                    egui::pos2(x, rect.top() + 0.5),
-                    egui::pos2(x2, rect.top() + 0.5),
-                ],
-                dash,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(x, rect.bottom() - 0.5),
-                    egui::pos2(x2, rect.bottom() - 0.5),
-                ],
-                dash,
-            );
-            x += 12.0;
-        }
-        // Corner arcs so the dashed border follows the rounded
-        // fill instead of stopping short at every corner.
-        for (cx, cy, start) in [
-            (rect.left() + r, rect.top() + r, std::f32::consts::PI),
-            (
-                rect.right() - r,
-                rect.top() + r,
-                -std::f32::consts::FRAC_PI_2,
-            ),
-            (rect.right() - r, rect.bottom() - r, 0.0),
-            (
-                rect.left() + r,
-                rect.bottom() - r,
-                std::f32::consts::FRAC_PI_2,
-            ),
-        ] {
-            let pts: Vec<egui::Pos2> = (0..=6)
-                .map(|i| {
-                    let a = start + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
-                    egui::pos2(cx + (r - 0.5) * a.cos(), cy + (r - 0.5) * a.sin())
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, dash));
-        }
-        let mut y = rect.top() + r;
-        while y < rect.bottom() - r {
-            let y2 = (y + 7.0).min(rect.bottom() - r);
-            painter.line_segment(
-                [
-                    egui::pos2(rect.left() + 0.5, y),
-                    egui::pos2(rect.left() + 0.5, y2),
-                ],
-                dash,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(rect.right() - 0.5, y),
-                    egui::pos2(rect.right() - 0.5, y2),
-                ],
-                dash,
-            );
-            y += 12.0;
+        let painter = ui.painter();
+        // One dash pattern walked around the whole perimeter
+        // (straights + corner arcs), starting at the top
+        // centre so the phase is symmetric left/right and the
+        // corners are dashed like the edges. The old version
+        // painted solid corner arcs and restarted the pattern
+        // per edge, so top/bottom phases disagreed.
+        {
+            let r = 15.5;
+            let inset = rect.shrink(0.5);
+            let mut path: Vec<egui::Pos2> = Vec::new();
+            let corners = [
+                (
+                    egui::pos2(inset.right() - r, inset.top() + r),
+                    -std::f32::consts::FRAC_PI_2,
+                ),
+                (egui::pos2(inset.right() - r, inset.bottom() - r), 0.0),
+                (
+                    egui::pos2(inset.left() + r, inset.bottom() - r),
+                    std::f32::consts::FRAC_PI_2,
+                ),
+                (
+                    egui::pos2(inset.left() + r, inset.top() + r),
+                    std::f32::consts::PI,
+                ),
+            ];
+            // Start at top centre, walk clockwise.
+            path.push(egui::pos2(inset.center().x, inset.top()));
+            path.push(egui::pos2(inset.right() - r, inset.top()));
+            for (corner_i, (centre, start)) in corners.iter().enumerate() {
+                for i in 1..=16 {
+                    let a = start + (i as f32 / 16.0) * std::f32::consts::FRAC_PI_2;
+                    path.push(egui::pos2(centre.x + r * a.cos(), centre.y + r * a.sin()));
+                }
+                // Straight to the next corner's arc start is
+                // added by the next arc's first point; insert
+                // the tangent point explicitly.
+                let next = match corner_i {
+                    0 => egui::pos2(inset.right(), inset.bottom() - r),
+                    1 => egui::pos2(inset.left() + r, inset.bottom()),
+                    2 => egui::pos2(inset.left(), inset.top() + r),
+                    _ => egui::pos2(inset.center().x, inset.top()),
+                };
+                path.push(next);
+            }
+            let mut dist = 0.0f32;
+            for pair in path.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let len = a.distance(b);
+                if len <= 0.0 {
+                    continue;
+                }
+                // Subdivide so dash boundaries land cleanly.
+                let steps = (len / 1.5).ceil() as usize;
+                for i in 0..steps {
+                    let t0 = i as f32 / steps as f32;
+                    let t1 = (i + 1) as f32 / steps as f32;
+                    let mid = dist + len * (t0 + t1) / 2.0;
+                    if mid % 12.0 < 7.0 {
+                        painter.line_segment([a.lerp(b, t0), a.lerp(b, t1)], dash);
+                    }
+                }
+                dist += len;
+            }
         }
         let title = if self.pad_total == 0 {
             "Test pad".to_string()
@@ -1649,7 +2077,7 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         if resp.has_focus() {
-            widgets::focus_ring(ui, dark, rect, 16.0);
+            widgets::focus_ring(ui, dark, rect, 16.0, resp.id);
         }
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -1720,7 +2148,44 @@ impl App {
                         p.click.trigger.label()
                     ),
                 };
-                ui.label(RichText::new(how).size(11.5).color(theme::muted_text(dark)));
+                // Reserved one-line height, truncating with
+                // hover: a long trigger name wrapped to two
+                // lines at narrow widths and moved the stats.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let w = ui.available_width();
+                        ui.set_min_size(egui::vec2(w, 18.0));
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let text_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                how.clone(),
+                                egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                                theme::muted_text(dark),
+                            )
+                            .size()
+                            .x
+                            .min(w);
+                        ui.add_space(((w - text_w) / 2.0).max(0.0));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(text_w, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(how.clone())
+                                            .size(11.5)
+                                            .color(theme::muted_text(dark)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(how);
+                            },
+                        );
+                    },
+                );
             });
             ui.add_space(8.0);
 
@@ -1868,34 +2333,6 @@ impl App {
         });
     }
 
-    fn run_warnings(&mut self, ui: &mut Ui, dark: bool) {
-        let failures = self.shared.send_failures.load(Ordering::SeqCst);
-        if failures == 0 || self.shared.admin_blocked.load(Ordering::SeqCst) {
-            return;
-        }
-        // Flat inset frame, not a nested card: a full panel inside
-        // the panel doubled the padding and painted its own shadow
-        // and highlight over the outer fill. The save error lives
-        // in the footer only (it was duplicated here).
-        egui::Frame::new()
-            .fill(theme::raised_fill(dark))
-            .stroke(egui::Stroke::new(
-                1.0,
-                theme::warn(dark).gamma_multiply(0.6),
-            ))
-            .corner_radius(14.0)
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                widgets::hint(
-                    ui,
-                    dark,
-                    "Windows blocked some clicks. If the target app runs as administrator, run Klick as administrator too.",
-                );
-            });
-        ui.add_space(theme::card_gap());
-    }
-
     fn speed_card(
         &mut self,
         ui: &mut Ui,
@@ -1909,7 +2346,16 @@ impl App {
         // the unit switch stays quiet in the caption row.
         section(ui, dark, bare, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::caption("Speed", dark));
+                // Caption centred on the pill's centre line
+                // (it sat ~11pt above it, top-aligned).
+                ui.allocate_ui_with_layout(
+                    egui::vec2(80.0, 34.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(80.0, 34.0));
+                        ui.label(theme::caption("Speed", dark));
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     seg_fixed(
                         ui,
@@ -1938,16 +2384,27 @@ impl App {
                         p.click.interval_ms = ms.clamp(1.0, 3_600_000.0);
                     }
                     let side = format!("= {} clicks per second", fmt_cps(p.cps()));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&side)
-                                .size(12.5)
-                                .color(theme::muted_text(dark)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(side);
+                    side_text(ui, dark, side);
                 });
+                ui.add_space(4.0);
+                // Dashed placeholder where the slider sits in
+                // Per-second mode: same height, clearly not a
+                // control (no thumb, dashed).
+                {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 26.0),
+                        egui::Sense::hover(),
+                    );
+                    let y = rect.center().y;
+                    let dash = egui::Stroke::new(2.0, theme::border(dark).gamma_multiply(0.7));
+                    let mut x = rect.left() + 10.0;
+                    while x < rect.right() - 10.0 {
+                        let x2 = (x + 7.0).min(rect.right() - 10.0);
+                        ui.painter()
+                            .line_segment([egui::pos2(x, y), egui::pos2(x2, y)], dash);
+                        x += 12.0;
+                    }
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1964,10 +2421,10 @@ impl App {
                         }
                     }
                 });
-                // Keep the deck the same height as Per-second mode
-                // (field 40 + 4 + slider 26 + 4 + chips 34), so
-                // switching units never moves START or the test pad.
-                ui.add_space(34.0);
+                // Same total height as Per-second mode (field
+                // 40 + 4 + slider/placeholder 26 + 4 + chips
+                // 34), so switching units never moves START or
+                // the test pad.
             } else {
                 let mut cps = p.cps();
                 let cps_speed = cps_drag_speed(cps);
@@ -1984,15 +2441,7 @@ impl App {
                         p.set_cps(cps);
                     }
                     let side = format!("= one click every {}", fmt_ms(p.click.interval_ms));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&side)
-                                .size(12.5)
-                                .color(theme::muted_text(dark)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(side);
+                    side_text(ui, dark, side);
                 });
                 ui.add_space(4.0);
                 let mut slider_cps = p.cps().clamp(0.5, 1000.0);
@@ -2021,16 +2470,34 @@ impl App {
                     let frac = ((slider_cps / 0.5).ln() / (1000.0f64 / 0.5).ln()) as f32;
                     let cx = r.left() + 10.0 + frac.clamp(0.0, 1.0) * (r.width() - 20.0);
                     let c = egui::pos2(cx, r.center().y);
+                    // Hover/pressed feedback, eased like the
+                    // hand-built buttons.
+                    let hover = widgets::animated_bool(
+                        ui,
+                        slider_resp.id.with("thumb-hover"),
+                        slider_resp.hovered() && ui.is_enabled(),
+                        0.12,
+                    );
+                    let pressed = widgets::animated_bool(
+                        ui,
+                        slider_resp.id.with("thumb-pressed"),
+                        slider_resp.dragged() && ui.is_enabled(),
+                        0.08,
+                    );
+                    let radius = 10.0 + 1.0 * hover - 0.5 * pressed;
+                    let fill = theme::accent(dark)
+                        .lerp_to_gamma(egui::Color32::WHITE, 0.10 * hover)
+                        .gamma_multiply(1.0 - 0.08 * pressed);
                     let painter = ui.painter();
                     painter.circle_filled(
                         c + egui::vec2(0.0, 1.0),
-                        10.0,
+                        radius,
                         egui::Color32::from_black_alpha(32),
                     );
-                    painter.circle_filled(c, 10.0, theme::accent(dark));
+                    painter.circle_filled(c, radius, fill);
                     painter.circle_stroke(
                         c,
-                        9.0,
+                        radius - 1.0,
                         egui::Stroke::new(2.0, theme::on_accent(dark).gamma_multiply(0.9)),
                     );
                 }
@@ -2095,7 +2562,7 @@ impl App {
     fn click_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Click", dark));
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
             // What gets pressed.
             let mut start_key_capture = false;
@@ -2106,9 +2573,16 @@ impl App {
                 } else {
                     p.click.target.label()
                 };
+                // Accent tint while listening, like the hotkey
+                // button (it was plain text before).
+                let selected = if listening {
+                    RichText::new(current).color(theme::accent_text(dark))
+                } else {
+                    RichText::new(current)
+                };
                 egui::ComboBox::from_id_salt("kc_target")
                     .width(ui.available_width())
-                    .selected_text(current)
+                    .selected_text(selected)
                     .show_ui(ui, |ui| {
                         for b in [
                             ClickButton::Left,
@@ -2146,7 +2620,7 @@ impl App {
                 );
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
             // How a run starts.
             let mut start_trigger_capture = false;
@@ -2184,7 +2658,7 @@ impl App {
                     p.click.trigger = PressTarget::Mouse(ClickButton::X2);
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             widgets::hint(
                 ui,
                 dark,
@@ -2202,16 +2676,33 @@ impl App {
         });
     }
 
-    fn position_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
+    fn position_card(
+        &mut self,
+        ui: &mut Ui,
+        dark: bool,
+        p: &mut Profile,
+        bare: bool,
+        details_h: f32,
+    ) {
         let is_key = matches!(p.click.target, PressTarget::Key { .. });
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Where", dark));
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             if is_key {
-                widgets::hint(
-                    ui,
-                    dark,
-                    "Keys go to the focused app; position doesn't apply.",
+                // Same total height as segmented + details, hint
+                // centred in it: switching to a key target moves
+                // nothing outside this section.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 34.0 + 4.0 + details_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(ui.available_width(), 34.0 + 4.0 + details_h));
+                        widgets::hint(
+                            ui,
+                            dark,
+                            "Keys go to the focused app; position doesn't apply.",
+                        );
+                    },
                 );
                 return;
             }
@@ -2227,228 +2718,354 @@ impl App {
                 ],
                 &mut p.position.mode,
             );
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             let can_pick = !self.busy() && !self.shared.is_running();
-
-            match p.position.mode {
-                PositionMode::Cursor => {
-                    widgets::hint(
-                        ui,
-                        dark,
-                        "Clicks wherever the pointer is. The pointer is never moved.",
-                    );
-                }
-                PositionMode::Fixed => {
-                    let width = ui.available_width();
-                    // Two coord fields + Pick button share the row;
-                    // fields shrink first on narrow panels.
-                    let field_w = ((width - 118.0 - 16.0) / 2.0).clamp(62.0, 92.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        match p.position.fixed {
-                            Some(mut pt) => {
-                                let a = coord_w(ui, "X ", &mut pt.x, field_w);
-                                let b = coord_w(ui, "Y ", &mut pt.y, field_w);
-                                if a.changed() || b.changed() {
-                                    p.position.fixed = Some(pt);
+            let width = ui.available_width();
+            // Fixed-height details viewport. Taller details
+            // (Area, a route) scroll inside it; the whole tab
+            // never scrolls because of Where, and Click /
+            // Stop-after never move when the mode switches.
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, details_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(width, details_h));
+                    ui.set_max_size(egui::vec2(width, details_h));
+                    egui::ScrollArea::vertical()
+                        .id_salt("kc_where")
+                        .auto_shrink([false, false])
+                        .max_height(details_h)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            // Scrollbar gutter for the modes that
+                            // overflow, so it never covers the
+                            // route buttons / Pick button.
+                            let gutter = match p.position.mode {
+                                PositionMode::Area | PositionMode::Points => 12.0,
+                                _ => 0.0,
+                            };
+                            ui.set_width(width - gutter);
+                            ui.set_max_width(width - gutter);
+                            match p.position.mode {
+                                PositionMode::Cursor => {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(width, details_h),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_size(egui::vec2(width, details_h));
+                                            widgets::hint(
+                                                ui,
+                                                dark,
+                                                "Clicks wherever the pointer is. The pointer is never moved.",
+                                            );
+                                        },
+                                    );
+                                }
+                                PositionMode::Fixed => {
+                                    let inner_w = ui.available_width();
+                                    // Two coord fields + Pick share
+                                    // the row, tiled to both edges:
+                                    // fields take what Pick leaves.
+                                    let pick_w = 118.0;
+                                    let field_w =
+                                        ((inner_w - pick_w - 16.0) / 2.0).clamp(56.0, 140.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        match p.position.fixed {
+                                            Some(mut pt) => {
+                                                let a = coord_w(ui, "X ", &mut pt.x, field_w);
+                                                let b = coord_w(ui, "Y ", &mut pt.y, field_w);
+                                                if a.changed() || b.changed() {
+                                                    p.position.fixed = Some(pt);
+                                                }
+                                            }
+                                            None => {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(field_w * 2.0 + 8.0, 34.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new("No spot yet")
+                                                                .size(12.0)
+                                                                .color(theme::warn(dark)),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if mini_button_w(
+                                                    ui,
+                                                    dark,
+                                                    "Pick on screen",
+                                                    pick_w,
+                                                )
+                                                .clicked()
+                                                    && can_pick
+                                                {
+                                                    self.begin_pick(ui.ctx(), Pick::Fixed);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    // Reserved hint height: picking a
+                                    // spot must not shift the hint
+                                    // below it.
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(ui.available_width(), 18.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_size(egui::vec2(
+                                                ui.available_width(),
+                                                18.0,
+                                            ));
+                                            if p.position.fixed.is_none() {
+                                                widgets::hint(
+                                                    ui,
+                                                    dark,
+                                                    "Until a spot is picked, it clicks at the pointer.",
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                                PositionMode::Area => {
+                                    // Four label-over-field columns:
+                                    // the 2x2 inline grid pushed the
+                                    // hint/Pick row below the fixed
+                                    // viewport, half-clipped.
+                                    ui.columns(4, |cols| {
+                                        num_i32_stacked(
+                                            &mut cols[0],
+                                            dark,
+                                            "Left",
+                                            &mut p.position.area_x,
+                                            -20_000..=20_000,
+                                        );
+                                        num_i32_stacked(
+                                            &mut cols[1],
+                                            dark,
+                                            "Top",
+                                            &mut p.position.area_y,
+                                            -20_000..=20_000,
+                                        );
+                                        num_i32_stacked(
+                                            &mut cols[2],
+                                            dark,
+                                            "Width",
+                                            &mut p.position.area_w,
+                                            1..=20_000,
+                                        );
+                                        num_i32_stacked(
+                                            &mut cols[3],
+                                            dark,
+                                            "Height",
+                                            &mut p.position.area_h,
+                                            1..=20_000,
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let hint_w = (ui.available_width() - 126.0).max(90.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(hint_w, 34.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(hint_w);
+                                                widgets::hint(
+                                                    ui,
+                                                    dark,
+                                                    "A random pixel inside the box each click.",
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if mini_button(ui, dark, "Pick on screen", can_pick)
+                                                    .clicked()
+                                                {
+                                                    self.begin_pick(ui.ctx(), Pick::AreaFirst);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                                PositionMode::Points => {
+                                    let mut remove = None;
+                                    let mut move_up = None;
+                                    let n = p.position.points.len();
+                                    if n > 0 {
+                                        let inner_w = ui.available_width();
+                                        // index + X + Y + Move up
+                                        // (placeholder on the first
+                                        // row, so Remove never
+                                        // shifts) + Remove on the
+                                        // gutter edge; coord fields
+                                        // take the rest. Buttons are
+                                        // hand-painted at exact
+                                        // widths: the stock text
+                                        // button overflowed its
+                                        // allocation and the two
+                                        // hit rects overlapped.
+                                        let field_w = ((inner_w
+                                            - 18.0
+                                            - 62.0
+                                            - 54.0
+                                            - 32.0)
+                                            / 2.0)
+                                            .clamp(54.0, 120.0);
+                                        for (i, pt) in
+                                            p.position.points.iter_mut().enumerate()
+                                        {
+                                            let mut rects = (None, egui::Rect::NOTHING);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(18.0, 34.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("{}", i + 1))
+                                                                .size(11.5)
+                                                                .color(theme::faint_text(dark)),
+                                                        );
+                                                    },
+                                                );
+                                                coord_w(ui, "X ", &mut pt.x, field_w);
+                                                coord_w(ui, "Y ", &mut pt.y, field_w);
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        let r = text_button_exact(
+                                                            ui,
+                                                            dark,
+                                                            "Remove",
+                                                            theme::danger(dark),
+                                                            54.0,
+                                                        );
+                                                        rects.1 = r.rect;
+                                                        if r.clicked() {
+                                                            remove = Some(i);
+                                                        }
+                                                        if i > 0 {
+                                                            let r = text_button_exact(
+                                                                ui,
+                                                                dark,
+                                                                "Move up",
+                                                                theme::muted_text(dark),
+                                                                62.0,
+                                                            );
+                                                            rects.0 = Some(r.rect);
+                                                            if r.clicked() {
+                                                                move_up = Some(i);
+                                                            }
+                                                        } else {
+                                                            ui.allocate_exact_size(
+                                                                egui::vec2(62.0, 34.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            self.route_button_rects.push(rects);
+                                            if i + 1 < n {
+                                                ui.add_space(6.0);
+                                            }
+                                        }
+                                    }
+                                    if let Some(i) = remove {
+                                        p.position.points.remove(i);
+                                    }
+                                    if let Some(i) = move_up {
+                                        p.position.points.swap(i, i - 1);
+                                    }
+                                    if n == 0 {
+                                        widgets::hint(
+                                            ui,
+                                            dark,
+                                            "No points yet. Each click goes to the next point.",
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    // Tiled to both content edges,
+                                    // like the About buttons.
+                                    let inner_w = ui.available_width();
+                                    let half_w = (inner_w - 8.0) / 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if quiet_button(
+                                            ui,
+                                            dark,
+                                            "Add point",
+                                            can_pick && n < 64,
+                                            Some(half_w),
+                                            None,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.begin_pick(ui.ctx(), Pick::Point);
+                                        }
+                                        if quiet_button(
+                                            ui,
+                                            dark,
+                                            "Clear",
+                                            n > 0,
+                                            Some(half_w),
+                                            None,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            p.position.points.clear();
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    // Always drawn (disabled under 2
+                                    // points) so adding the second
+                                    // point never shifts the hint.
+                                    enabled_ui(ui, p.position.points.len() >= 2, |ui| {
+                                        widgets::segmented_quiet(
+                                            ui,
+                                            dark,
+                                            Id::unique("kc_order"),
+                                            &[
+                                                (PointOrder::Cycle, "Loop"),
+                                                (PointOrder::PingPong, "Back and forth"),
+                                                (PointOrder::Random, "Random"),
+                                            ],
+                                            &mut p.position.order,
+                                        );
+                                    });
                                 }
                             }
-                            None => {
-                                ui.label(
-                                    RichText::new("No spot yet")
-                                        .size(12.0)
-                                        .color(theme::warn(dark)),
-                                );
-                            }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if mini_button(ui, dark, "Pick on screen", can_pick).clicked() {
-                                self.begin_pick(ui.ctx(), Pick::Fixed);
-                            }
-                        });
-                    });
-                    if p.position.fixed.is_none() {
-                        widgets::hint(
-                            ui,
-                            dark,
-                            "Until a spot is picked, it clicks at the pointer.",
-                        );
-                    }
-                }
-                PositionMode::Area => {
-                    ui.columns(2, |cols| {
-                        num_i32(
-                            &mut cols[0],
-                            dark,
-                            "Left",
-                            &mut p.position.area_x,
-                            -20_000..=20_000,
-                        );
-                        num_i32(
-                            &mut cols[1],
-                            dark,
-                            "Top",
-                            &mut p.position.area_y,
-                            -20_000..=20_000,
-                        );
-                    });
-                    ui.columns(2, |cols| {
-                        num_i32(
-                            &mut cols[0],
-                            dark,
-                            "Width",
-                            &mut p.position.area_w,
-                            1..=20_000,
-                        );
-                        num_i32(
-                            &mut cols[1],
-                            dark,
-                            "Height",
-                            &mut p.position.area_h,
-                            1..=20_000,
-                        );
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let hint_w = (ui.available_width() - 126.0).max(90.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(hint_w, 34.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_max_width(hint_w);
+                            if p.position.mode != PositionMode::Cursor {
+                                ui.add_space(2.0);
                                 widgets::hint(
                                     ui,
                                     dark,
-                                    "A random pixel inside the box each click.",
+                                    "Picking waits 3 s so you can hover the spot. Hold the pointer in the top-left corner to stop a run.",
                                 );
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if mini_button(ui, dark, "Pick on screen", can_pick).clicked() {
-                                self.begin_pick(ui.ctx(), Pick::AreaFirst);
                             }
                         });
-                    });
-                }
-                PositionMode::Points => {
-                    let mut remove = None;
-                    let mut move_up = None;
-                    let n = p.position.points.len();
-                    if n > 0 {
-                        let width = ui.available_width();
-                        // index + X + Y + Move up (placeholder on the
-                        // first row, so Remove never shifts) + Remove
-                        // on the content's right edge; coord fields
-                        // shrink first on narrow panels.
-                        let field_w =
-                            ((width - 18.0 - 62.0 - 54.0 - 32.0) / 2.0).clamp(58.0, 104.0);
-                        for (i, pt) in p.position.points.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(18.0, 34.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{}", i + 1))
-                                                .size(11.5)
-                                                .color(theme::faint_text(dark)),
-                                        );
-                                    },
-                                );
-                                coord_w(ui, "X ", &mut pt.x, field_w);
-                                coord_w(ui, "Y ", &mut pt.y, field_w);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(54.0, 34.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            if text_button(ui, dark, "Remove", theme::danger(dark))
-                                                .clicked()
-                                            {
-                                                remove = Some(i);
-                                            }
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(62.0, 34.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            if i > 0
-                                                && text_button(
-                                                    ui,
-                                                    dark,
-                                                    "Move up",
-                                                    theme::muted_text(dark),
-                                                )
-                                                .clicked()
-                                            {
-                                                move_up = Some(i);
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                            if i + 1 < n {
-                                ui.add_space(6.0);
-                            }
-                        }
-                    }
-                    if let Some(i) = remove {
-                        p.position.points.remove(i);
-                    }
-                    if let Some(i) = move_up {
-                        p.position.points.swap(i, i - 1);
-                    }
-                    if n == 0 {
-                        widgets::hint(
-                            ui,
-                            dark,
-                            "No points yet. Each click goes to the next point.",
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if mini_button(ui, dark, "Add point", can_pick && n < 64).clicked() {
-                            self.begin_pick(ui.ctx(), Pick::Point);
-                        }
-                        if mini_button(ui, dark, "Clear", n > 0).clicked() {
-                            p.position.points.clear();
-                        }
-                    });
-                    if p.position.points.len() >= 2 {
-                        ui.add_space(12.0);
-                        widgets::segmented_quiet(
-                            ui,
-                            dark,
-                            Id::unique("kc_order"),
-                            &[
-                                (PointOrder::Cycle, "Loop"),
-                                (PointOrder::PingPong, "Back and forth"),
-                                (PointOrder::Random, "Random"),
-                            ],
-                            &mut p.position.order,
-                        );
-                    }
-                }
-            }
-            if p.position.mode != PositionMode::Cursor {
-                ui.add_space(2.0);
-                widgets::hint(
-                    ui,
-                    dark,
-                    "Picking waits 3 s so you can hover the spot. Hold the pointer in the top-left corner to stop a run.",
-                );
-            }
+                },
+            );
         });
     }
 
     fn limits_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Stop after", dark));
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             // Field shrinks on narrow panels so it never covers the
             // label (380 window, and the old two-column 792).
             let row =
@@ -2463,7 +3080,7 @@ impl App {
                         )
                         .size()
                         .x;
-                    let field_w = (width - 40.0 - 8.0 - label_w - 12.0).clamp(92.0, 140.0);
+                    let field_w = (width - 40.0 - 8.0 - label_w - 12.0).clamp(92.0, 196.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         widgets::switch(ui, dark, on);
@@ -2499,7 +3116,7 @@ impl App {
                     });
                 },
             );
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             let limit_time = p.repeat.limit_time;
             row(
                 ui,
@@ -2519,10 +3136,20 @@ impl App {
                     });
                 },
             );
-            if !p.repeat.limit_clicks && !p.repeat.limit_time {
-                ui.add_space(8.0);
-                widgets::hint(ui, dark, "Off: runs until you stop it.");
-            }
+            // Reserved whether or not a limit is on: toggling
+            // one must not move anything below (in the wide
+            // panel it would shrink the Where viewport).
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), 18.0));
+                    if !p.repeat.limit_clicks && !p.repeat.limit_time {
+                        widgets::hint(ui, dark, "Off: runs until you stop it.");
+                    }
+                },
+            );
         });
     }
 
@@ -2544,24 +3171,23 @@ impl App {
                 dark,
                 PanelLayout {
                     slots: (2, 3),
-                    base_natural: 400.0,
-                    max_stretch: 360.0,
                     est_gaps: (9.0, 9.0),
                     spacing_share: (1.0, 1.0),
+                    base_spacing: (4.0, 4.0),
                 },
                 p,
-                |app_self, ui, _extra, p| {
+                |app_self, ui, _extra, _inner_h, p| {
                     enabled_ui(ui, !running, |ui| {
                         app_self.rhythm_card(ui, dark, p, true);
-                        widgets::divider(ui, dark);
+                        app_self.divider(ui, dark);
                         app_self.timing_card(ui, dark, p, true);
                     });
                     (0.0, None)
                 },
-                |app_self, ui, _extra, p| {
+                |app_self, ui, _extra, _inner_h, p| {
                     enabled_ui(ui, !running, |ui| {
                         app_self.breaks_card(ui, dark, p, true);
-                        widgets::divider(ui, dark);
+                        app_self.divider(ui, dark);
                         app_self.pointer_card(ui, dark, p, true);
                     });
                     (0.0, None)
@@ -2589,11 +3215,14 @@ impl App {
     fn rhythm_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Rhythm", dark));
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let any = PRESETS.iter().any(|preset| preset_matches(p, preset));
-                let count = PRESETS.len() + usize::from(!any);
+                // The Custom slot is always reserved (dimmed
+                // when a preset matches) so the chips never
+                // shrink when a value is edited off-preset.
+                let count = PRESETS.len() + 1;
                 let chip_w = (ui.available_width() - 8.0 * (count - 1) as f32) / count as f32;
                 for preset in PRESETS.iter() {
                     let selected = preset_matches(p, preset);
@@ -2601,17 +3230,15 @@ impl App {
                         apply_preset(p, preset);
                     }
                 }
-                if !any {
-                    widgets::chip_w_static(ui, dark, "Custom", true, Some(chip_w));
-                }
+                widgets::chip_w_static(ui, dark, "Custom", !any, Some(chip_w));
             });
-            ui.add_space(4.0);
+            ui.add_space(8.0);
             widgets::hint(
                 ui,
                 dark,
                 "Exact keeps every gap, press and landing spot identical. The others vary the timing like a hand does; % is the typical spread.",
             );
-            widgets::divider(ui, dark);
+            widgets::divider_flex(ui, dark, 16.0);
             row_fill(ui, dark, "Variation", 96.0, |ui| {
                 egui::ComboBox::from_id_salt("kc_dist")
                     .width((ui.available_width() - 108.0).max(96.0))
@@ -2645,8 +3272,8 @@ impl App {
     fn breaks_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Breaks", dark));
-            ui.add_space(10.0);
-            row_h(ui, dark, "Pause every", 42.0, |ui| {
+            ui.add_space(12.0);
+            row_h(ui, dark, "Pause every", 48.0, |ui| {
                 drag_f64(
                     ui,
                     &mut p.random.pause_for_ms,
@@ -2665,7 +3292,7 @@ impl App {
                     0,
                 );
             });
-            row_h(ui, dark, "Rest after", 42.0, |ui| {
+            row_h(ui, dark, "Rest after", 48.0, |ui| {
                 drag_f64(
                     ui,
                     &mut p.random.burst_pause_ms,
@@ -2684,7 +3311,7 @@ impl App {
                         .suffix(" clicks"),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             widgets::hint(
                 ui,
                 dark,
@@ -2696,23 +3323,31 @@ impl App {
     fn timing_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Timing", dark));
-            ui.add_space(10.0);
-            row_h(ui, dark, "Warm-up", 42.0, |ui| {
+            ui.add_space(12.0);
+            row_h(ui, dark, "Warm-up", 48.0, |ui| {
                 drag_f64(ui, &mut p.random.ramp_start_pct, 1.0..=100.0, 1.0, " %", 0);
                 joiner(ui, dark, "from");
                 drag_f64(ui, &mut p.random.ramp_secs, 0.0..=600.0, 0.1, " s", 1);
             });
-            row_h(ui, dark, "Press length", 42.0, |ui| {
+            row_h(ui, dark, "Press length", 48.0, |ui| {
                 drag_f64(ui, &mut p.click.hold_jitter_ms, 0.0..=100.0, 0.5, " ms", 1);
                 joiner(ui, dark, "varies");
                 drag_f64(ui, &mut p.click.hold_ms, 1.0..=500.0, 0.5, " ms", 1);
             });
             enabled_ui(ui, p.click.click_type == ClickType::Double, |ui| {
-                row_h(ui, dark, "Double-click gap", 42.0, |ui| {
-                    drag_f64(ui, &mut p.click.double_gap_ms, 5.0..=1000.0, 1.0, " ms", 0);
+                row_h(ui, dark, "Double-click gap", 48.0, |ui| {
+                    drag_f64_w(
+                        ui,
+                        &mut p.click.double_gap_ms,
+                        5.0..=1000.0,
+                        1.0,
+                        " ms",
+                        0,
+                        180.0,
+                    );
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             widgets::hint(
                 ui,
                 dark,
@@ -2730,27 +3365,37 @@ impl App {
             && matches!(p.click.target, PressTarget::Mouse(_));
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Pointer", dark));
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             enabled_ui(ui, active, |ui| {
-                row_h(ui, dark, "Scatter", 42.0, |ui| {
-                    drag_f64(ui, &mut p.position.jitter_px, 0.0..=500.0, 0.5, " px", 0);
+                row_h(ui, dark, "Scatter", 48.0, |ui| {
+                    drag_f64_w(
+                        ui,
+                        &mut p.position.jitter_px,
+                        0.0..=500.0,
+                        0.5,
+                        " px",
+                        0,
+                        180.0,
+                    );
                 });
-                widgets::switch_row(
+                widgets::switch_row_h(
                     ui,
                     dark,
                     "Return the pointer",
                     "After each click on a spot, area or route.",
                     &mut p.position.return_cursor,
+                    48.0,
                 );
-                widgets::switch_row(
+                widgets::switch_row_h(
                     ui,
                     dark,
                     "Stop when I move the mouse",
                     "Spot, area and route runs stop as soon as you grab the mouse.",
                     &mut p.position.stop_on_move,
+                    48.0,
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             widgets::hint(
                 ui,
                 dark,
@@ -2776,21 +3421,20 @@ impl App {
                 dark,
                 PanelLayout {
                     slots: (4, 5),
-                    base_natural: 460.0,
-                    max_stretch: 360.0,
                     est_gaps: (11.0, 13.0),
                     spacing_share: (1.0, 1.0),
+                    base_spacing: (4.0, 4.0),
                 },
                 app,
-                |app_self, ui, _extra, app| {
+                |app_self, ui, _extra, _inner_h, app| {
                     app_self.window_card(ui, dark, app, true);
-                    widgets::divider(ui, dark);
+                    app_self.divider(ui, dark);
                     app_self.safety_card(ui, dark, app, true);
                     (0.0, None)
                 },
-                |app_self, ui, _extra, _app| {
+                |app_self, ui, _extra, _inner_h, _app| {
                     app_self.input_check_card(ui, dark, true);
-                    widgets::divider(ui, dark);
+                    app_self.divider(ui, dark);
                     app_self.about_card(ui, dark, true);
                     (0.0, None)
                 },
@@ -2815,7 +3459,7 @@ impl App {
     fn window_card(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Window", dark));
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             row_fill(ui, dark, "Theme", 76.0, |ui| {
                 seg_fill(
                     ui,
@@ -2862,7 +3506,7 @@ impl App {
     fn safety_card(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Safety", dark));
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             widgets::switch_row(
                 ui,
                 dark,
@@ -2877,31 +3521,19 @@ impl App {
                 "A short tone on start and stop.",
                 &mut app.play_sounds,
             );
-            ui.add_space(2.0);
+            ui.add_space(6.0);
             widgets::hint(
                 ui,
                 dark,
                 "Ctrl + Shift + F12 always stops a run, from any app.",
             );
-            if let Some(conflict) = lock_read(&self.shared.hotkey_conflict).clone() {
-                ui.add(
-                    egui::Label::new(RichText::new(conflict).size(11.0).color(theme::warn(dark)))
-                        .wrap(),
-                );
-            }
-            if let Some(warning) = lock_read(&self.shared.startup_warning).clone() {
-                ui.add(
-                    egui::Label::new(RichText::new(warning).size(11.0).color(theme::warn(dark)))
-                        .wrap(),
-                );
-            }
         });
     }
 
     fn about_card(&mut self, ui: &mut Ui, dark: bool, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("About", dark));
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(
                     self.icon_tex.id(),
@@ -2914,16 +3546,27 @@ impl App {
             widgets::hint(ui, dark, "Portable. Settings are saved automatically next to the app, or in %LOCALAPPDATA%\\Klick.");
             let settings_path =
                 format!("Settings file: {}", crate::config::config_path().display());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(settings_path.clone())
-                        .size(10.5)
-                        .color(theme::muted_text(dark)),
-                )
-                .truncate(),
-            )
-            .on_hover_text(settings_path);
-            ui.add_space(12.0);
+            // Wrapped in a reserved two-line slot so the path
+            // is readable, not hover-only, and a longer path
+            // never shifts the buttons below.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 30.0),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), 30.0));
+                    ui.set_max_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(settings_path.clone())
+                                .size(10.5)
+                                .color(theme::muted_text(dark)),
+                        )
+                        .wrap(),
+                    )
+                    .on_hover_text(settings_path);
+                },
+            );
+            ui.add_space(8.0);
             // Credit (standing rule): made by iK4w4, with clickable
             // Telegram + GitHub buttons carrying the real brand
             // glyphs. The URLs decode from obf.rs only on a click.
@@ -2940,7 +3583,7 @@ impl App {
                 // Buttons shrink to fit at minimum width instead
                 // of overflowing the panel (fixed 118+118 clipped
                 // the GitHub button below ~396 pt wide).
-                let credit_w = ((content_w - label_w - gap * 2.0) / 2.0).clamp(72.0, 118.0);
+                let credit_w = ((content_w - label_w - gap * 2.0) / 2.0).clamp(64.0, 170.0);
                 let spacer = (content_w - label_w - gap - credit_w * 2.0 - gap).max(0.0);
                 ui.add_space(spacer);
                 if credit_button(
@@ -2996,7 +3639,9 @@ impl App {
             let half_w = (content_w - gap) / 2.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if mini_button_w(ui, dark, label, half_w).clicked() {
+                if quiet_button_styled(ui, dark, label, true, Some(half_w), None, false, armed)
+                    .clicked()
+                {
                     if armed {
                         self.reset_all(ui.ctx());
                     } else {
@@ -3022,10 +3667,10 @@ impl App {
             crate::hotkey::TRIGGER_DOWN.load(O::Relaxed) || crate::hotkey::target_down(&trigger);
         let last = crate::hotkey::LAST_PRESS_MS.load(O::Relaxed);
         // The age/held/event readouts tick via the central
-        // live-repaint schedule (100 ms while this tab shows a
-        // press or a held trigger) — see `live_repaint_interval`.
-        // The old local 1 s timer left the tenth-of-a-second age
-        // visibly frozen between mouse moves.
+        // live-repaint schedule — 100 ms while the press is
+        // fresh or the trigger held, 1 s once the age passes
+        // a minute (whole seconds then, see `press_age_text`)
+        // instead of 10 fps forever.
         let outcome = crate::hotkey::PressOutcome::from_u8(
             crate::hotkey::LAST_PRESS_OUTCOME.load(O::Relaxed),
         );
@@ -3033,7 +3678,7 @@ impl App {
             "no press yet".to_string()
         } else {
             let ago = crate::hotkey::monotonic_ms().saturating_sub(last) as f64 / 1000.0;
-            format!("{ago:.1} s ago, {}", outcome.describe())
+            format!("{}, {}", press_age_text(ago), outcome.describe())
         };
         let hook_text = |n: u64| {
             if n == 0 {
@@ -3046,14 +3691,14 @@ impl App {
         let keys = hook_text(crate::hotkey::KEY_HOOK_EVENTS.load(O::Relaxed));
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Input check", dark));
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let line = |ui: &mut Ui, label: &str, value: &str, good: Option<bool>| {
                 let color = match good {
                     Some(true) => theme::accent(dark),
                     Some(false) => theme::warn(dark),
                     None => theme::muted_text(dark),
                 };
-                row_h(ui, dark, label, 36.0, |ui| {
+                row_h(ui, dark, label, 34.0, |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(value).size(12.0).color(color)).truncate(),
                     )
@@ -3159,7 +3804,7 @@ fn row_h(ui: &mut Ui, dark: bool, label: &str, height: f32, add: impl FnOnce(&mu
 /// quietly added 8 and the controls' edges wandered row to row.
 fn row_fill(ui: &mut Ui, dark: bool, label: &str, label_w: f32, add: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
-    let height = 38.0;
+    let height = 34.0;
     // Narrow panels (380 window): give the control the room, the
     // label column shrinks to its text.
     let label_w = label_w.min((width * 0.26).max(58.0));
@@ -3259,6 +3904,22 @@ fn seg_fill<T: Copy + PartialEq>(
     widgets::segmented_quiet(ui, dark, id, options, value)
 }
 
+/// Explanatory text beside the speed field, a fixed
+/// SIDE_TEXT_GAP after it (truncates with the full text on
+/// hover if the panel is too narrow for both).
+fn side_text(ui: &mut Ui, dark: bool, side: String) {
+    ui.spacing_mut().item_spacing.x = SIDE_TEXT_GAP;
+    ui.add(
+        egui::Label::new(
+            RichText::new(&side)
+                .size(12.5)
+                .color(theme::muted_text(dark)),
+        )
+        .truncate(),
+    )
+    .on_hover_text(side);
+}
+
 /// The speed hero field: the value set large in a recessed field.
 fn big_field(ui: &mut Ui, widget: impl egui::Widget) -> Response {
     // 0.46 leaves room for the "= one click every ..." side
@@ -3317,6 +3978,21 @@ fn quiet_button(
     icon: Option<(&egui::TextureHandle, egui::Color32)>,
     accent: bool,
 ) -> Response {
+    quiet_button_styled(ui, dark, text, enabled, width, icon, accent, false)
+}
+
+/// Quiet button with an optional danger tint (armed Reset).
+#[allow(clippy::too_many_arguments)]
+fn quiet_button_styled(
+    ui: &mut Ui,
+    dark: bool,
+    text: &str,
+    enabled: bool,
+    width: Option<f32>,
+    icon: Option<(&egui::TextureHandle, egui::Color32)>,
+    accent: bool,
+    danger: bool,
+) -> Response {
     let font = egui::FontId::new(12.5, egui::FontFamily::Name("bold".into()));
     let text_w = ui
         .painter()
@@ -3333,34 +4009,61 @@ fn quiet_button(
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), sense);
     let hovered = live && resp.hovered();
-    let pressed = live && resp.is_pointer_button_down_on();
-    let fill = if accent || pressed {
-        theme::accent_soft(dark)
-    } else if hovered || resp.has_focus() {
-        theme::hover_fill(dark)
-    } else {
-        theme::panel_fill(dark).lerp_to_gamma(theme::accent2(dark), 0.04)
-    };
+    let hover = widgets::animated_bool(ui, resp.id.with("hover"), hovered, 0.12);
+    let pressed = widgets::animated_bool(
+        ui,
+        resp.id.with("pressed"),
+        live && resp.is_pointer_button_down_on(),
+        0.08,
+    );
+    let focus = widgets::animated_bool(ui, resp.id.with("focus"), live && resp.has_focus(), 0.12);
+    let resting = theme::chip_fill(dark);
+    let mut fill = resting.lerp_to_gamma(theme::hover_fill(dark), hover.max(focus));
+    if accent {
+        fill = theme::accent_soft(dark).lerp_to_gamma(
+            theme::accent_soft(dark).lerp_to_gamma(theme::accent2(dark), 0.14),
+            hover,
+        );
+    }
+    if danger {
+        // Armed Reset: danger tint, not text alone.
+        fill = theme::panel_fill(dark).lerp_to_gamma(theme::danger_fill(dark), 0.22 + 0.10 * hover);
+    }
+    fill = fill.lerp_to_gamma(
+        theme::accent_soft(dark).lerp_to_gamma(theme::accent2(dark), 0.18),
+        pressed,
+    );
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(theme::inner_r() as u8), fill);
-    let border = if accent {
-        theme::accent2(dark).gamma_multiply(0.65)
-    } else if hovered || resp.has_focus() {
-        theme::glass_border(dark).lerp_to_gamma(theme::accent2(dark), 0.45)
-    } else {
-        theme::glass_border(dark)
-    };
-    painter.rect_stroke(
+    let mut border = theme::glass_border(dark).lerp_to_gamma(
+        theme::glass_border(dark).lerp_to_gamma(theme::accent2(dark), 0.45),
+        hover.max(focus),
+    );
+    if accent {
+        border = theme::accent2(dark).gamma_multiply(0.65 + 0.20 * hover);
+    }
+    if danger {
+        border = theme::danger(dark).gamma_multiply(0.65 + 0.25 * hover);
+    }
+    widgets::rounded(
+        ui,
         rect,
-        egui::CornerRadius::same(theme::inner_r() as u8),
+        theme::inner_r(),
+        fill,
         egui::Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
+    );
+    // Same soft top highlight as chips, so every quiet button
+    // catches light the same way instead of looking flat-cut.
+    widgets::highlight_line(
+        ui,
+        rect,
+        theme::inner_r(),
+        theme::highlight(dark).gamma_multiply(0.70 + 0.30 * hover),
     );
     let group_w = icon_w + text_w;
     let mut x = rect.center().x - group_w / 2.0;
     if let Some((tex, tint)) = icon {
         let glyph = egui::Rect::from_center_size(
-            egui::pos2(x + 7.0, rect.center().y),
+            egui::pos2(x + 7.0, rect.center().y + 0.5 * pressed),
             egui::Vec2::splat(14.0),
         );
         painter.image(
@@ -3372,18 +4075,21 @@ fn quiet_button(
         x += icon_w;
     }
     painter.text(
-        egui::pos2(x, rect.center().y),
+        egui::pos2(x, rect.center().y + 0.5 * pressed),
         egui::Align2::LEFT_CENTER,
         text,
         font,
-        if live {
-            theme::strong_text(dark)
-        } else {
+        if danger && live {
+            theme::danger(dark)
+        } else if live {
             theme::muted_text(dark)
+                .lerp_to_gamma(theme::strong_text(dark), 0.72 + 0.28 * hover.max(focus))
+        } else {
+            theme::disabled_text(dark)
         },
     );
     if resp.has_focus() && live {
-        widgets::focus_ring(ui, dark, rect, theme::inner_r());
+        widgets::focus_ring(ui, dark, rect, theme::inner_r(), resp.id);
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3431,15 +4137,31 @@ fn footer_icon(
     } else {
         theme::faint_text(dark)
     };
+    let hover = widgets::animated_bool(ui, response.id.with("hover"), hovered, 0.12);
+    let pressed = widgets::animated_bool(
+        ui,
+        response.id.with("pressed"),
+        enabled && response.is_pointer_button_down_on(),
+        0.08,
+    );
+    if ui.is_rect_visible(rect) && hover > 0.01 {
+        let fill = theme::raised_fill(dark)
+            .lerp_to_gamma(theme::strong_text(dark), 0.06)
+            .gamma_multiply(hover);
+        let fill = fill.lerp_to_gamma(theme::accent_soft(dark), pressed * 0.65);
+        widgets::rounded(
+            ui,
+            tile_rect,
+            9.0,
+            fill,
+            egui::Stroke::new(1.0, theme::glass_border(dark).gamma_multiply(hover)),
+        );
+    }
     if ui.is_rect_visible(rect) {
-        if hovered {
-            ui.painter().rect_filled(
-                tile_rect,
-                egui::CornerRadius::same(9),
-                theme::raised_fill(dark).lerp_to_gamma(theme::strong_text(dark), 0.06),
-            );
-        }
-        let glyph = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(FOOTER_ICON));
+        let glyph = egui::Rect::from_center_size(
+            rect.center() + egui::vec2(0.0, 0.5 * pressed),
+            egui::Vec2::splat(FOOTER_ICON),
+        );
         ui.painter().image(
             tex.id(),
             glyph,
@@ -3448,7 +4170,7 @@ fn footer_icon(
         );
     }
     if response.has_focus() {
-        widgets::focus_ring(ui, dark, tile_rect, 9.0);
+        widgets::focus_ring(ui, dark, tile_rect, 9.0, response.id);
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3458,16 +4180,59 @@ fn footer_icon(
     response.clicked()
 }
 
-fn text_button(ui: &mut Ui, _dark: bool, text: &str, color: egui::Color32) -> Response {
-    let r = ui.add(
-        egui::Button::new(RichText::new(text).size(11.5).color(color))
-            .frame(false)
-            .min_size(egui::vec2(0.0, 30.0)),
+/// Exact-width text button (route Move up / Remove). The stock
+/// frameless Button added its padding on top of the allocation,
+/// so the hit rects overflowed the content edge and overlapped
+/// each other; this paints and interacts inside `width` exactly.
+fn text_button_exact(
+    ui: &mut Ui,
+    dark: bool,
+    text: &str,
+    color: egui::Color32,
+    width: f32,
+) -> Response {
+    let live = ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 34.0),
+        if live {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
     );
-    if r.hovered() {
+    let hover = widgets::animated_bool(ui, resp.id.with("hover"), live && resp.hovered(), 0.12);
+    let pressed = widgets::animated_bool(
+        ui,
+        resp.id.with("pressed"),
+        live && resp.is_pointer_button_down_on(),
+        0.08,
+    );
+    if hover > 0.01 || pressed > 0.01 {
+        let fill = theme::hover_fill(dark)
+            .gamma_multiply(0.55 * hover)
+            .lerp_to_gamma(theme::accent_soft(dark), pressed * 0.65);
+        widgets::rounded(ui, rect, 9.0, fill, egui::Stroke::NONE);
+    }
+    let fg = if live {
+        color.lerp_to_gamma(theme::strong_text(dark), 0.35 * hover)
+    } else {
+        theme::faint_text(dark)
+    };
+    ui.painter().text(
+        rect.center() + egui::vec2(0.0, 0.5 * pressed),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::new(11.5, egui::FontFamily::Name("bold".into())),
+        fg,
+    );
+    if resp.has_focus() && live {
+        widgets::focus_ring(ui, dark, rect, 9.0, resp.id);
+    }
+    if live && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    r
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, text));
+    resp
 }
 
 fn drag_f64(
@@ -3478,9 +4243,21 @@ fn drag_f64(
     suffix: &str,
     decimals: usize,
 ) -> Response {
+    drag_f64_w(ui, value, range, speed, suffix, decimals, 96.0)
+}
+
+fn drag_f64_w(
+    ui: &mut Ui,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    suffix: &str,
+    decimals: usize,
+    width: f32,
+) -> Response {
     sized_field(
         ui,
-        96.0,
+        width,
         egui::DragValue::new(value)
             .range(range)
             .speed(speed)
@@ -3510,28 +4287,27 @@ fn coord_w(ui: &mut Ui, prefix: &str, v: &mut i32, width: f32) -> Response {
     )
 }
 
-fn num_i32(
+fn num_i32_stacked(
     ui: &mut Ui,
     dark: bool,
     label: &str,
     value: &mut i32,
     range: std::ops::RangeInclusive<i32>,
 ) {
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
             RichText::new(label)
-                .size(12.0)
+                .size(11.5)
                 .color(theme::muted_text(dark)),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_sized(
-                [88.0, 34.0],
-                egui::DragValue::new(value)
-                    .range(range)
-                    .speed(1.0)
-                    .suffix(" px"),
-            );
-        });
+        ui.add_sized(
+            [ui.available_width(), 34.0],
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(1.0)
+                .suffix(" px"),
+        );
     });
 }
 
@@ -3705,8 +4481,15 @@ impl eframe::App for App {
         let minimized_now = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.was_minimized && !minimized_now {
             self.window_visible = true;
+            // Restore: the taskbar/monitor may have changed
+            // while minimized, leaving the origin partly
+            // outside the work area. Clamp position (and get
+            // the exact-size correction without throttle).
+            self.frame_position_pending = true;
+            self.last_frame_correction = None;
         }
         self.was_minimized = minimized_now;
+        self.refresh_fixed_frame(ctx);
         if !self.window_visible || minimized_now {
             self.disarm_capture();
             self.pick = None;
@@ -3755,28 +4538,12 @@ impl eframe::App for App {
                 (v.minimized.unwrap_or(false), v.inner_rect)
             });
             if let Some(rect) = rect {
-                if rect.width() > 100.0 && rect.height() > 100.0 && !minimized {
-                    let now = (rect.width(), rect.height());
-                    if now != self.last_window {
-                        self.window_changed_at = Some(Instant::now());
-                    }
-                    self.last_window = now;
-                    self.saw_full_size = true;
-                }
-                // Persist a resized window once it has settled for 1 s,
-                // so the size survives a Windows shutdown with the app
-                // in the tray, which exit-time saving would never reach.
-                if self
-                    .window_changed_at
-                    .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
+                // Seen at the fixed size itself — a clamped
+                // axis at or below 100 points counts, or
+                // minimize-to-tray could never arm there.
+                if at_fixed_frame_size((rect.width(), rect.height()), self.fixed_size) && !minimized
                 {
-                    self.window_changed_at = None;
-                    if self.last_window != self.saved_window {
-                        self.saved_window = self.last_window;
-                        self.mark_dirty();
-                    }
-                } else if self.window_changed_at.is_some() {
-                    ctx.request_repaint_after(Duration::from_millis(1100));
+                    self.saw_full_size = true;
                 }
             }
             let to_tray = lock_read(&self.shared.config).app.minimize_button_to_tray;
@@ -3816,6 +4583,10 @@ impl App {
     /// One frame of the whole window.
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.divider_ys.clear();
+        self.section_rects = [None; 3];
+        self.route_button_rects.clear();
+        self.warning_rect = None;
 
         self.schedule_live_repaint(&ctx);
         let capture_was_active = self.capture.is_some();
@@ -3866,6 +4637,12 @@ impl App {
         // Flat backdrop over the whole window (see paint_backdrop).
         paint_backdrop(ui, dark);
         let window_w = ui.max_rect().width();
+        // Tooltips never wider than the (possibly clamped) window.
+        for theme_kind in [egui::Theme::Dark, egui::Theme::Light] {
+            ctx.style_mut_of(theme_kind, |style| {
+                style.spacing.tooltip_width = (window_w - 24.0).clamp(160.0, 320.0);
+            });
+        }
         egui::Panel::top("kc_header")
             .show_separator_line(false)
             .frame(
@@ -3884,31 +4661,12 @@ impl App {
                 enabled_ui(ui, !self.capture_blocks_input, |ui| {
                     self.header(ui, dark);
                 });
-                let r = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(r.left() - 16.0, r.bottom() + 9.5),
-                        egui::pos2(r.right() + 16.0, r.bottom() + 9.5),
-                    ],
-                    egui::Stroke::new(1.0, theme::border(dark)),
-                );
             });
 
         egui::Panel::bottom("kc_footer")
             .show_separator_line(false)
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 6)))
             .show(ui, |ui| {
-                // Matching manual seam (the stock separator made
-                // the header seam double and the footer seam a
-                // different colour).
-                let r = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(r.left() - 16.0, r.top() - 6.5),
-                        egui::pos2(r.right() + 16.0, r.top() - 6.5),
-                    ],
-                    egui::Stroke::new(1.0, theme::border(dark)),
-                );
                 enabled_ui(ui, !self.capture_blocks_input, |ui| {
                     self.footer(ui, dark);
                 });
@@ -3923,7 +4681,7 @@ impl App {
                         // and the test pad down the window.
                         egui::Area::new(Id::unique("kc_toast"))
                             .order(egui::Order::Foreground)
-                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -58.0))
                             .interactable(false)
                             .show(&ctx, |ui| {
                                 egui::Frame::new()
@@ -3933,10 +4691,17 @@ impl App {
                                     .shadow(theme::panel_shadow(dark))
                                     .inner_margin(egui::Margin::symmetric(14, 7))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(msg)
-                                                .size(12.0)
-                                                .color(theme::accent_text(dark)),
+                                        // Wrap inside the window:
+                                        // a long toast overflowed
+                                        // below ~340 wide.
+                                        ui.set_max_width((window_w - 60.0).max(160.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg)
+                                                    .size(12.0)
+                                                    .color(theme::accent_text(dark)),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                             });
@@ -4002,7 +4767,25 @@ impl App {
                 }
             });
 
+        // Chrome seams, painted on the root so neither is
+        // clipped by its panel: symmetric around the panels
+        // (header seam 55.5, panel top 70; panel bottom 594,
+        // footer seam 608.5 at the fixed frame). The old
+        // footer seam sat at 617.5 inside the footer panel's
+        // clip and was invisible.
+        {
+            let r = ui.max_rect();
+            let seam = egui::Stroke::new(1.0, theme::border(dark));
+            ui.painter().line_segment(
+                [egui::pos2(r.left(), 55.5), egui::pos2(r.right(), 55.5)],
+                seam,
+            );
+            let y = r.bottom() - 51.5;
+            ui.painter()
+                .line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], seam);
+        }
         self.notice_banner(&ctx, dark, window_w);
+        self.warning_banner(&ctx, dark, window_w);
 
         // Write back only edits made in THIS frame (a capture or pick
         // writes the live profile directly and must not be undone).
@@ -4037,33 +4820,82 @@ mod tests {
         };
         // Nothing ages on screen: sleep event-driven.
         assert_eq!(live_repaint_interval(idle), None);
-        // Settings with a last press: the "s ago" age (shown to
-        // 0.1 s) ticks at 100 ms even with no mouse movement.
+        // Settings with a fresh last press: the "s ago" age
+        // (shown to 0.1 s) ticks at 100 ms even with no
+        // mouse movement.
         let settings_age = LiveText {
             settings_tab: true,
-            last_press_seen: true,
+            last_press_age_ms: Some(5_000),
             ..idle
         };
         assert_eq!(
             live_repaint_interval(settings_age),
             Some(Duration::from_millis(100))
         );
-        // Held trigger lights up live too.
-        let held = LiveText {
+        // Past a minute, trigger not held: whole seconds at
+        // 1 s, not 10 fps forever.
+        let stale_age = LiveText {
             settings_tab: true,
-            trigger_held: true,
+            last_press_age_ms: Some(61_000),
             ..idle
         };
         assert_eq!(
-            live_repaint_interval(held),
-            Some(Duration::from_millis(100))
+            live_repaint_interval(stale_age),
+            Some(Duration::from_secs(1))
         );
+        // Held trigger lights up live too, fresh or stale.
+        for age in [None, Some(61_000)] {
+            let held = LiveText {
+                settings_tab: true,
+                last_press_age_ms: age,
+                trigger_held: true,
+                ..idle
+            };
+            assert_eq!(
+                live_repaint_interval(held),
+                Some(Duration::from_millis(100))
+            );
+        }
         // Other tabs do not pay for the Input check card.
         let clicker_age = LiveText {
-            last_press_seen: true,
+            last_press_age_ms: Some(5_000),
             ..idle
         };
         assert_eq!(live_repaint_interval(clicker_age), None);
+        let clicker_stale = LiveText {
+            last_press_age_ms: Some(61_000),
+            ..idle
+        };
+        assert_eq!(live_repaint_interval(clicker_stale), None);
+        // A pending frame correction retries through the
+        // watchdog at 260 ms; faster live reasons still win.
+        let frame = LiveText {
+            frame_pending: true,
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(frame),
+            Some(Duration::from_millis(260))
+        );
+        let frame_running = LiveText {
+            frame_pending: true,
+            running: true,
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(frame_running),
+            Some(Duration::from_millis(100))
+        );
+        let frame_stale = LiveText {
+            frame_pending: true,
+            settings_tab: true,
+            last_press_age_ms: Some(61_000),
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(frame_stale),
+            Some(Duration::from_millis(260))
+        );
         // Running stats, toast and reset-arm expiry tick.
         for live in [
             LiveText {
@@ -4087,15 +4919,78 @@ mod tests {
         // Capture/pick polling stays fast.
         let busy = LiveText { busy: true, ..idle };
         assert_eq!(live_repaint_interval(busy), Some(Duration::from_millis(16)));
-        // Hidden to tray: no UI timer at all.
+        // Hidden to tray: no UI timer at all, frame retry
+        // included (show/restore re-arms it).
         let hidden = LiveText {
             window_visible: false,
             running: true,
             settings_tab: true,
-            last_press_seen: true,
+            last_press_age_ms: Some(5_000),
+            frame_pending: true,
             ..Default::default()
         };
         assert_eq!(live_repaint_interval(hidden), None);
+    }
+
+    #[test]
+    fn press_age_text_matches_the_tick() {
+        assert_eq!(press_age_text(0.04), "0.0 s ago");
+        assert_eq!(press_age_text(12.34), "12.3 s ago");
+        assert_eq!(press_age_text(60.0), "60.0 s ago");
+        assert_eq!(press_age_text(61.9), "61 s ago");
+        assert_eq!(press_age_text(3599.0), "3599 s ago");
+        assert_eq!(press_age_text(3600.0), "60 min ago");
+        assert_eq!(press_age_text(7325.0), "122 min ago");
+    }
+
+    #[test]
+    fn tiny_clamped_axis_still_corrects_and_arms() {
+        // Fixed axis at/below 100: mismatch is judged
+        // against the fixed size, not an absolute floor.
+        let fixed = (90.0, 660.0);
+        assert!(!frame_size_mismatch((90.0, 660.0), fixed));
+        assert!(frame_size_mismatch((120.0, 660.0), fixed));
+        assert!(frame_size_mismatch((90.0, 600.0), fixed));
+        assert!(at_fixed_frame_size((90.0, 660.0), fixed));
+        assert!(at_fixed_frame_size((90.4, 659.6), fixed));
+        assert!(!at_fixed_frame_size((120.0, 660.0), fixed));
+        // Both axes tiny.
+        let tiny = (80.0, 90.0);
+        assert!(!frame_size_mismatch(tiny, tiny));
+        assert!(frame_size_mismatch((80.0, 140.0), tiny));
+        assert!(at_fixed_frame_size(tiny, tiny));
+        // Broken readings owe no correction and arm nothing.
+        assert!(!frame_size_mismatch((0.0, 0.0), fixed));
+        assert!(!frame_size_mismatch((f32::NAN, 660.0), fixed));
+        assert!(!at_fixed_frame_size((0.0, 660.0), fixed));
+    }
+
+    #[test]
+    fn f12_target_capture_is_refused_trigger_is_not() {
+        let f12 = PressTarget::Key { key: 0x7B };
+        assert!(capture_rejection(false, f12).is_some());
+        assert!(capture_rejection(true, f12).is_none());
+        assert!(capture_rejection(false, PressTarget::Key { key: 0x41 }).is_none());
+        assert!(capture_rejection(false, PressTarget::Mouse(ClickButton::Left)).is_none());
+    }
+
+    #[test]
+    fn fixed_frame_is_exactly_the_safe_size() {
+        // Normal/large display: exactly the approved frame.
+        assert_eq!(fixed_window_size(None), (960.0, 660.0));
+        assert_eq!(fixed_window_size(Some((1920.0, 1040.0))), (960.0, 660.0));
+        assert_eq!(fixed_window_size(Some((3840.0, 2160.0))), (960.0, 660.0));
+        // Small work area: fixed at the clamped size, axis-by-axis.
+        assert_eq!(fixed_window_size(Some((820.0, 900.0))), (820.0, 660.0));
+        assert_eq!(fixed_window_size(Some((1200.0, 540.0))), (960.0, 540.0));
+        assert_eq!(fixed_window_size(Some((700.0, 500.0))), (700.0, 500.0));
+        // Even a tiny work area wins over an artificial floor.
+        assert_eq!(fixed_window_size(Some((320.0, 240.0))), (320.0, 240.0));
+        // Broken capacity readings cannot shrink the fixed frame.
+        assert_eq!(
+            fixed_window_size(Some((f32::NAN, f32::INFINITY))),
+            (960.0, 660.0)
+        );
     }
 
     #[test]

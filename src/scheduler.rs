@@ -26,6 +26,42 @@ pub fn advance_deadline(now_ticks: i64, deadline_ticks: i64, interval_ticks: i64
     }
 }
 
+/// When a burst rest ends: the pause is the exact silence
+/// after the last click COMPLETED (its release landed), not
+/// after the click was scheduled to start. Anchoring to the
+/// scheduled deadline shaved the press hold (and any lateness)
+/// off the silence the user asked for.
+pub fn burst_rest_until(last_completion_ticks: i64, pause_ticks: i64) -> i64 {
+    last_completion_ticks + pause_ticks.max(0)
+}
+
+/// How many burst rests a delivered-click count has earned,
+/// and the carry left over. A double cycle delivers 2 presses
+/// at once, so with "rest after 1 click" it earns TWO rests;
+/// subtracting the burst size only once per cycle left the
+/// count permanently >= 1 and rested half as often as set.
+/// Dividing keeps rests averaging exactly one per N presses
+/// for every N, including N=1 with Double.
+pub fn burst_rests_due(count: u32, burst: u32) -> (u32, u32) {
+    match count.checked_div(burst) {
+        Some(rests) => (rests, count % burst),
+        None => (0, count),
+    }
+}
+
+/// The next click's deadline after a burst rest. The rest
+/// ends at `now_ticks`, but a pause shorter than the normal
+/// interval must not make the next click come sooner than
+/// one interval after the previous cycle started — a short
+/// "rest" would otherwise speed the clicker up.
+pub fn burst_resume_deadline(
+    now_ticks: i64,
+    last_cycle_start_ticks: i64,
+    interval_ticks: i64,
+) -> i64 {
+    now_ticks.max(last_cycle_start_ticks + interval_ticks.max(1))
+}
+
 /// Fit the press timing inside one click cycle.
 ///
 /// A press holds the button down for `hold_ms`; a double click is
@@ -140,6 +176,65 @@ mod tests {
         // And the following step continues from the new timeline.
         let d = advance_deadline(11_000, 1_000, 1_000);
         assert_eq!(advance_deadline(12_000, d, 1_000), 13_000);
+    }
+
+    #[test]
+    fn burst_rest_is_exact_silence_after_completion() {
+        // Cycle starts at 0, press completes (release) at 80,
+        // pause 250: silence runs 80..330 exactly, even though
+        // the click was scheduled at 0.
+        assert_eq!(burst_rest_until(80, 250), 330);
+        // A late click (started 5_000, completed 5_080) rests
+        // from its real completion, not its deadline.
+        assert_eq!(burst_rest_until(5_080, 250), 5_330);
+        assert_eq!(burst_rest_until(80, 0), 80);
+        assert_eq!(burst_rest_until(80, -5), 80);
+    }
+
+    #[test]
+    fn burst_rests_average_one_per_n_presses() {
+        // N=1 with Double: each 2-press cycle earns two rests,
+        // none carried — one rest per press, not one per pair.
+        let mut count = 0;
+        for _ in 0..10 {
+            count += 2;
+            let (rests, carry) = burst_rests_due(count, 1);
+            assert_eq!((rests, carry), (2, 0));
+            count = carry;
+        }
+        // N=3 with Double: rests land 0,1,1,0,1,1… — 2 rests
+        // per 6 presses, exactly one per 3.
+        let mut count = 0;
+        let mut total = 0;
+        for _ in 0..3 {
+            count += 2;
+            let (rests, carry) = burst_rests_due(count, 3);
+            total += rests;
+            count = carry;
+        }
+        assert_eq!((total, count), (2, 0));
+        // Single presses, burst off, and nothing delivered.
+        assert_eq!(burst_rests_due(5, 5), (1, 0));
+        assert_eq!(burst_rests_due(4, 5), (0, 4));
+        assert_eq!(burst_rests_due(7, 0), (0, 7));
+        assert_eq!(burst_rests_due(0, 1), (0, 0));
+    }
+
+    #[test]
+    fn burst_resume_never_shortens_the_interval() {
+        // Interval 1_000, pause 250, completion at 80: the
+        // rest ends at 330 but the next click still waits
+        // until one full interval after the cycle start.
+        let rest_end = burst_rest_until(80, 250);
+        assert_eq!(burst_resume_deadline(rest_end, 0, 1_000), 1_000);
+        // Pause longer than the interval: the next click
+        // fires as the exact silence ends.
+        let rest_end = burst_rest_until(80, 2_000);
+        assert_eq!(burst_resume_deadline(rest_end, 0, 1_000), 2_080);
+        // Pause exactly the interval: silence is exact and
+        // the interval is honoured at the same tick.
+        let rest_end = burst_rest_until(0, 1_000);
+        assert_eq!(burst_resume_deadline(rest_end, 0, 1_000), 1_000);
     }
 
     #[test]

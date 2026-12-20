@@ -31,6 +31,24 @@ pub enum TrayCommand {
     Exit,
 }
 
+/// May a failed tray push (icon/tooltip) be retried now?
+/// A state change attempts at once; a retry of the SAME
+/// state that already failed waits out the throttle, so a
+/// persistently failing Shell call is not hammered every
+/// frame, but is never recorded as shown either.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn tray_retry_due(
+    last_attempt: Option<std::time::Instant>,
+    attempted_running: Option<bool>,
+    running: bool,
+    now: std::time::Instant,
+) -> bool {
+    if attempted_running != Some(running) {
+        return true;
+    }
+    last_attempt.is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_millis(500))
+}
+
 #[cfg(windows)]
 mod imp {
     use super::TrayCommand;
@@ -96,15 +114,26 @@ mod imp {
         icon: TrayIcon,
         show_item: MenuItem,
         exit_item: MenuItem,
-        /// Last values pushed into the menu/icon. `None` means
-        /// "never set", so the first poll always refreshes.
+        /// Last values SUCCESSFULLY pushed into the menu/icon.
+        /// `None` means "never set", so the first poll always
+        /// refreshes. A failed push leaves these untouched,
+        /// so a later poll retries instead of believing a
+        /// state the OS never received.
         shown_running: Cell<Option<bool>>,
         shown_visible: Cell<Option<bool>>,
-        /// Whole CPS last painted into the tooltip.
+        /// Running state last successfully painted into the
+        /// tooltip, and the whole CPS painted with it.
+        shown_tip_running: Cell<Option<bool>>,
         shown_cps: Cell<Option<u32>>,
         /// When the tooltip was last pushed to the OS
-        /// (the ~2/sec throttle in `refresh`).
+        /// (the ~2/sec throttle in `refresh`), and the last
+        /// icon/tooltip attempts for the failure-retry
+        /// throttle (`tray_retry_due`).
         last_tip_push: Cell<Option<std::time::Instant>>,
+        last_icon_attempt: Cell<Option<std::time::Instant>>,
+        icon_attempted_running: Cell<Option<bool>>,
+        last_tip_attempt: Cell<Option<std::time::Instant>>,
+        tip_attempted_running: Cell<Option<bool>>,
     }
 
     fn tray_icon(active: bool) -> Option<tray_icon::Icon> {
@@ -143,9 +172,14 @@ mod imp {
             let exit_item = MenuItem::new("Exit", true, None);
 
             let menu = Menu::new();
-            let _ = menu.append(&show_item);
-            let _ = menu.append(&PredefinedMenuItem::separator());
-            let _ = menu.append(&exit_item);
+            // A menu that could not be built is a tray that
+            // could not be created: showing an icon whose
+            // menu lacks Show/Exit would strand a hidden
+            // window with no way back. Fail creation so the
+            // app warns and keeps the window reachable.
+            menu.append(&show_item).ok()?;
+            menu.append(&PredefinedMenuItem::separator()).ok()?;
+            menu.append(&exit_item).ok()?;
 
             let icon = tray_icon(false)?;
             let tray_icon = TrayIconBuilder::new()
@@ -166,8 +200,13 @@ mod imp {
                 exit_item,
                 shown_running: Cell::new(None),
                 shown_visible: Cell::new(None),
+                shown_tip_running: Cell::new(None),
                 shown_cps: Cell::new(None),
                 last_tip_push: Cell::new(None),
+                last_icon_attempt: Cell::new(None),
+                icon_attempted_running: Cell::new(None),
+                last_tip_attempt: Cell::new(None),
+                tip_attempted_running: Cell::new(None),
             })
         }
 
@@ -175,11 +214,28 @@ mod imp {
         /// A hidden, idle app normally does nothing here every frame.
         fn refresh(&self, running: bool, window_visible: bool, cps: f64) {
             let cps_whole = cps.round() as u32;
-            let mut tooltip_dirty = false;
+            let now = std::time::Instant::now();
 
-            if self.shown_running.get() != Some(running) {
-                let _ = self.icon.set_icon(tray_icon(running));
-                tooltip_dirty = true;
+            if self.shown_running.get() != Some(running)
+                && super::tray_retry_due(
+                    self.last_icon_attempt.get(),
+                    self.icon_attempted_running.get(),
+                    running,
+                    now,
+                )
+            {
+                self.last_icon_attempt.set(Some(now));
+                self.icon_attempted_running.set(Some(running));
+                // Record the state as shown ONLY on success:
+                // a failed set_icon (or an icon that could
+                // not even be built — pushing None would
+                // REMOVE the tray icon) leaves the old state
+                // recorded, so a later poll retries.
+                if let Some(icon) = tray_icon(running) {
+                    if self.icon.set_icon(Some(icon)).is_ok() {
+                        self.shown_running.set(Some(running));
+                    }
+                }
             }
             if self.shown_visible.get() != Some(window_visible) {
                 self.show_item.set_text(if window_visible {
@@ -187,42 +243,52 @@ mod imp {
                 } else {
                     "Show window"
                 });
+                self.shown_visible.set(Some(window_visible));
             }
-            if running && self.shown_cps.get() != Some(cps_whole) {
-                tooltip_dirty = true;
-            }
+
+            let tooltip_dirty = self.shown_tip_running.get() != Some(running)
+                || (running && self.shown_cps.get() != Some(cps_whole));
             if tooltip_dirty {
                 // Throttle the OS tooltip call to ~2/sec while
                 // running: at high CPS the whole-number value
                 // changes several times a second, and every push
                 // is a Shell_NotifyIcon call from the UI thread.
-                // State changes (start/stop) always push at once.
-                let now = std::time::Instant::now();
-                let state_changed = self.shown_running.get() != Some(running);
-                let throttled = running
+                // State changes (start/stop) push at once; a
+                // failed push retries on a later poll, throttled
+                // to the same ~2/sec for the same state.
+                let state_changed = self.shown_tip_running.get() != Some(running);
+                let cps_throttled = running
                     && !state_changed
                     && self.last_tip_push.get().is_some_and(|t| {
                         now.duration_since(t) < std::time::Duration::from_millis(500)
                     });
-                if !throttled {
+                let retry_throttled = !super::tray_retry_due(
+                    self.last_tip_attempt.get(),
+                    self.tip_attempted_running.get(),
+                    running,
+                    now,
+                );
+                if !cps_throttled && !retry_throttled {
                     let status = if running {
                         format!("Klick — Clicking · {cps_whole}/s")
                     } else {
                         "Klick — Stopped".to_string()
                     };
-                    let _ = self.icon.set_tooltip(Some(status));
-                    self.last_tip_push.set(Some(now));
-                    // Record the CPS as shown ONLY when the
-                    // push actually happened: marking a skipped
-                    // value as shown would freeze the tooltip on
-                    // a stale rate for the rest of a steady run.
-                    self.shown_cps
-                        .set(if running { Some(cps_whole) } else { None });
+                    self.last_tip_attempt.set(Some(now));
+                    self.tip_attempted_running.set(Some(running));
+                    if self.icon.set_tooltip(Some(status)).is_ok() {
+                        self.last_tip_push.set(Some(now));
+                        // Record as shown ONLY when the push
+                        // actually succeeded: marking a failed
+                        // or skipped value as shown would
+                        // freeze the tooltip on a stale state
+                        // for the rest of a steady run.
+                        self.shown_tip_running.set(Some(running));
+                        self.shown_cps
+                            .set(if running { Some(cps_whole) } else { None });
+                    }
                 }
             }
-
-            self.shown_running.set(Some(running));
-            self.shown_visible.set(Some(window_visible));
         }
 
         /// Drain forwarded tray events and return the user's choices.
@@ -316,3 +382,31 @@ mod imp {
 }
 
 pub use imp::Tray;
+
+#[cfg(test)]
+mod tests {
+    use super::tray_retry_due;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn failed_tray_push_retries_throttled_not_never() {
+        let t0 = Instant::now();
+        // First attempt and state changes go at once.
+        assert!(tray_retry_due(None, None, true, t0));
+        assert!(tray_retry_due(Some(t0), Some(false), true, t0));
+        // Same state that just failed: wait out the throttle,
+        // then retry (never recorded as shown, never dropped).
+        assert!(!tray_retry_due(
+            Some(t0),
+            Some(true),
+            true,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(tray_retry_due(
+            Some(t0),
+            Some(true),
+            true,
+            t0 + Duration::from_millis(500)
+        ));
+    }
+}

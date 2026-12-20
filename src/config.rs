@@ -424,7 +424,10 @@ pub struct AppSettings {
     pub dark_theme: bool,
     /// Speed is edited as an interval (ms) instead of clicks per second.
     pub speed_as_interval: bool,
-    /// Remember the last window size (0 = use the default).
+    /// Compatibility fields only: the frame is fixed (960x660,
+    /// work-area-clamped on small displays) and saved sizes are
+    /// ignored on load. The UI keeps these truthful with the
+    /// current fixed size when saving.
     pub window_w: f32,
     pub window_h: f32,
 }
@@ -490,24 +493,38 @@ pub fn config_path() -> PathBuf {
     PATH.get_or_init(resolve_config_path).clone()
 }
 
+/// Can settings actually be written in `dir`? Probed with a
+/// real write, not metadata: ACLs, read-only media and
+/// redirected folders all lie to metadata checks. The probe
+/// name must never be the save temp's name ("toml.tmp"):
+/// this resolution also runs in a second instance (its first
+/// log call), and truncating/deleting the temp here would
+/// break a save the running copy has in flight.
+fn dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(config_file_name()).with_extension("toml.probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
 fn resolve_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // The probe name must never be the save temp's
-            // name ("toml.tmp"): this resolution also runs in
-            // a second instance (its first log call), and
-            // truncating/deleting the temp here would break a
-            // save the running copy has in flight.
-            let probe = dir.join(config_file_name()).with_extension("toml.probe");
-            if std::fs::write(&probe, b"").is_ok() {
-                let _ = std::fs::remove_file(&probe);
+            if dir_writable(dir) {
                 return dir.join(config_file_name());
             }
         }
     }
     if let Some(local) = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty()) {
         let dir = PathBuf::from(local).join("Klick");
-        if std::fs::create_dir_all(&dir).is_ok() {
+        // Creating the folder is not enough: an existing
+        // folder can be read-only (ACL, policy, a file in the
+        // way). Probe it exactly like the exe folder, or
+        // every save fails forever instead of falling back.
+        if std::fs::create_dir_all(&dir).is_ok() && dir_writable(&dir) {
             return dir.join(config_file_name());
         }
     }
@@ -515,9 +532,9 @@ fn resolve_config_path() -> PathBuf {
 }
 
 /// Window sizes are floats in the file, so a hand edit can put
-/// NaN or infinity there. A non-finite value becomes the 0
-/// sentinel ("use the default size"); real values are clamped
-/// to their ranges by the loader and by the save path in the UI.
+/// NaN or infinity there. A non-finite value becomes 0. The
+/// fields are compatibility only (the frame is fixed and
+/// saved sizes are ignored), so nothing else needs clamping.
 fn sanitize_window(app: &mut AppSettings) {
     for v in [&mut app.window_w, &mut app.window_h] {
         if !v.is_finite() {
@@ -758,6 +775,29 @@ dark_theme = true
         assert!(!should_rotate_backup(Some(b"version = 99\n")));
         assert!(!should_rotate_backup(Some(&[0xFF, 0xFE, 0x00])));
         assert!(!should_rotate_backup(None));
+    }
+
+    #[test]
+    fn writability_probe_needs_a_real_writable_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "klick-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(dir_writable(&base), "a real temp dir is writable");
+        // The probe file must not be left behind.
+        assert!(!base.join("klick.toml.probe").exists());
+        // A missing dir and a file-as-dir both fail the probe,
+        // so the fallback chain moves on to temp.
+        assert!(!dir_writable(&base.join("missing")));
+        let file = base.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!dir_writable(&file));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

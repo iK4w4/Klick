@@ -23,6 +23,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    // A show-request listener that could not start is routed
+    // to the startup warning once the shared state exists
+    // (below), never left as a log line only.
+    #[cfg(windows)]
+    let mut show_listener_warning: Option<String>;
     // Single instance: a second launch would double the click rate and
     // race the config file. A second launch asks the running copy to
     // show its window, then exits. A copy relaunched as admin
@@ -73,7 +78,7 @@ fn main() -> eframe::Result<()> {
                 }
             }
         }
-        system::listen_for_show_requests();
+        show_listener_warning = system::listen_for_show_requests();
         system::disable_power_throttling();
     }
 
@@ -93,31 +98,32 @@ fn main() -> eframe::Result<()> {
         .skip(1)
         .any(|a| a.eq_ignore_ascii_case("--tray"));
     ui::LAUNCH_TO_TRAY.store(launched_to_tray, Ordering::SeqCst);
-    let (start_minimized, mut window_w, mut window_h) = {
-        let app = &cfg.app;
-        (
-            app.start_minimized || launched_to_tray,
-            app.window_w,
-            app.window_h,
-        )
-    };
-    if !(380.0..=2000.0).contains(&window_w) {
-        window_w = ui::DEFAULT_W;
-    }
-    if !(480.0..=1600.0).contains(&window_h) {
-        window_h = ui::DEFAULT_H;
-    }
+    let start_minimized = cfg.app.start_minimized || launched_to_tray;
+    // Fixed frame: exactly 960x660, not resizable, no maximize or
+    // fullscreen. Saved sizes are ignored. The only smaller size
+    // possible is the monitor-work-area clamp, so a small display
+    // or high scaling gets a fixed window that still fits whole.
+    let fixed_size = ui::fixed_window_size(system::window_work_area_capacity());
+    ui::set_initial_window(fixed_size);
 
     let shared = Arc::new(state::SharedState::new(cfg));
+    #[cfg(windows)]
+    if let Some(warning) = show_listener_warning.take() {
+        shared.set_startup_warning(warning);
+    }
 
     engine::spawn_engine(shared.clone());
     hotkey::spawn_hotkeys(shared.clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([window_w, window_h])
-            .with_min_inner_size([380.0, 480.0])
-            .with_resizable(true)
+            .with_inner_size([fixed_size.0, fixed_size.1])
+            .with_min_inner_size([fixed_size.0, fixed_size.1])
+            .with_max_inner_size([fixed_size.0, fixed_size.1])
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_maximized(false)
+            .with_fullscreen(false)
             .with_visible(!start_minimized)
             .with_icon(icon::egui_icon(256)),
         ..Default::default()

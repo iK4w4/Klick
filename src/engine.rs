@@ -6,12 +6,129 @@
 //! the same drift-free scheduling loop. Injected events carry
 //! `dwExtraInfo = 0`, the value physical events carry.
 
+use crate::config::{ClickButton, PressTarget};
+
+/// Start beep decision, sampled at engine entry. A run that
+/// was already stopped — or stopped and restarted, so this
+/// entry belongs to the OLD run — must not beep: the new
+/// run's own entry beeps once, and beeping here too made a
+/// stop -> restart inside a wait sound like a double start.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn start_beep(
+    play_sounds: bool,
+    hold_started: bool,
+    running: bool,
+    superseded: bool,
+) -> bool {
+    play_sounds && !hold_started && running && !superseded
+}
+
+/// Stop beep decision at engine exit. Only a run whose
+/// entry actually ran beeps on the way out (an entry that
+/// found the run already stopped never started, so its
+/// exit is not a stop), and a superseded entry stays
+/// silent: the live run is a newer one and its start beep
+/// is the only sound that stop -> restart should make.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn stop_beep(
+    play_sounds: bool,
+    hold_started: bool,
+    entry_ran: bool,
+    superseded: bool,
+) -> bool {
+    play_sounds && !hold_started && entry_ran && !superseded
+}
+
+/// Which injected press the poll fallbacks must treat as
+/// the app's own right now. `GetAsyncKeyState` cannot tell
+/// injected from physical, so while an injected press is
+/// outstanding — and for a short grace after its release,
+/// while the async table catches up — an edge on that
+/// button/key is the clicker itself, even when the run has
+/// already stopped. After the grace, a physical press of
+/// the same button/key is seen normally again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InjectedSuppression {
+    pub button: Option<ClickButton>,
+    pub key: Option<u32>,
+}
+
+impl InjectedSuppression {
+    pub fn contains(&self, target: &PressTarget) -> bool {
+        match target {
+            PressTarget::Mouse(b) => self.button == Some(*b),
+            PressTarget::Key { key } => self.key == Some(*key),
+        }
+    }
+}
+
+/// Grace after an injected release during which poll
+/// fallbacks still treat the target's async state as the
+/// app's own. Long enough for the async table to reflect
+/// the release (polls run every 2 ms), short enough that a
+/// physical press right after a normal stop is not eaten.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const INJECT_SUPPRESS_GRACE_MS: u64 = 30;
+
+/// Is suppression active for one latch? Set while the press
+/// is arming/outstanding, then until the grace deadline.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn suppression_active(latch_set: bool, suppress_until_ms: u64, now_ms: u64) -> bool {
+    latch_set || now_ms < suppress_until_ms
+}
+
+/// Injected-button latch encoding: 0..=4 = press
+/// outstanding (release may be claimed), 5..=9 = arming
+/// (latch set before `SendInput`, press not landed yet —
+/// a safe-release must not claim it and send an up before
+/// the down), `u8::MAX` = none.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const LATCH_NONE: u8 = u8::MAX;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn latch_arming(index: u8) -> u8 {
+    index + 5
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn latch_button_index(latch: u8) -> Option<u8> {
+    match latch {
+        0..=4 => Some(latch),
+        5..=9 => Some(latch - 5),
+        _ => None,
+    }
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn latch_is_outstanding(latch: u8) -> bool {
+    latch <= 4
+}
+
+/// Injected-key latch encoding: the VK itself (<= 0xFF) =
+/// outstanding, VK | 0x100 = arming, 0 = none.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_latch_arming(vk: u32) -> u32 {
+    vk | 0x100
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_latch_vk(latch: u32) -> Option<u32> {
+    match latch {
+        0 => None,
+        v if v & 0x100 != 0 => Some(v & 0xFF),
+        v => Some(v),
+    }
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_latch_is_outstanding(latch: u32) -> bool {
+    latch != 0 && latch & 0x100 == 0
+}
+
 #[cfg(windows)]
 mod imp {
     use crate::config::{ClickButton, ClickMode, ClickType, PointOrder, PositionMode, PressTarget};
     use crate::hotkey::{trigger_held, INJECT_STAMP};
     use crate::random::{sample_hold_ms, sample_interval, sample_pause_ms};
-    use crate::scheduler::{advance_deadline, fit_press_timing, ping_pong_next};
+    use crate::scheduler::{
+        advance_deadline, burst_rest_until, burst_rests_due, burst_resume_deadline,
+        fit_press_timing, ping_pong_next,
+    };
     use crate::state::SharedState;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -277,9 +394,73 @@ mod imp {
         }
     }
 
-    static INJECTED_BUTTON: AtomicU8 = AtomicU8::new(NO_BUTTON);
-    const NO_BUTTON: u8 = u8::MAX;
+    /// Injected press latches (encoding: see the pure helpers
+    /// at the top of this file). Set to ARMING before
+    /// `SendInput` for the down, so a poll fallback that sees
+    /// the async edge after a stop still knows it is ours;
+    /// claimed by whoever sends the up; cleared on failure
+    /// only by compare-exchange, so a latch another path
+    /// already claimed or replaced is never clobbered.
+    static INJECTED_BUTTON: AtomicU8 = AtomicU8::new(super::LATCH_NONE);
     static INJECTED_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// Grace deadlines (monotonic ms) after each release.
+    static BUTTON_SUPPRESS_UNTIL_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static KEY_SUPPRESS_UNTIL_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn arm_button_suppression() {
+        BUTTON_SUPPRESS_UNTIL_MS.store(
+            crate::hotkey::monotonic_ms() + super::INJECT_SUPPRESS_GRACE_MS,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn arm_key_suppression() {
+        KEY_SUPPRESS_UNTIL_MS.store(
+            crate::hotkey::monotonic_ms() + super::INJECT_SUPPRESS_GRACE_MS,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// The injected press poll fallbacks must treat as our
+    /// own right now (see `InjectedSuppression`).
+    pub fn injected_suppression() -> super::InjectedSuppression {
+        let now = crate::hotkey::monotonic_ms();
+        let button_latch = INJECTED_BUTTON.load(Ordering::SeqCst);
+        let button = if super::suppression_active(
+            button_latch != super::LATCH_NONE,
+            BUTTON_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst),
+            now,
+        ) {
+            // During the grace the latch is already cleared;
+            // remember which button it was.
+            super::latch_button_index(button_latch)
+                .and_then(button_from_index)
+                .or_else(|| button_from_index(LAST_BUTTON.load(Ordering::SeqCst)))
+        } else {
+            None
+        };
+        let key_latch = INJECTED_KEY.load(Ordering::SeqCst);
+        let key = if super::suppression_active(
+            key_latch != 0,
+            KEY_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst),
+            now,
+        ) {
+            super::key_latch_vk(key_latch).or_else(|| {
+                let last = LAST_KEY.load(Ordering::SeqCst);
+                (last != 0).then_some(last)
+            })
+        } else {
+            None
+        };
+        super::InjectedSuppression { button, key }
+    }
+
+    /// Last injected button/key, for the post-release grace
+    /// (the latch itself is cleared when the up is claimed).
+    static LAST_BUTTON: AtomicU8 = AtomicU8::new(super::LATCH_NONE);
+    static LAST_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     fn button_index(b: ClickButton) -> u8 {
         match b {
@@ -302,23 +483,52 @@ mod imp {
         }
     }
 
-    /// Release exactly the button/key this engine injected (safe-release).
+    /// Release exactly the button/key this engine injected
+    /// (safe-release). Only an OUTSTANDING press is claimed:
+    /// an arming press has not landed yet, and sending its
+    /// up first would leave the down that follows stuck —
+    /// the engine thread releases that one itself when its
+    /// hold wait aborts. The grace suppression is armed
+    /// before the claim so poll fallbacks never see a gap.
     pub fn release_all_buttons(shared: &SharedState) {
-        if let Some(button) = button_from_index(INJECTED_BUTTON.swap(NO_BUTTON, Ordering::SeqCst)) {
-            let idx = button_index(button);
-            let (flag, data) = button_up_flag(button);
-            let inputs = [mouse_input(0, 0, data, flag)];
-            if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
-                shared.send_failures.fetch_add(1, Ordering::SeqCst);
-                INJECTED_BUTTON.store(idx, Ordering::SeqCst);
+        let latch = INJECTED_BUTTON.load(Ordering::SeqCst);
+        if super::latch_is_outstanding(latch) {
+            arm_button_suppression();
+        }
+        if super::latch_is_outstanding(latch)
+            && INJECTED_BUTTON
+                .compare_exchange(latch, super::LATCH_NONE, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            if let Some(button) = button_from_index(latch) {
+                let (flag, data) = button_up_flag(button);
+                let inputs = [mouse_input(0, 0, data, flag)];
+                if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
+                    shared.send_failures.fetch_add(1, Ordering::SeqCst);
+                    // Restore only if nobody claimed/replaced
+                    // the latch meanwhile.
+                    let _ = INJECTED_BUTTON.compare_exchange(
+                        super::LATCH_NONE,
+                        latch,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
             }
         }
-        let vk = INJECTED_KEY.swap(0, Ordering::SeqCst);
-        if vk != 0 {
-            let inputs = [key_input(vk, true)];
+        let latch = INJECTED_KEY.load(Ordering::SeqCst);
+        if super::key_latch_is_outstanding(latch) {
+            arm_key_suppression();
+        }
+        if super::key_latch_is_outstanding(latch)
+            && INJECTED_KEY
+                .compare_exchange(latch, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let inputs = [key_input(latch, true)];
             if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
                 shared.send_failures.fetch_add(1, Ordering::SeqCst);
-                INJECTED_KEY.store(vk, Ordering::SeqCst);
+                let _ = INJECTED_KEY.compare_exchange(0, latch, Ordering::SeqCst, Ordering::SeqCst);
             }
         }
     }
@@ -549,10 +759,17 @@ mod imp {
                         let _ =
                             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
                     }
-                    if shared.play_sounds.load(Ordering::SeqCst)
-                        && !shared.is_hold_started()
-                        && shared.is_running()
-                    {
+                    // Did this entry actually run? Sampled
+                    // once, here: a run already stopped (or
+                    // superseded by a restart) never started,
+                    // so neither its start nor its exit beeps.
+                    let entry_ran = shared.is_running() && !superseded(&shared, generation);
+                    if super::start_beep(
+                        shared.play_sounds.load(Ordering::SeqCst),
+                        shared.is_hold_started(),
+                        shared.is_running(),
+                        superseded(&shared, generation),
+                    ) {
                         beep();
                     }
                     let env = Env {
@@ -572,6 +789,11 @@ mod imp {
                     // fires as the rest ends instead of firing a catch-up
                     // burst for the intervals the rest "missed".
                     let mut resume_after_rest = false;
+                    // Cycle-start tick of the burst's last
+                    // cycle: after a burst rest shorter than
+                    // the interval, the next click still waits
+                    // one full interval from here.
+                    let mut burst_last_cycle_start: Option<i64> = None;
                     let mut burst_count = 0u32;
                     crate::hotkey::set_click_target(
                         &crate::state::lock_read(&shared.profile).click.target,
@@ -691,7 +913,18 @@ mod imp {
                             contiguous = false;
                             last_pause_check = Instant::now();
                         } else if resume_after_rest {
-                            next_deadline = qpc();
+                            next_deadline = match burst_last_cycle_start.take() {
+                                // Burst rest: exact silence is
+                                // over, but a pause shorter
+                                // than the interval must not
+                                // shorten the interval.
+                                Some(last_start) => burst_resume_deadline(
+                                    qpc(),
+                                    last_start,
+                                    ms_to_ticks(cycle_ms, freq),
+                                ),
+                                None => qpc(),
+                            };
                             resume_after_rest = false;
                             contiguous = false;
                         } else {
@@ -797,6 +1030,7 @@ mod imp {
                         let mut run_clicks = run_clicks;
                         let mut delivered = 0u32;
                         let mut first_down_at = None;
+                        let mut first_down_tick: Option<i64> = None;
                         for i in 0..presses {
                             if !shared.is_running() || superseded(&shared, generation) {
                                 break;
@@ -837,7 +1071,7 @@ mod imp {
                                 &mut rng,
                             ) * hold_scale)
                                 .clamp(0.5, hold_cap.max(0.5));
-                            if let Some(down_at) = do_click(
+                            if let Some((down_at, down_tick)) = do_click(
                                 &shared,
                                 generation,
                                 profile,
@@ -846,30 +1080,38 @@ mod imp {
                                 duration_deadline,
                                 &abort,
                             ) {
-                                // A click that landed across a
-                                // stop -> restart belongs to the
-                                // old run; do not count it into
-                                // the new run's fresh stats.
                                 if first_down_at.is_none() {
                                     first_down_at = Some(down_at);
+                                    first_down_tick = Some(down_tick);
                                 }
-                                if !superseded(&shared, generation) {
-                                    let mut st = crate::state::lock_mutex(&shared.stats);
-                                    run_clicks = st.record_click();
+                                // A click that landed across a
+                                // stop -> restart belongs to the
+                                // old run; the generation is
+                                // re-checked under the stats
+                                // lock so it cannot count into
+                                // the new run's fresh stats.
+                                if let Some(count) = shared.record_click_if_current(generation) {
+                                    run_clicks = count;
                                 }
                                 delivered += 1;
                             }
                         }
+                        // When the last press actually completed
+                        // (release landed): the burst rest's
+                        // silence is anchored here.
+                        let completed_tick = qpc();
 
                         // Record the cycle with the presses that
                         // actually landed: assuming `presses`
                         // overcounted a double cycle cut short
                         // by a limit, and a failed first press
-                        // lost the cycle entirely.
-                        if delivered > 0 && !superseded(&shared, generation) {
+                        // lost the cycle entirely. Same
+                        // under-lock generation re-check.
+                        if delivered > 0 {
                             if let Some(down_at) = first_down_at {
-                                crate::state::lock_mutex(&shared.stats)
-                                    .record_cycle(down_at, delivered, contiguous);
+                                shared.record_cycle_if_current(
+                                    generation, down_at, delivered, contiguous,
+                                );
                             }
                         }
 
@@ -897,11 +1139,15 @@ mod imp {
                         if burst > 0 {
                             burst_count += delivered;
                         }
-                        if burst > 0 && burst_count >= burst {
-                            // Carry the excess (a double press can
-                            // overshoot an odd N) so rests average
-                            // out to every N presses.
-                            burst_count -= burst;
+                        // Carry the excess (a double press can
+                        // overshoot an odd N) so rests average
+                        // out to every N presses. A double cycle
+                        // with N=1 earns two rests at once; they
+                        // are taken as one rest of double length,
+                        // since the pair cannot be split.
+                        let (rests, carry) = burst_rests_due(burst_count, burst);
+                        if rests > 0 {
+                            burst_count = carry;
                             // A run that just reached its click
                             // limit stops at the top of the loop
                             // instead of resting first: resting
@@ -912,10 +1158,15 @@ mod imp {
                                 profile.repeat.limit_clicks && run_clicks >= profile.repeat.count;
                             if profile.random.burst_pause_ms > 0.0 && !limit_hit {
                                 // Rest = the burst pause as the
-                                // silent gap after the last click,
-                                // same convention as Pause every.
-                                let mut until = next_deadline
-                                    + ms_to_ticks(profile.random.burst_pause_ms, freq);
+                                // exact silent gap after the
+                                // last click completed — not
+                                // after it was scheduled, which
+                                // shaved the hold and any
+                                // lateness off the silence.
+                                let mut until = burst_rest_until(
+                                    completed_tick,
+                                    ms_to_ticks(profile.random.burst_pause_ms * rests as f64, freq),
+                                );
                                 if let Some(cap) = duration_deadline {
                                     until = until.min(cap);
                                 }
@@ -929,6 +1180,7 @@ mod imp {
                                     );
                                     break;
                                 }
+                                burst_last_cycle_start = first_down_tick;
                                 resume_after_rest = true;
                             }
                         }
@@ -940,7 +1192,12 @@ mod imp {
                         let _ = timeEndPeriod(1);
                     }
                     release_all_buttons(&shared);
-                    if shared.play_sounds.load(Ordering::SeqCst) && !shared.is_hold_started() {
+                    if super::stop_beep(
+                        shared.play_sounds.load(Ordering::SeqCst),
+                        shared.is_hold_started(),
+                        entry_ran,
+                        superseded(&shared, generation),
+                    ) {
                         beep();
                     }
                 }
@@ -966,8 +1223,19 @@ mod imp {
     /// Press and release once, holding for `hold_ms`. The hold
     /// never runs past `cap` (the run's duration deadline) and
     /// ends early when `abort` trips; the release is sent either
-    /// way. Returns the instant the press went down, or None when
-    /// it did not land.
+    /// way. Returns the instant and QPC tick the press went
+    /// down, or None when it did not land.
+    ///
+    /// The injected latch is set (ARMING) BEFORE `SendInput`
+    /// for the down: setting it after left a window where a
+    /// stop landed first and the poll fallbacks then saw our
+    /// own injected edge as a physical press. On a failed
+    /// down the latch is cleared by compare-exchange only,
+    /// so a latch claimed or replaced meanwhile survives.
+    /// The up is claimed the same way (whoever claims sends
+    /// it; a failed up restores the latch for a later
+    /// safe-release), with the poll-suppression grace armed
+    /// before the claim so there is never a gap.
     fn do_click(
         shared: &SharedState,
         generation: u64,
@@ -976,40 +1244,74 @@ mod imp {
         env: &Env,
         cap: Option<i64>,
         abort: &dyn Fn() -> bool,
-    ) -> Option<Instant> {
+    ) -> Option<(Instant, i64)> {
         let freq = env.freq;
         if let PressTarget::Key { key } = profile.click.target {
+            LAST_KEY.store(key, Ordering::SeqCst);
+            INJECTED_KEY.store(super::key_latch_arming(key), Ordering::SeqCst);
             let down_at = Instant::now();
+            let down_tick = qpc();
             if send_input(&[key_input(key, false)]) != 1 {
                 shared.send_failures.fetch_add(1, Ordering::SeqCst);
+                let _ = INJECTED_KEY.compare_exchange(
+                    super::key_latch_arming(key),
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
                 return None;
             }
-            INJECTED_KEY.store(key, Ordering::SeqCst);
+            // Landed: arming -> outstanding. If the latch was
+            // somehow replaced, leave the replacement alone.
+            let _ = INJECTED_KEY.compare_exchange(
+                super::key_latch_arming(key),
+                key,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             let mut up_at = qpc() + ms_to_ticks(hold_ms, freq);
             if let Some(cap) = cap {
                 up_at = up_at.min(cap);
             }
             let _ = wait_until(shared, generation, up_at, freq, env.timer, abort);
-            if INJECTED_KEY.swap(0, Ordering::SeqCst) == key
+            arm_key_suppression();
+            if INJECTED_KEY
+                .compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
                 && send_input(&[key_input(key, true)]) != 1
             {
                 shared.send_failures.fetch_add(1, Ordering::SeqCst);
-                INJECTED_KEY.store(key, Ordering::SeqCst);
+                let _ = INJECTED_KEY.compare_exchange(0, key, Ordering::SeqCst, Ordering::SeqCst);
             }
-            return Some(down_at);
+            return Some((down_at, down_tick));
         }
         let PressTarget::Mouse(click_button) = profile.click.target else {
             return None;
         };
         let (down_flag, down_data) = button_down_flag(click_button);
         let (up_flag, up_data) = button_up_flag(click_button);
+        let idx = button_index(click_button);
 
+        LAST_BUTTON.store(idx, Ordering::SeqCst);
+        INJECTED_BUTTON.store(super::latch_arming(idx), Ordering::SeqCst);
         let down_at = Instant::now();
+        let down_tick = qpc();
         if send_input(&[mouse_input(0, 0, down_data, down_flag)]) != 1 {
             shared.send_failures.fetch_add(1, Ordering::SeqCst);
+            let _ = INJECTED_BUTTON.compare_exchange(
+                super::latch_arming(idx),
+                super::LATCH_NONE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             return None;
         }
-        INJECTED_BUTTON.store(button_index(click_button), Ordering::SeqCst);
+        let _ = INJECTED_BUTTON.compare_exchange(
+            super::latch_arming(idx),
+            idx,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
 
         let mut up_at = qpc() + ms_to_ticks(hold_ms, freq);
         if let Some(cap) = cap {
@@ -1017,13 +1319,21 @@ mod imp {
         }
         let _ = wait_until(shared, generation, up_at, freq, env.timer, abort);
 
-        if INJECTED_BUTTON.swap(NO_BUTTON, Ordering::SeqCst) == button_index(click_button)
+        arm_button_suppression();
+        if INJECTED_BUTTON
+            .compare_exchange(idx, super::LATCH_NONE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
             && send_input(&[mouse_input(0, 0, up_data, up_flag)]) != 1
         {
             shared.send_failures.fetch_add(1, Ordering::SeqCst);
-            INJECTED_BUTTON.store(button_index(click_button), Ordering::SeqCst);
+            let _ = INJECTED_BUTTON.compare_exchange(
+                super::LATCH_NONE,
+                idx,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         }
-        Some(down_at)
+        Some((down_at, down_tick))
     }
 }
 
@@ -1034,6 +1344,83 @@ mod imp {
 
     pub fn spawn_engine(_shared: Arc<SharedState>) {}
     pub fn release_all_buttons(_shared: &SharedState) {}
+    pub fn injected_suppression() -> super::InjectedSuppression {
+        super::InjectedSuppression::default()
+    }
 }
 
-pub use imp::{release_all_buttons, spawn_engine};
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use imp::{injected_suppression, release_all_buttons, spawn_engine};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beeps_never_double_on_stop_restart_inside_a_wait() {
+        // Normal start, normal stop: one beep each.
+        assert!(start_beep(true, false, true, false));
+        assert!(stop_beep(true, false, true, false));
+        // Stop -> restart inside the old run's wait: the old
+        // entry's exit stays silent, the new entry beeps once.
+        assert!(!stop_beep(true, false, true, true));
+        assert!(start_beep(true, false, true, false));
+        // An entry superseded before it beeped stays silent
+        // at both ends; the new run's entry is the one beep.
+        assert!(!start_beep(true, false, true, true));
+        assert!(!stop_beep(true, false, false, true));
+    }
+
+    #[test]
+    fn no_stop_beep_when_the_entry_never_ran() {
+        // Stopped before the engine entry ran: no start beep,
+        // and the exit must not invent a stop beep.
+        assert!(!start_beep(true, false, false, false));
+        assert!(!stop_beep(true, false, false, false));
+        // Hold-started runs and sounds-off stay silent either way.
+        assert!(!start_beep(true, true, true, false));
+        assert!(!stop_beep(true, true, true, false));
+        assert!(!start_beep(false, false, true, false));
+        assert!(!stop_beep(false, false, true, false));
+    }
+
+    #[test]
+    fn latch_encodings_round_trip() {
+        for idx in 0..=4u8 {
+            assert!(latch_is_outstanding(idx));
+            assert!(!latch_is_outstanding(latch_arming(idx)));
+            assert_eq!(latch_button_index(idx), Some(idx));
+            assert_eq!(latch_button_index(latch_arming(idx)), Some(idx));
+        }
+        assert_eq!(latch_button_index(LATCH_NONE), None);
+        assert!(!latch_is_outstanding(LATCH_NONE));
+        for vk in [0x41u32, 0x7B, 0xFF] {
+            assert!(key_latch_is_outstanding(vk));
+            assert!(!key_latch_is_outstanding(key_latch_arming(vk)));
+            assert_eq!(key_latch_vk(vk), Some(vk));
+            assert_eq!(key_latch_vk(key_latch_arming(vk)), Some(vk));
+        }
+        assert_eq!(key_latch_vk(0), None);
+        assert!(!key_latch_is_outstanding(0));
+    }
+
+    #[test]
+    fn suppression_covers_the_press_and_a_short_grace_only() {
+        // Latch set (arming or outstanding): always ours.
+        assert!(suppression_active(true, 0, 1_000));
+        // Released at 1_000 with a 30 ms grace: ours until
+        // 1_030, then a physical press is seen again.
+        assert!(suppression_active(false, 1_030, 1_029));
+        assert!(!suppression_active(false, 1_030, 1_030));
+        assert!(!suppression_active(false, 0, 1_000));
+        let s = InjectedSuppression {
+            button: Some(ClickButton::Left),
+            key: Some(0x41),
+        };
+        assert!(s.contains(&PressTarget::Mouse(ClickButton::Left)));
+        assert!(!s.contains(&PressTarget::Mouse(ClickButton::Right)));
+        assert!(s.contains(&PressTarget::Key { key: 0x41 }));
+        assert!(!s.contains(&PressTarget::Key { key: 0x42 }));
+        assert!(!InjectedSuppression::default().contains(&PressTarget::Mouse(ClickButton::Left)));
+    }
+}

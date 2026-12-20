@@ -5,6 +5,28 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-21
+
+### Changed
+
+- **Fixed window frame:** Klick now opens at exactly 960 × 660 and stays that size — no resize grips, no maximize or fullscreen button, and old saved window sizes no longer change it.
+- **Small displays:** if the monitor work area cannot contain the fixed frame at its current scaling, Klick uses the largest fixed size that fits whole instead of opening partly off-screen.
+- **Buttons:** tab pill, segmented controls, chips, switches and buttons now have smoother edges and eased hover, pressed and selected states with no rough seams.
+- **Speed readout:** the "= one click every …" and "= … clicks per second" notes now sit right next to the speed field instead of far away at the edge of the panel.
+
+### Fixed
+
+- **Monitor changes:** moving Klick between displays or changing scaling/taskbar space restores the exact fixed size, or the correct smaller clamped size, without a stale scrollbar or shifted layout.
+- **Spot, Area and Route:** switching Where mode no longer pushes Stop after off the bottom of the fixed window — Click and the limits stay pinned in place, and a long route list scrolls inside its own area only.
+- **Warnings:** the administrator and run warnings now appear over the panel where you can see them, instead of below the test pad where they needed scrolling to find.
+- **Alignment:** every tab now fills its panels evenly with no dead space at the bottom, dividers line up across panels, and switching modes or toggling a limit no longer shifts the rows around it.
+- **Emergency stop capture:** a fast Ctrl + Shift + F12 can no longer be captured as a plain F12 hotkey, and F12 can no longer be set as the press target where it would stop its own run.
+- **Burst rests and sounds:** rests now last exactly as long as set even after a late click, and the start/stop tones no longer double up or play for a run that never started.
+- **Tray and second launch:** a tray icon or show request that fails now says so instead of silently doing nothing.
+- **Hotkey listening:** Klick no longer restarts its own mouse/keyboard listening while you type or use the mouse during a slow Spot, Area or Route run, or a run with a long press — it was mistaking its own cursor moves and presses for yours.
+- **Rest after 1 click:** with Double clicks, "Rest after 1 clicks" now rests after every press instead of half as often as set.
+- **Startup warnings:** if more than one part of Klick fails to start, the first and most serious warning now stays on screen instead of being replaced by a later one.
+
 ## [0.3.1] - 2026-12-20
 
 ### Fixed

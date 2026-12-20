@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/Klick/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Klick" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~5.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~5.8_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
 </p>
 
@@ -25,13 +25,13 @@
 
 ## Screenshots
 
-![Clicker tab, dark theme](screenshots/clicker_dark.png?v=032)
+![Clicker tab, dark theme](screenshots/clicker_dark.png?v=035)
 *Clicker — set the speed, pick the button, press START*
 
-![Advanced tab](screenshots/advanced.png?v=032)
+![Advanced tab](screenshots/advanced.png?v=035)
 *Advanced — rhythm, timing, breaks and pointer*
 
-![Settings tab](screenshots/settings.png?v=032)
+![Settings tab](screenshots/settings.png?v=035)
 *Settings — theme, tray, startup and input check*
 
 ## Download
@@ -55,8 +55,9 @@ Set the speed, press START, or tap the hotkey (Mouse 5 by default) anywhere. Tap
 - Live numbers while running: clicks per second, click count, time, and how close the measured timing is to the target.
 - An input check card shows whether your hotkey is held, what the last press did, and whether mouse and keyboard input is arriving.
 - If the app in front runs as administrator, Windows blocks the clicks; Klick notices and offers a one-click restart as administrator.
+- Fixed-size 960 × 660 window with no resize grips, maximize or fullscreen button; on a display too small for that frame it uses the largest fixed size that fits whole, and it re-checks that fit when the monitor, scaling or taskbar space changes.
 - Dark and light themes, always on top, tray icon (left click shows the window; the menu has Show/Hide and Exit), start with Windows, start in the tray, sounds on start and stop.
-- Settings are locked while a run is active, so a run cannot click the app's own switches.
+- Clicker and Advanced settings are locked while a run is active, so a run cannot click the app's own switches.
 
 ## Where your data lives
 

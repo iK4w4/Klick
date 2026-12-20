@@ -161,6 +161,11 @@ fn raster(canvas: &mut Canvas, prims: &[ClippedPrimitive], texes: &HashMap<Textu
 }
 
 fn shot(name: &str, w: f32, h: f32, setup: impl Fn(&mut App)) {
+    if let Ok(only) = std::env::var("KLICK_PROOF_ONLY") {
+        if !only.split(',').any(|part| name.contains(part)) {
+            return;
+        }
+    }
     shot_tabs(name, w, h, setup, 0)
 }
 
@@ -241,6 +246,32 @@ fn shot_tabs(name: &str, w: f32, h: f32, setup: impl Fn(&mut App), tabs: usize) 
     canvas.save_ppm(&dir.join(format!("{name}.ppm")));
 }
 
+/// Drive a fresh app at one size for `frames` frames and hand
+/// it back settled (flex distribution converged).
+fn settled(w: f32, h: f32, setup: impl Fn(&mut App), frames: usize) -> App {
+    let ctx = egui::Context::default();
+    let shared = Arc::new(SharedState::new(ConfigFile::default()));
+    let mut app = App::with_ctx(&ctx, shared);
+    setup(&mut app);
+    let dark = lock_read(&app.shared.config).app.dark_theme;
+    theme::apply(&ctx, dark);
+    app.last_theme_dark = dark;
+    for frame in 0..frames {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h))),
+            time: Some(frame as f64 * 0.1),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(PPP);
+        let mut out = ctx.run_ui(raw, |ui| app.draw(ui));
+        out.textures_delta.clear();
+    }
+    app
+}
+
 fn pad_top(app: &mut App, ctx: &egui::Context, t0: f64) -> f32 {
     // Enough frames for the flex distribution to converge, as it
     // does in the real app (each correction requests a repaint).
@@ -248,7 +279,7 @@ fn pad_top(app: &mut App, ctx: &egui::Context, t0: f64) -> f32 {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                egui::vec2(DEFAULT_W, 1500.0),
+                egui::vec2(DEFAULT_W, DEFAULT_H),
             )),
             time: Some(t0 + frame as f64 * 0.1),
             ..Default::default()
@@ -259,7 +290,7 @@ fn pad_top(app: &mut App, ctx: &egui::Context, t0: f64) -> f32 {
     app.pad_rect.expect("test pad drawn").top()
 }
 
-/// One resize step's settled scroll geometry.
+/// One fixed/clamped-size step's settled scroll geometry.
 struct SeqStep {
     w: f32,
     h: f32,
@@ -270,11 +301,11 @@ struct SeqStep {
     pad_bottom: Option<f32>,
 }
 
-/// Drive ONE app instance through a window-size sequence (the
-/// user's small -> big drag), settling several frames per size,
-/// optionally wheel-scrolling at a step. Returns each step's
-/// settled scroll geometry; with `save`, also writes a PPM of
-/// the last frame of every step.
+/// Drive ONE app instance through fixed-frame monitor changes
+/// (960x660 -> work-area clamp -> 960x660), settling several
+/// frames per size, optionally wheel-scrolling at a step.
+/// Returns each step's settled scroll geometry; with `save`,
+/// also writes a PPM of the last frame of every step.
 fn resize_seq(
     name: &str,
     setup: impl Fn(&mut App),
@@ -368,175 +399,293 @@ fn resize_seq(
     out_steps
 }
 
-/// The 0.3.0 resize bug: stretch small, then big, and the
-/// scrollbar stayed forever — content height fed on the
-/// available height, so no window was ever big enough. After
-/// any resize sequence a fitting tab must fit exactly: content
-/// no taller than the viewport, offset back at zero.
+/// Layout probe (ignored): prints panel spans / naturals /
+/// section rects / divider ys for the states the audit flagged,
+/// plus the true item-spacing insertion count per panel
+/// (drawn-height delta between stretch 0 and stretch 10 on
+/// frame 1, where the explicit distribution is identical).
 #[test]
-fn resize_small_then_huge_removes_scrollbar() {
+#[ignore]
+fn layout_probe() {
+    let report = |label: &str, app: &App| {
+        let [(y0, y1, ih), (z0, z1, _)] = app.panel_spans;
+        eprintln!(
+            "{label}: L {y0:.1}..{y1:.1} dead {:.1} | R {z0:.1}..{z1:.1} dead {:.1} | inner {ih:.1} scroll {:?} pad {:?} div {:?} sect {:?} natural {:?}",
+            y0 + ih - y1,
+            z0 + ih - z1,
+            app.last_scroll,
+            app.pad_rect.map(|r| (r.top(), r.bottom())),
+            app.divider_ys,
+            app.section_rects
+                .iter()
+                .map(|r| r.map(|r| (r.top(), r.bottom())))
+                .collect::<Vec<_>>(),
+            app.panel_natural,
+        );
+    };
+    for (label, setup) in [
+        ("clicker-cursor", 0),
+        ("clicker-spot", 1),
+        ("clicker-area", 2),
+        ("clicker-route0", 3),
+        ("clicker-route3", 4),
+        ("clicker-key", 5),
+        ("advanced", 6),
+        ("settings", 7),
+        ("settings-warn", 8),
+        ("advanced-custom", 9),
+    ] {
+        if let Ok(only) = std::env::var("KLICK_PROBE_ONLY") {
+            if !label.contains(&only) {
+                continue;
+            }
+        }
+        let app = settled(
+            960.0,
+            660.0,
+            |a| match setup {
+                1 => {
+                    let mut p = lock_write(&a.shared.profile);
+                    p.position.mode = PositionMode::Fixed;
+                    p.position.fixed = Some(Point { x: 640, y: 360 });
+                }
+                2 => lock_write(&a.shared.profile).position.mode = PositionMode::Area,
+                3 => lock_write(&a.shared.profile).position.mode = PositionMode::Points,
+                4 => {
+                    let mut p = lock_write(&a.shared.profile);
+                    p.position.mode = PositionMode::Points;
+                    p.position.points = vec![
+                        Point { x: 100, y: 200 },
+                        Point { x: 640, y: 360 },
+                        Point { x: 1200, y: 90 },
+                    ];
+                }
+                5 => {
+                    lock_write(&a.shared.profile).click.target = PressTarget::Key { key: 0x41 };
+                }
+                6 => a.tab = Tab::Advanced,
+                7 => a.tab = Tab::Settings,
+                8 => {
+                    a.tab = Tab::Settings;
+                    *lock_write(&a.shared.hotkey_conflict) =
+                        Some("Emergency stop key is taken by another app".to_string());
+                    a.shared
+                        .set_startup_warning("Start with Windows could not be read.".to_string());
+                }
+                9 => {
+                    a.tab = Tab::Advanced;
+                    lock_write(&a.shared.profile).random.jitter_percent = 7.0;
+                }
+                _ => {}
+            },
+            5,
+        );
+        report(label, &app);
+        // Gap-count probe: frame 1 at stretch 0 vs 10.
+        let mut drawn = [0.0f32; 4];
+        for (k, s) in [0.0f32, 10.0].iter().enumerate() {
+            let app = settled(
+                960.0,
+                660.0,
+                |a| {
+                    a.flex_stretch_override = Some(*s);
+                    match setup {
+                        1 => {
+                            let mut p = lock_write(&a.shared.profile);
+                            p.position.mode = PositionMode::Fixed;
+                            p.position.fixed = Some(Point { x: 640, y: 360 });
+                        }
+                        2 => lock_write(&a.shared.profile).position.mode = PositionMode::Area,
+                        3 => lock_write(&a.shared.profile).position.mode = PositionMode::Points,
+                        4 => {
+                            let mut p = lock_write(&a.shared.profile);
+                            p.position.mode = PositionMode::Points;
+                            p.position.points = vec![
+                                Point { x: 100, y: 200 },
+                                Point { x: 640, y: 360 },
+                                Point { x: 1200, y: 90 },
+                            ];
+                        }
+                        5 => {
+                            lock_write(&a.shared.profile).click.target =
+                                PressTarget::Key { key: 0x41 };
+                        }
+                        6 => a.tab = Tab::Advanced,
+                        7 => a.tab = Tab::Settings,
+                        8 => {
+                            a.tab = Tab::Settings;
+                            *lock_write(&a.shared.hotkey_conflict) =
+                                Some("Emergency stop key is taken by another app".to_string());
+                            a.shared.set_startup_warning(
+                                "Start with Windows could not be read.".to_string(),
+                            );
+                        }
+                        9 => {
+                            a.tab = Tab::Advanced;
+                            lock_write(&a.shared.profile).random.jitter_percent = 7.0;
+                        }
+                        _ => {}
+                    }
+                },
+                1,
+            );
+            drawn[k * 2] = app.panel_spans[0].1 - app.panel_spans[0].0;
+            drawn[k * 2 + 1] = app.panel_spans[1].1 - app.panel_spans[1].0;
+        }
+        eprintln!(
+            "  gaps L {:.2} R {:.2} (drawn0 {:.1}/{:.1})",
+            (drawn[2] - drawn[0]) / 10.0,
+            (drawn[3] - drawn[1]) / 10.0,
+            drawn[0],
+            drawn[1]
+        );
+    }
+}
+
+/// The fixed frame only changes when the monitor work area
+/// forces a clamp. Returning to a normal display must restore
+/// the exact fitting layout: no permanent scrollbar, no stale
+/// scroll offset (the 0.3.0 resize bug class).
+#[test]
+fn fixed_frame_clamp_then_restore_removes_scrollbar() {
     let save = std::env::var_os("KLICK_PROOF").is_some();
     for (tab_name, tab) in [
         ("clicker", Tab::Clicker),
         ("advanced", Tab::Advanced),
         ("settings", Tab::Settings),
     ] {
-        // Drag sequences, one frame per intermediate size, the
-        // way a real window drag feeds the layout.
-        let mut seq: Vec<(f32, f32, bool, usize)> =
-            vec![(960.0, 660.0, false, 10), (440.0, 480.0, true, 10)];
-        let drag =
-            |seq: &mut Vec<(f32, f32, bool, usize)>, from: (f32, f32), to: (f32, f32), n: usize| {
-                for k in 1..=n {
-                    let t = k as f32 / n as f32;
-                    seq.push((
-                        from.0 + (to.0 - from.0) * t,
-                        from.1 + (to.1 - from.1) * t,
-                        false,
-                        1,
-                    ));
-                }
-                seq.push((to.0, to.1, false, 12));
-            };
-        drag(&mut seq, (440.0, 480.0), (960.0, 1000.0), 28);
-        drag(&mut seq, (960.0, 1000.0), (1600.0, 1200.0), 20);
-        drag(&mut seq, (1600.0, 1200.0), (960.0, 660.0), 24);
-        seq.push((380.0, 480.0, true, 10));
-        drag(&mut seq, (380.0, 480.0), (1280.0, 900.0), 28);
-        let steps = resize_seq(&format!("resize_{tab_name}"), |a| a.tab = tab, &seq, save);
-        for s in &steps {
+        let seq = vec![
+            (960.0, 660.0, false, 10),
+            (700.0, 500.0, true, 10),
+            (820.0, 540.0, false, 10),
+            (960.0, 660.0, false, 12),
+            (440.0, 480.0, true, 10),
+            (960.0, 660.0, false, 12),
+        ];
+        let steps = resize_seq(&format!("fixed_{tab_name}"), |a| a.tab = tab, &seq, save);
+        for (i, step) in steps.iter().enumerate() {
             eprintln!(
                 "{tab_name} {:.0}x{:.0}: content {:.1} viewport {:.1} offset {:.1} pad {:?}..{:?}",
-                s.w, s.h, s.content_h, s.viewport_h, s.offset, s.pad_top, s.pad_bottom
+                step.w,
+                step.h,
+                step.content_h,
+                step.viewport_h,
+                step.offset,
+                step.pad_top,
+                step.pad_bottom
             );
-        }
-        // Every big/default step must fit with no offset: the
-        // bar is gone and the top of the tab is back.
-        for (i, s) in steps.iter().enumerate() {
-            // Settled steps at fitting sizes (the drag frames
-            // between them may transiently overflow).
-            if seq[i].3 >= 10 && s.h >= 660.0 {
+            if step.w == 960.0 && step.h == 660.0 {
                 assert!(
-                    s.content_h <= s.viewport_h + 1.0,
-                    "{tab_name} step {i} {:.0}x{:.0}: content {:.1} > viewport {:.1} (stuck scrollbar)",
-                    s.w,
-                    s.h,
-                    s.content_h,
-                    s.viewport_h
+                    step.content_h <= step.viewport_h + 1.0,
+                    "{tab_name} step {i}: content {:.1} > viewport {:.1} (stuck scrollbar)",
+                    step.content_h,
+                    step.viewport_h
                 );
                 assert!(
-                    s.offset.abs() <= 0.5,
+                    step.offset.abs() <= 0.5,
                     "{tab_name} step {i}: stale scroll offset {:.1}",
-                    s.offset
+                    step.offset
                 );
             }
         }
     }
 }
 
-/// More resize directions and states: tall -> wide,
-/// maximize -> restore, light theme, route points (genuine
-/// overflow at default, must fit when huge), running.
+/// More fixed-frame transitions and states: light theme, route
+/// overflow at the exact fixed size, and running.
 #[test]
-fn resize_sequences_all_directions() {
+fn fixed_frame_transitions_all_states() {
     let save = std::env::var_os("KLICK_PROOF").is_some();
-    let drag =
-        |seq: &mut Vec<(f32, f32, bool, usize)>, from: (f32, f32), to: (f32, f32), n: usize| {
-            for k in 1..=n {
-                let t = k as f32 / n as f32;
-                seq.push((
-                    from.0 + (to.0 - from.0) * t,
-                    from.1 + (to.1 - from.1) * t,
-                    false,
-                    1,
-                ));
-            }
-            seq.push((to.0, to.1, false, 12));
-        };
-    let check = |label: &str, steps: &[SeqStep], seq: &[(f32, f32, bool, usize)]| {
-        for (i, s) in steps.iter().enumerate() {
+    let check_default = |label: &str, steps: &[SeqStep]| {
+        for (i, step) in steps.iter().enumerate() {
             eprintln!(
                 "{label} {:.0}x{:.0}: content {:.1} viewport {:.1} offset {:.1}",
-                s.w, s.h, s.content_h, s.viewport_h, s.offset
+                step.w, step.h, step.content_h, step.viewport_h, step.offset
             );
-            // Two-column sizes must fit; a narrow stack taller
-            // than the window scrolls genuinely.
-            if seq[i].3 >= 10 && s.w >= 900.0 && s.h >= 660.0 {
+            if step.w == 960.0 && step.h == 660.0 {
                 assert!(
-                    s.content_h <= s.viewport_h + 1.0,
-                    "{label} step {i} {:.0}x{:.0}: content {:.1} > viewport {:.1}",
-                    s.w,
-                    s.h,
-                    s.content_h,
-                    s.viewport_h
+                    step.content_h <= step.viewport_h + 1.0,
+                    "{label} step {i}: content {:.1} > viewport {:.1}",
+                    step.content_h,
+                    step.viewport_h
                 );
                 assert!(
-                    s.offset.abs() <= 0.5,
+                    step.offset.abs() <= 0.5,
                     "{label} step {i}: stale offset {:.1}",
-                    s.offset
+                    step.offset
                 );
             }
         }
     };
 
-    // Tall narrow -> wide short -> default, light theme.
-    let mut seq = vec![(700.0, 1200.0, false, 10)];
-    drag(&mut seq, (700.0, 1200.0), (1600.0, 700.0), 24);
-    drag(&mut seq, (1600.0, 700.0), (960.0, 660.0), 16);
+    // Light theme: width clamp -> height clamp -> exact frame.
+    let seq = vec![
+        (700.0, 660.0, true, 10),
+        (960.0, 540.0, false, 10),
+        (960.0, 660.0, false, 12),
+    ];
     let steps = resize_seq(
-        "resize_light_tallwide",
+        "fixed_light_clamps",
         |a| lock_write(&a.shared.config).app.dark_theme = false,
         &seq,
         save,
     );
-    check("light-tall-wide", &steps, &seq);
+    check_default("light-clamps", &steps);
 
-    // Maximize -> restore, Advanced.
-    let mut seq = vec![(960.0, 660.0, false, 10)];
-    drag(&mut seq, (960.0, 660.0), (1920.0, 1080.0), 20);
-    drag(&mut seq, (1920.0, 1080.0), (960.0, 660.0), 20);
-    let steps = resize_seq("resize_max_restore", |a| a.tab = Tab::Advanced, &seq, save);
-    check("max-restore", &steps, &seq);
-
-    // Route points: small + scroll -> huge must fit, offset 0.
-    let mut seq = vec![(440.0, 480.0, true, 10)];
-    drag(&mut seq, (440.0, 480.0), (1600.0, 1200.0), 28);
+    // Many route points overflow the Where details viewport,
+    // which scrolls internally: the whole tab still fits the
+    // fixed frame at 960x660 (limits stay visible). In the
+    // stacked clamp the stack genuinely overflows and the
+    // offset stays in range.
+    let seq = vec![(960.0, 660.0, true, 12), (700.0, 500.0, true, 10)];
     let steps = resize_seq(
-        "resize_route",
+        "fixed_route_overflow",
         |a| {
             let mut p = lock_write(&a.shared.profile);
             p.position.mode = PositionMode::Points;
-            p.position.points = vec![
-                Point { x: 100, y: 200 },
-                Point { x: 640, y: 360 },
-                Point { x: 1200, y: 90 },
-            ];
+            p.position.points = (0..24)
+                .map(|i| Point {
+                    x: 100 + i * 40,
+                    y: 200 + i * 20,
+                })
+                .collect();
         },
         &seq,
         save,
     );
-    let last = steps.last().unwrap();
-    assert!(
-        last.content_h <= last.viewport_h + 1.0 && last.offset.abs() <= 0.5,
-        "route huge: content {:.1} viewport {:.1} offset {:.1}",
-        last.content_h,
-        last.viewport_h,
-        last.offset
-    );
+    for step in &steps {
+        let max_offset = (step.content_h - step.viewport_h).max(0.0);
+        if step.w == 960.0 {
+            assert!(
+                step.content_h <= step.viewport_h + 1.0,
+                "route-24 whole tab must fit: content {:.1} viewport {:.1}",
+                step.content_h,
+                step.viewport_h
+            );
+            assert!(step.offset.abs() <= 0.5, "route-24 stale offset");
+        }
+        assert!(
+            step.offset >= -0.5 && step.offset <= max_offset + 0.5,
+            "route offset {:.1} outside 0..={max_offset:.1}",
+            step.offset
+        );
+    }
 
-    // Running state through small -> huge -> default.
-    let mut seq = vec![(960.0, 660.0, false, 10), (440.0, 480.0, true, 10)];
-    drag(&mut seq, (440.0, 480.0), (1400.0, 1100.0), 24);
-    drag(&mut seq, (1400.0, 1100.0), (960.0, 660.0), 20);
+    // Running state through clamp -> exact frame.
+    let seq = vec![
+        (960.0, 660.0, false, 10),
+        (700.0, 500.0, true, 10),
+        (960.0, 660.0, false, 12),
+    ];
     let steps = resize_seq(
-        "resize_running",
+        "fixed_running",
         |a| {
             a.shared.start();
         },
         &seq,
         save,
     );
-    check("running", &steps, &seq);
+    check_default("running", &steps);
 }
 
 /// Starting a run must not move the test pad.
@@ -575,6 +724,171 @@ fn test_pad_does_not_move_when_a_run_starts() {
     }
 }
 
+/// Switching Where mode (Cursor/Spot/Area/Route/key target)
+/// must not move the Click section or Stop-after, and no mode
+/// may make the whole tab scroll at the fixed frame: the
+/// Where details viewport is fixed-height and scrolls inside.
+#[test]
+fn where_modes_keep_click_and_limits_pinned() {
+    type ModeSetup = (&'static str, fn(&mut App));
+    let modes: [ModeSetup; 6] = [
+        ("cursor", |_| {}),
+        ("spot", |a| {
+            let mut p = lock_write(&a.shared.profile);
+            p.position.mode = PositionMode::Fixed;
+            p.position.fixed = Some(Point { x: 640, y: 360 });
+        }),
+        ("area", |a| {
+            lock_write(&a.shared.profile).position.mode = PositionMode::Area;
+        }),
+        ("route0", |a| {
+            lock_write(&a.shared.profile).position.mode = PositionMode::Points;
+        }),
+        ("route3", |a| {
+            let mut p = lock_write(&a.shared.profile);
+            p.position.mode = PositionMode::Points;
+            p.position.points = vec![
+                Point { x: 100, y: 200 },
+                Point { x: 640, y: 360 },
+                Point { x: 1200, y: 90 },
+            ];
+        }),
+        ("key", |a| {
+            lock_write(&a.shared.profile).click.target = PressTarget::Key { key: 0x41 };
+        }),
+    ];
+    let mut reference = None;
+    for (label, setup) in modes {
+        let app = settled(960.0, 660.0, setup, 4);
+        let sect = app.section_rects;
+        assert!(sect.iter().all(|r| r.is_some()), "{label}: sections drawn");
+        let (content_h, viewport_h, offset) = app.last_scroll;
+        assert!(
+            content_h <= viewport_h + 1.0,
+            "{label}: whole tab scrolls ({content_h:.1} > {viewport_h:.1})"
+        );
+        assert!(offset.abs() <= 0.5, "{label}: stale offset {offset:.1}");
+        // Limits fully inside the panel inner bottom.
+        let limits = sect[2].unwrap();
+        let inner_bottom = app.panel_spans[1].0 + app.panel_spans[1].2;
+        assert!(
+            limits.bottom() <= inner_bottom + 0.5,
+            "{label}: limits below fold ({:.1} > {inner_bottom:.1})",
+            limits.bottom()
+        );
+        match reference {
+            None => reference = Some(sect),
+            Some(reference) => {
+                for i in [0, 2] {
+                    let (a, b) = (reference[i].unwrap(), sect[i].unwrap());
+                    assert!(
+                        (a.top() - b.top()).abs() <= 0.5 && (a.bottom() - b.bottom()).abs() <= 0.5,
+                        "{label}: section {i} moved {a:?} -> {b:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The admin/run warning overlay is visible without scrolling
+/// and does not move the test pad.
+#[test]
+fn admin_warning_visible_without_pad_moving() {
+    let idle = settled(960.0, 660.0, |_| {}, 4);
+    let pad = idle.pad_rect.expect("pad drawn");
+    assert!(idle.warning_rect.is_none());
+    for (label, setup) in [("admin", 0), ("failures", 1)] {
+        let app = settled(
+            960.0,
+            660.0,
+            |a| match setup {
+                0 => a.shared.admin_blocked.store(true, Ordering::SeqCst),
+                _ => a.shared.send_failures.store(3, Ordering::SeqCst),
+            },
+            6,
+        );
+        let warning = app.warning_rect.expect("warning banner drawn");
+        assert!(
+            warning.top() < 200.0 && warning.bottom() < 660.0,
+            "{label}: warning off-screen {warning:?}"
+        );
+        assert_eq!(app.pad_rect.expect("pad drawn"), pad, "{label}: pad moved");
+        let (content_h, viewport_h, _) = app.last_scroll;
+        assert!(
+            content_h <= viewport_h + 1.0,
+            "{label}: warning made the tab scroll"
+        );
+    }
+}
+
+/// Panel bottom dead space stays within ~4pt on every tab at
+/// the fixed frame, and the Advanced dividers align.
+#[test]
+fn panel_bottom_dead_space_bounded() {
+    for (label, tab) in [
+        ("clicker", Tab::Clicker),
+        ("advanced", Tab::Advanced),
+        ("settings", Tab::Settings),
+    ] {
+        let app = settled(960.0, 660.0, |a| a.tab = tab, 4);
+        for (side, (y0, y1, inner_h)) in app.panel_spans.iter().enumerate() {
+            let dead = y0 + inner_h - y1;
+            assert!(
+                (-1.0..=4.0).contains(&dead),
+                "{label} panel {side}: dead space {dead:.1}pt"
+            );
+        }
+        if tab == Tab::Advanced {
+            assert_eq!(app.divider_ys.len(), 2);
+            assert!(
+                (app.divider_ys[0] - app.divider_ys[1]).abs() <= 1.0,
+                "advanced dividers misaligned: {:?}",
+                app.divider_ys
+            );
+        }
+    }
+}
+
+/// Route Move up / Remove hit rects stay inside the content
+/// edges and never overlap.
+#[test]
+fn route_button_rects_inside_and_non_overlapping() {
+    let app = settled(
+        960.0,
+        660.0,
+        |a| {
+            let mut p = lock_write(&a.shared.profile);
+            p.position.mode = PositionMode::Points;
+            p.position.points = vec![
+                Point { x: 100, y: 200 },
+                Point { x: 640, y: 360 },
+                Point { x: 1200, y: 90 },
+            ];
+        },
+        6,
+    );
+    let where_rect = app.section_rects[1].expect("where section");
+    assert_eq!(app.route_button_rects.len(), 3);
+    for (i, (move_up, remove)) in app.route_button_rects.iter().enumerate() {
+        assert!(
+            remove.right() <= where_rect.right() + 0.5,
+            "row {i}: Remove past content edge {remove:?} vs {where_rect:?}"
+        );
+        assert!(
+            remove.left() >= where_rect.left() - 0.5,
+            "row {i}: Remove past left edge"
+        );
+        if let Some(move_up) = move_up {
+            assert!(
+                move_up.right() <= remove.left() + 0.5,
+                "row {i}: Move up overlaps Remove {move_up:?} {remove:?}"
+            );
+            assert!(move_up.left() >= where_rect.left() - 0.5);
+        }
+    }
+}
+
 /// Proof renders for the 0.3.0 UI-fix round (KLICK_PROOF=1):
 /// every width/state the audit flagged, at real window sizes.
 fn proof_shots() {
@@ -605,12 +919,12 @@ fn proof_shots() {
         shot(&format!("proof_clicker_{w:.0}x660"), w, 660.0, |_| {});
         shot(&format!("proof_route3_{w:.0}x660"), w, 660.0, route3);
     }
-    // Tall / wide: no phantom scrollbar, no dead air at the
-    // panel bottoms (the user's maximized-window screenshot).
+    // Work-area clamps: the only smaller fixed sizes possible.
     for (name, w, h) in [
-        ("960x900", 960.0, 900.0),
-        ("1280x800", 1280.0, 800.0),
-        ("960x1200", 960.0, 1200.0),
+        ("820x540", 820.0, 540.0),
+        ("700x500", 700.0, 500.0),
+        ("960x540", 960.0, 540.0),
+        ("700x660", 700.0, 660.0),
     ] {
         shot(&format!("proof_clicker_{name}"), w, h, |_| {});
         shot(&format!("proof_advanced_{name}"), w, h, |a| {
@@ -620,17 +934,10 @@ fn proof_shots() {
             a.tab = Tab::Settings
         });
     }
-    shot("proof_clicker_light_960x900", 960.0, 900.0, |a| {
+    shot("proof_clicker_light_700x500", 700.0, 500.0, |a| {
         lock_write(&a.shared.config).app.dark_theme = false;
     });
-    shot("proof_route3_960x900", 960.0, 900.0, route3);
-    shot("proof_clicker_700x1100", 700.0, 1100.0, |_| {});
-    shot("proof_advanced_700x1100", 700.0, 1100.0, |a| {
-        a.tab = Tab::Advanced
-    });
-    shot("proof_settings_700x1100", 700.0, 1100.0, |a| {
-        a.tab = Tab::Settings
-    });
+    shot("proof_route3_700x500", 700.0, 500.0, route3);
     // Sparkline states: few samples and a full history must both
     // fill the chart width.
     shot("proof_spark_few_960x660", 960.0, 660.0, |a| {
@@ -642,8 +949,9 @@ fn proof_shots() {
             .collect();
     });
     if std::env::var_os("KLICK_MATRIX").is_some() {
-        for w in [380.0, 440.0, 700.0, 880.0, 960.0, 1280.0] {
-            for h in [480.0, 660.0, 900.0, 1200.0] {
+        // Only reachable sizes: exact fixed frame and clamps.
+        for w in [380.0, 440.0, 700.0, 820.0, 960.0] {
+            for h in [480.0, 540.0, 660.0] {
                 shot(&format!("matrix_clicker_{w:.0}x{h:.0}"), w, h, |_| {});
                 shot(&format!("matrix_advanced_{w:.0}x{h:.0}"), w, h, |a| {
                     a.tab = Tab::Advanced
@@ -652,15 +960,6 @@ fn proof_shots() {
                     a.tab = Tab::Settings
                 });
             }
-        }
-        for (w, h) in [(960.0, 900.0), (440.0, 900.0), (1280.0, 1200.0)] {
-            shot(&format!("matrix_clicker_light_{w:.0}x{h:.0}"), w, h, |a| {
-                lock_write(&a.shared.config).app.dark_theme = false;
-            });
-            shot(&format!("matrix_advanced_light_{w:.0}x{h:.0}"), w, h, |a| {
-                a.tab = Tab::Advanced;
-                lock_write(&a.shared.config).app.dark_theme = false;
-            });
         }
     }
     shot("proof_clicker_440x660", 440.0, 660.0, |_| {});
@@ -758,40 +1057,84 @@ fn proof_shots() {
         a.shared
             .set_startup_warning("Start with Windows could not be read.".to_string());
     });
-    // Tall variants: rows that sit below the fold at 380x480.
-    shot("proof_route3_380x1800_tall", 380.0, 1800.0, route3);
-    shot("proof_area_380x1800_tall", 380.0, 1800.0, |a| {
-        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
-    });
-    shot("proof_spot_380x1800_tall", 380.0, 1800.0, |a| {
+    // Batch B states: Where modes, warning overlay, banners.
+    shot("proof_spot_960x660", 960.0, 660.0, |a| {
         let mut p = lock_write(&a.shared.profile);
         p.position.mode = PositionMode::Fixed;
         p.position.fixed = Some(Point { x: 640, y: 360 });
     });
-    shot("proof_limits_380x1800_tall", 380.0, 1800.0, |a| {
+    shot("proof_spot_none_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.profile).position.mode = PositionMode::Fixed;
+    });
+    shot("proof_area_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
+    });
+    shot("proof_route0_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.profile).position.mode = PositionMode::Points;
+    });
+    shot("proof_route24_960x660", 960.0, 660.0, |a| {
         let mut p = lock_write(&a.shared.profile);
-        p.repeat.limit_clicks = true;
-        p.repeat.limit_time = true;
-        p.repeat.count = 10_000_000;
+        p.position.mode = PositionMode::Points;
+        p.position.points = (0..24)
+            .map(|i| Point {
+                x: 100 + i * 40,
+                y: 200 + i * 20,
+            })
+            .collect();
     });
-    shot("proof_advanced_380x1400_tall", 380.0, 1400.0, |a| {
-        a.tab = Tab::Advanced
+    shot("proof_key_target_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.profile).click.target = PressTarget::Key { key: 0x41 };
     });
-    shot("proof_settings_armed_380x1600_tall", 380.0, 1600.0, |a| {
+    shot("proof_admin_warning_960x660", 960.0, 660.0, |a| {
+        a.shared.admin_blocked.store(true, Ordering::SeqCst);
+    });
+    shot("proof_admin_warning_light_960x660", 960.0, 660.0, |a| {
+        lock_write(&a.shared.config).app.dark_theme = false;
+        a.shared.admin_blocked.store(true, Ordering::SeqCst);
+    });
+    shot("proof_run_warning_960x660", 960.0, 660.0, |a| {
+        a.shared.send_failures.store(3, Ordering::SeqCst);
+    });
+    shot("proof_capture_trigger_960x660", 960.0, 660.0, |a| {
+        a.capture = Some((Instant::now(), true));
+    });
+    shot("proof_capture_key_960x660", 960.0, 660.0, |a| {
+        a.capture = Some((Instant::now(), false));
+    });
+    shot("proof_countdown_960x660", 960.0, 660.0, |a| {
+        a.pick = Some((Pick::Fixed, Instant::now() + Duration::from_secs(3)));
+    });
+    shot("proof_footer_warnings_960x660", 960.0, 660.0, |a| {
+        a.shared
+            .set_startup_warning("The tray icon could not be created.".to_string());
+        *lock_write(&a.shared.hotkey_conflict) =
+            Some("Emergency stop key is taken by another app".to_string());
+        a.save_error = Some("Settings could not be saved.".to_string());
+    });
+    shot("proof_footer_warnings_380x480", 380.0, 480.0, |a| {
+        a.shared
+            .set_startup_warning("The tray icon could not be created.".to_string());
+        *lock_write(&a.shared.hotkey_conflict) =
+            Some("Emergency stop key is taken by another app".to_string());
+        a.save_error = Some("Settings could not be saved.".to_string());
+    });
+    shot("proof_toast_long_380x480", 380.0, 480.0, |a| {
+        a.toast = Some((
+            "F12 can't be the click target — Ctrl + Shift + F12 is the emergency stop. Press another key."
+                .to_string(),
+            Instant::now(),
+        ));
+    });
+    shot("proof_settings_light_960x660", 960.0, 660.0, |a| {
         a.tab = Tab::Settings;
-        a.reset_armed = Some(Instant::now());
+        lock_write(&a.shared.config).app.dark_theme = false;
     });
-    shot("proof_extreme_380x900_tall", 380.0, 900.0, |a| {
-        lock_mutex(&a.shared.stats).last_run = Some(crate::stats::RunSummary {
-            clicks: 10_000_000,
-            seconds: 3725.0,
-            avg_cps: 1000.0,
-            mean_interval_ms: 1.0,
-            spread_ms: 0.1,
-            timing_n: 999,
-            target_interval_ms: 1.0,
-            jitter_on: false,
-        });
+    shot("proof_clicker_320x480", 320.0, 480.0, |_| {});
+    shot("proof_settings_320x480", 320.0, 480.0, |a| {
+        a.tab = Tab::Settings;
+    });
+    shot("proof_advanced_320x480", 320.0, 480.0, |a| {
+        a.tab = Tab::Advanced;
     });
     shot_tabs("proof_focus_tab1_960x660", 960.0, 660.0, |_| {}, 1);
     shot_tabs("proof_focus_tab8_960x660", 960.0, 660.0, |_| {}, 8);
@@ -831,11 +1174,11 @@ fn snapshots() {
                 s.record_click();
             }
         });
-        shot("clicker_narrow", 440.0, 720.0, |_| {});
-        shot("clicker_min", 380.0, 700.0, |_| {});
+        shot("clicker_narrow", 440.0, 660.0, |_| {});
+        shot("clicker_min", 380.0, 660.0, |_| {});
         return;
     }
-    let (w, h) = (DEFAULT_W, 1500.0);
+    let (w, h) = (DEFAULT_W, DEFAULT_H);
     shot("clicker_dark", w, h, |_| {});
     shot("clicker_preview", DEFAULT_W, DEFAULT_H, |_| {});
     shot("clicker_light", w, h, |a| {
@@ -868,10 +1211,10 @@ fn snapshots() {
             s.record_click();
         }
     });
-    shot("advanced", w, 900.0, |a| a.tab = Tab::Advanced);
-    shot("settings", w, 1300.0, |a| a.tab = Tab::Settings);
-    shot("capture", w, 400.0, |a| {
+    shot("advanced", w, h, |a| a.tab = Tab::Advanced);
+    shot("settings", w, h, |a| a.tab = Tab::Settings);
+    shot("capture", w, h, |a| {
         a.capture = Some((Instant::now(), true))
     });
-    shot("narrow", 380.0, 700.0, |_| {});
+    shot("narrow", 380.0, 660.0, |_| {});
 }
