@@ -25,13 +25,13 @@
 
 ## Screenshots
 
-![Clicker tab, dark theme](screenshots/clicker_dark.png?v=031)
+![Clicker tab, dark theme](screenshots/clicker_dark.png?v=032)
 *Clicker — set the speed, pick the button, press START*
 
-![Advanced tab](screenshots/advanced.png?v=031)
+![Advanced tab](screenshots/advanced.png?v=032)
 *Advanced — rhythm, timing, breaks and pointer*
 
-![Settings tab](screenshots/settings.png?v=031)
+![Settings tab](screenshots/settings.png?v=032)
 *Settings — theme, tray, startup and input check*
 
 ## Download

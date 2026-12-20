@@ -70,8 +70,10 @@ pub struct Stats {
     pub run_started: Option<Instant>,
     /// Run duration frozen at Stop.
     pub run_elapsed: Duration,
-    /// Timestamps of recent click cycles, for the live CPS readout.
-    pub times: VecDeque<Instant>,
+    /// Recent click cycles (start, presses actually delivered),
+    /// for the live CPS readout. Delivered, not assumed: a
+    /// double cycle cut short by a limit delivers one press.
+    pub times: VecDeque<(Instant, u32)>,
     /// Clicks per cycle (1 single, 2 double) of the current run.
     pub per_cycle: u32,
     /// Start of the previous cycle, for the interval statistics.
@@ -81,6 +83,10 @@ pub struct Stats {
     /// and the time after the last click don't dilute it).
     first_cycle: Option<Instant>,
     cycles: u64,
+    /// Presses delivered across all recorded cycles, and in the
+    /// most recent one (for the run average rate).
+    cycle_presses: u64,
+    last_delivered: u32,
     /// Interval statistics of the current / last run.
     pub timing: Timing,
     /// Summary of the most recent completed run.
@@ -98,17 +104,17 @@ impl Stats {
     }
 
     fn cps_at(&self, now: Instant) -> f64 {
-        let recent: Vec<&Instant> = self
+        let recent: Vec<&(Instant, u32)> = self
             .times
             .iter()
-            .filter(|t| now.duration_since(**t).as_secs_f64() <= 1.0)
+            .filter(|(t, _)| now.duration_since(*t).as_secs_f64() <= 1.0)
             .collect();
         let per = self.per_cycle.max(1) as f64;
         match recent.len() {
             0 => {
                 // Slow rates (< 1 CPS): fall back to the last full gap,
                 // as long as the next click is not overdue.
-                if let (Some(m), Some(last)) = (self.timing.mean(), self.times.back()) {
+                if let (Some(m), Some((last, _))) = (self.timing.mean(), self.times.back()) {
                     if now.duration_since(*last).as_secs_f64() * 1000.0 <= m * 1.5 {
                         return per * 1000.0 / m;
                     }
@@ -117,9 +123,12 @@ impl Stats {
             }
             1 => self.timing.mean().map(|m| per * 1000.0 / m).unwrap_or(0.0),
             n => {
-                let span = recent[n - 1].duration_since(*recent[0]).as_secs_f64();
+                let span = recent[n - 1].0.duration_since(recent[0].0).as_secs_f64();
                 if span > 0.0 {
-                    per * (n - 1) as f64 / span
+                    // Presses delivered between the first and
+                    // last cycle starts in the window.
+                    let presses: u32 = recent[..n - 1].iter().map(|(_, d)| *d).sum();
+                    presses as f64 / span
                 } else {
                     0.0
                 }
@@ -140,7 +149,7 @@ impl Stats {
         {
             let span = last.duration_since(first).as_secs_f64();
             if span > 0.0 {
-                return self.per_cycle.max(1) as f64 * (self.cycles - 1) as f64 / span;
+                return (self.cycle_presses - self.last_delivered as u64) as f64 / span;
             }
         }
         let secs = self.elapsed().as_secs_f64();
@@ -172,8 +181,10 @@ impl Stats {
         self.last_cycle = Some(at);
         self.first_cycle.get_or_insert(at);
         self.cycles += 1;
-        self.times.push_back(at);
-        while let Some(front) = self.times.front() {
+        self.cycle_presses += per_cycle.max(1) as u64;
+        self.last_delivered = per_cycle.max(1);
+        self.times.push_back((at, per_cycle.max(1)));
+        while let Some((front, _)) = self.times.front() {
             if at.duration_since(*front).as_secs_f64() > 2.0 {
                 self.times.pop_front();
             } else {
@@ -194,6 +205,8 @@ impl Stats {
         self.last_cycle = None;
         self.first_cycle = None;
         self.cycles = 0;
+        self.cycle_presses = 0;
+        self.last_delivered = 0;
         self.timing = Timing::default();
         self.per_cycle = 1;
     }

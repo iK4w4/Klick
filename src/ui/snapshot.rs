@@ -259,6 +259,286 @@ fn pad_top(app: &mut App, ctx: &egui::Context, t0: f64) -> f32 {
     app.pad_rect.expect("test pad drawn").top()
 }
 
+/// One resize step's settled scroll geometry.
+struct SeqStep {
+    w: f32,
+    h: f32,
+    content_h: f32,
+    viewport_h: f32,
+    offset: f32,
+    pad_top: Option<f32>,
+    pad_bottom: Option<f32>,
+}
+
+/// Drive ONE app instance through a window-size sequence (the
+/// user's small -> big drag), settling several frames per size,
+/// optionally wheel-scrolling at a step. Returns each step's
+/// settled scroll geometry; with `save`, also writes a PPM of
+/// the last frame of every step.
+fn resize_seq(
+    name: &str,
+    setup: impl Fn(&mut App),
+    steps: &[(f32, f32, bool, usize)],
+    save: bool,
+) -> Vec<SeqStep> {
+    let ctx = egui::Context::default();
+    let shared = Arc::new(SharedState::new(ConfigFile::default()));
+    let mut app = App::with_ctx(&ctx, shared);
+    setup(&mut app);
+    let dark = lock_read(&app.shared.config).app.dark_theme;
+    theme::apply(&ctx, dark);
+    app.last_theme_dark = dark;
+    let mut texes: HashMap<TextureId, Tex> = HashMap::new();
+    let mut time = 0.0f64;
+    let mut out_steps = Vec::new();
+    for (i, &(w, h, scroll, frames)) in steps.iter().enumerate() {
+        let mut last = None;
+        for frame in 0..frames {
+            time += 0.05;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h))),
+                time: Some(time),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(PPP);
+            if scroll && frame == 4 {
+                raw.events
+                    .push(egui::Event::PointerMoved(egui::pos2(w / 2.0, h / 2.0)));
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -6.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| app.draw(ui));
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas.iter() {
+                    let egui::ImageData::Color(img) = &delta.image;
+                    let [iw, ih] = img.resolution();
+                    match delta.pos {
+                        None => {
+                            texes.insert(
+                                *id,
+                                Tex {
+                                    w: iw,
+                                    h: ih,
+                                    px: img.pixels().to_vec(),
+                                },
+                            );
+                        }
+                        Some([ox, oy]) => {
+                            let Some(t) = texes.get_mut(id) else {
+                                continue;
+                            };
+                            for yy in 0..ih {
+                                for xx in 0..iw {
+                                    t.px[(oy + yy) * t.w + ox + xx] = img.pixels()[yy * iw + xx];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            last = Some(ctx.tessellate(out.shapes, out.pixels_per_point));
+        }
+        if save {
+            let mut canvas = Canvas::new((w * PPP) as usize, (h * PPP) as usize);
+            raster(&mut canvas, &last.unwrap(), &texes);
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/snapshots");
+            std::fs::create_dir_all(&dir).unwrap();
+            canvas.save_ppm(&dir.join(format!("{name}_step{i}_{w:.0}x{h:.0}.ppm")));
+        }
+        let (content_h, viewport_h, offset) = app.last_scroll;
+        out_steps.push(SeqStep {
+            w,
+            h,
+            content_h,
+            viewport_h,
+            offset,
+            pad_top: app.pad_rect.map(|r| r.top()),
+            pad_bottom: app.pad_rect.map(|r| r.bottom()),
+        });
+    }
+    out_steps
+}
+
+/// The 0.3.0 resize bug: stretch small, then big, and the
+/// scrollbar stayed forever — content height fed on the
+/// available height, so no window was ever big enough. After
+/// any resize sequence a fitting tab must fit exactly: content
+/// no taller than the viewport, offset back at zero.
+#[test]
+fn resize_small_then_huge_removes_scrollbar() {
+    let save = std::env::var_os("KLICK_PROOF").is_some();
+    for (tab_name, tab) in [
+        ("clicker", Tab::Clicker),
+        ("advanced", Tab::Advanced),
+        ("settings", Tab::Settings),
+    ] {
+        // Drag sequences, one frame per intermediate size, the
+        // way a real window drag feeds the layout.
+        let mut seq: Vec<(f32, f32, bool, usize)> =
+            vec![(960.0, 660.0, false, 10), (440.0, 480.0, true, 10)];
+        let drag =
+            |seq: &mut Vec<(f32, f32, bool, usize)>, from: (f32, f32), to: (f32, f32), n: usize| {
+                for k in 1..=n {
+                    let t = k as f32 / n as f32;
+                    seq.push((
+                        from.0 + (to.0 - from.0) * t,
+                        from.1 + (to.1 - from.1) * t,
+                        false,
+                        1,
+                    ));
+                }
+                seq.push((to.0, to.1, false, 12));
+            };
+        drag(&mut seq, (440.0, 480.0), (960.0, 1000.0), 28);
+        drag(&mut seq, (960.0, 1000.0), (1600.0, 1200.0), 20);
+        drag(&mut seq, (1600.0, 1200.0), (960.0, 660.0), 24);
+        seq.push((380.0, 480.0, true, 10));
+        drag(&mut seq, (380.0, 480.0), (1280.0, 900.0), 28);
+        let steps = resize_seq(&format!("resize_{tab_name}"), |a| a.tab = tab, &seq, save);
+        for s in &steps {
+            eprintln!(
+                "{tab_name} {:.0}x{:.0}: content {:.1} viewport {:.1} offset {:.1} pad {:?}..{:?}",
+                s.w, s.h, s.content_h, s.viewport_h, s.offset, s.pad_top, s.pad_bottom
+            );
+        }
+        // Every big/default step must fit with no offset: the
+        // bar is gone and the top of the tab is back.
+        for (i, s) in steps.iter().enumerate() {
+            // Settled steps at fitting sizes (the drag frames
+            // between them may transiently overflow).
+            if seq[i].3 >= 10 && s.h >= 660.0 {
+                assert!(
+                    s.content_h <= s.viewport_h + 1.0,
+                    "{tab_name} step {i} {:.0}x{:.0}: content {:.1} > viewport {:.1} (stuck scrollbar)",
+                    s.w,
+                    s.h,
+                    s.content_h,
+                    s.viewport_h
+                );
+                assert!(
+                    s.offset.abs() <= 0.5,
+                    "{tab_name} step {i}: stale scroll offset {:.1}",
+                    s.offset
+                );
+            }
+        }
+    }
+}
+
+/// More resize directions and states: tall -> wide,
+/// maximize -> restore, light theme, route points (genuine
+/// overflow at default, must fit when huge), running.
+#[test]
+fn resize_sequences_all_directions() {
+    let save = std::env::var_os("KLICK_PROOF").is_some();
+    let drag =
+        |seq: &mut Vec<(f32, f32, bool, usize)>, from: (f32, f32), to: (f32, f32), n: usize| {
+            for k in 1..=n {
+                let t = k as f32 / n as f32;
+                seq.push((
+                    from.0 + (to.0 - from.0) * t,
+                    from.1 + (to.1 - from.1) * t,
+                    false,
+                    1,
+                ));
+            }
+            seq.push((to.0, to.1, false, 12));
+        };
+    let check = |label: &str, steps: &[SeqStep], seq: &[(f32, f32, bool, usize)]| {
+        for (i, s) in steps.iter().enumerate() {
+            eprintln!(
+                "{label} {:.0}x{:.0}: content {:.1} viewport {:.1} offset {:.1}",
+                s.w, s.h, s.content_h, s.viewport_h, s.offset
+            );
+            // Two-column sizes must fit; a narrow stack taller
+            // than the window scrolls genuinely.
+            if seq[i].3 >= 10 && s.w >= 900.0 && s.h >= 660.0 {
+                assert!(
+                    s.content_h <= s.viewport_h + 1.0,
+                    "{label} step {i} {:.0}x{:.0}: content {:.1} > viewport {:.1}",
+                    s.w,
+                    s.h,
+                    s.content_h,
+                    s.viewport_h
+                );
+                assert!(
+                    s.offset.abs() <= 0.5,
+                    "{label} step {i}: stale offset {:.1}",
+                    s.offset
+                );
+            }
+        }
+    };
+
+    // Tall narrow -> wide short -> default, light theme.
+    let mut seq = vec![(700.0, 1200.0, false, 10)];
+    drag(&mut seq, (700.0, 1200.0), (1600.0, 700.0), 24);
+    drag(&mut seq, (1600.0, 700.0), (960.0, 660.0), 16);
+    let steps = resize_seq(
+        "resize_light_tallwide",
+        |a| lock_write(&a.shared.config).app.dark_theme = false,
+        &seq,
+        save,
+    );
+    check("light-tall-wide", &steps, &seq);
+
+    // Maximize -> restore, Advanced.
+    let mut seq = vec![(960.0, 660.0, false, 10)];
+    drag(&mut seq, (960.0, 660.0), (1920.0, 1080.0), 20);
+    drag(&mut seq, (1920.0, 1080.0), (960.0, 660.0), 20);
+    let steps = resize_seq("resize_max_restore", |a| a.tab = Tab::Advanced, &seq, save);
+    check("max-restore", &steps, &seq);
+
+    // Route points: small + scroll -> huge must fit, offset 0.
+    let mut seq = vec![(440.0, 480.0, true, 10)];
+    drag(&mut seq, (440.0, 480.0), (1600.0, 1200.0), 28);
+    let steps = resize_seq(
+        "resize_route",
+        |a| {
+            let mut p = lock_write(&a.shared.profile);
+            p.position.mode = PositionMode::Points;
+            p.position.points = vec![
+                Point { x: 100, y: 200 },
+                Point { x: 640, y: 360 },
+                Point { x: 1200, y: 90 },
+            ];
+        },
+        &seq,
+        save,
+    );
+    let last = steps.last().unwrap();
+    assert!(
+        last.content_h <= last.viewport_h + 1.0 && last.offset.abs() <= 0.5,
+        "route huge: content {:.1} viewport {:.1} offset {:.1}",
+        last.content_h,
+        last.viewport_h,
+        last.offset
+    );
+
+    // Running state through small -> huge -> default.
+    let mut seq = vec![(960.0, 660.0, false, 10), (440.0, 480.0, true, 10)];
+    drag(&mut seq, (440.0, 480.0), (1400.0, 1100.0), 24);
+    drag(&mut seq, (1400.0, 1100.0), (960.0, 660.0), 20);
+    let steps = resize_seq(
+        "resize_running",
+        |a| {
+            a.shared.start();
+        },
+        &seq,
+        save,
+    );
+    check("running", &steps, &seq);
+}
+
 /// Starting a run must not move the test pad.
 #[test]
 fn test_pad_does_not_move_when_a_run_starts() {

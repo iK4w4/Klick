@@ -295,6 +295,25 @@ pub fn set_pad_rect(rect: egui::Rect) {
     PAD_RECT[3].store(rect.bottom() as i32, Relaxed);
 }
 
+/// Forget the pad rect (other tab showing, window hidden): a
+/// stale rect must not let a Left Hold press start over the
+/// app's own controls where the pad used to be.
+pub fn clear_pad_rect() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for slot in &PAD_RECT {
+        slot.store(0, Relaxed);
+    }
+}
+
+/// Ctrl+Shift held right now, from the hook-maintained key
+/// latches (global, so this works while Klick is unfocused,
+/// unlike egui's modifier state).
+pub fn emergency_modifiers_held() -> bool {
+    let ctrl = [0x11, 0xA2, 0xA3].iter().any(|&k| is_held_key(k));
+    let shift = [0x10, 0xA0, 0xA1].iter().any(|&k| is_held_key(k));
+    ctrl && shift
+}
+
 pub fn point_in_pad(pt: Option<(i32, i32)>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((x, y)) = pt else { return false };
@@ -748,6 +767,9 @@ impl PressOutcome {
 pub fn note_press(outcome: PressOutcome) {
     LAST_PRESS_MS.store(monotonic_ms().max(1), std::sync::atomic::Ordering::Relaxed);
     LAST_PRESS_OUTCOME.store(outcome as u8, std::sync::atomic::Ordering::Relaxed);
+    // The Input check card exists to show ignored presses;
+    // wake the UI so the first one appears without input.
+    crate::state::wake_ui();
     if !matches!(
         outcome,
         PressOutcome::Started
@@ -755,7 +777,18 @@ pub fn note_press(outcome: PressOutcome) {
             | PressOutcome::AlreadyRunning
             | PressOutcome::NoChange
     ) {
-        crate::diag::log(&format!("Klick: hotkey press {}", outcome.describe()));
+        // Rate-limit: with Left click as trigger every ordinary
+        // click on Klick's own UI lands here, and per-keystroke
+        // logging drowned the log's diagnostic value.
+        use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+        static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+        static LAST_LOG_OUTCOME: AtomicU8 = AtomicU8::new(0);
+        let now = monotonic_ms();
+        let changed = LAST_LOG_OUTCOME.swap(outcome as u8, Relaxed) != outcome as u8;
+        if changed || now.saturating_sub(LAST_LOG_MS.load(Relaxed)) >= 5_000 {
+            LAST_LOG_MS.store(now, Relaxed);
+            crate::diag::log(&format!("Klick: hotkey press {}", outcome.describe()));
+        }
     }
 }
 
@@ -1072,6 +1105,40 @@ mod imp {
 
     type TriggerMsg = (crate::config::PressTarget, bool, Option<(i32, i32)>);
 
+    static TRIGGER_QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<TriggerMsg>> =
+        std::sync::OnceLock::new();
+
+    /// Start the trigger worker now, at startup — lazily inside
+    /// the first hook callback it spawned a thread (and could
+    /// log/wake) on the low-level hook thread.
+    fn init_trigger_queue() {
+        let _ = trigger_queue();
+    }
+
+    fn trigger_queue() -> &'static std::sync::mpsc::Sender<TriggerMsg> {
+        TRIGGER_QUEUE.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<TriggerMsg>();
+            if std::thread::Builder::new()
+                .name("klick-trigger".to_string())
+                .spawn(move || {
+                    while let Ok((pressed, swallowed, pt)) = rx.recv() {
+                        on_trigger_press(pressed, swallowed, pt, false);
+                    }
+                })
+                .is_err()
+            {
+                crate::diag::log("Klick: failed to spawn the trigger worker thread");
+                if let Some(shared) = HOOK_SHARED.get() {
+                    shared.set_startup_warning(
+                        "The hotkey worker could not start — the trigger may not respond. Restart Klick."
+                            .to_string(),
+                    );
+                }
+            }
+            tx
+        })
+    }
+
     fn queue_trigger_press(pressed: crate::config::PressTarget, pt: Option<(i32, i32)>) {
         // The capture state is stamped HERE, at press time:
         // sampling it when the worker PROCESSES the press would
@@ -1083,32 +1150,7 @@ mod imp {
         // whatsoever.
         let swallowed = super::input_gate_active() || is_emergency_chord(pressed);
         note_swallowed(pressed, swallowed);
-        static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<TriggerMsg>> =
-            std::sync::OnceLock::new();
-        let tx = QUEUE.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<TriggerMsg>();
-            if std::thread::Builder::new()
-                .name("klick-trigger".to_string())
-                .spawn(move || {
-                    while let Ok((pressed, swallowed, pt)) = rx.recv() {
-                        on_trigger_press(pressed, swallowed, pt, false);
-                    }
-                })
-                .is_err()
-            {
-                // A failed spawn leaves a dead trigger: log it
-                // AND surface it — a hotkey that silently does
-                // nothing is undebuggable for the user.
-                crate::diag::log("Klick: failed to spawn the trigger worker thread");
-                if let Some(shared) = HOOK_SHARED.get() {
-                    shared.set_startup_warning(
-                        "The hotkey worker could not start — the trigger may not respond. Restart Klick."
-                            .to_string(),
-                    );
-                }
-            }
-            tx
-        });
+        let tx = trigger_queue();
         if tx.send((pressed, swallowed, pt)).is_err() {
             // The worker is gone (its receiver dropped).
             // Deciding INLINE here would run on the low-level
@@ -1858,19 +1900,15 @@ mod imp {
         }
         let mut current: Option<(crate::config::PressTarget, crate::config::PressTarget)> = None;
         let mut tracker = super::TriggerTracker::default();
-        let mut tick = 0u32;
-        let mut cached = {
-            let p = crate::state::lock_read(&shared.profile);
-            (p.click.trigger, p.click.target)
-        };
         loop {
             // SAFETY: Win32 FFI call; no arguments.
             unsafe { Sleep(2) };
-            tick = tick.wrapping_add(1);
-            if tick.is_multiple_of(25) {
+            // Re-read every tick: caching for 25 ticks (~50 ms)
+            // lost a quick test-tap of a just-captured hotkey.
+            let cached = {
                 let p = crate::state::lock_read(&shared.profile);
-                cached = (p.click.trigger, p.click.target);
-            }
+                (p.click.trigger, p.click.target)
+            };
             let (trigger, target) = cached;
             let vk = match trigger {
                 crate::config::PressTarget::Mouse(b) => physical_vk(b),
@@ -1925,6 +1963,7 @@ mod imp {
         // the keyboard hook can fire on the very first press after
         // installation, and on_trigger_press must already see it.
         let _ = HOOK_SHARED.set(shared.clone());
+        init_trigger_queue();
         set_click_target(&crate::state::lock_read(&shared.profile).click.target);
         // A failed spawn must not kill the app before its window
         // exists: log it, surface it in the UI, and run with

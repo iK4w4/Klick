@@ -713,8 +713,9 @@ mod imp {
                             stop_for_abort(&shared, profile, &corner, &move_watch, generation);
                             break;
                         }
-                        if wait_deadline < next_deadline {
-                            // The time limit ran out before this click was due.
+                        if duration_deadline.is_some_and(|cap| cap <= next_deadline) {
+                            // The time limit ran out before (or
+                            // exactly when) this click was due.
                             shared.stop(Some("Time limit reached"));
                             break;
                         }
@@ -795,6 +796,7 @@ mod imp {
 
                         let mut run_clicks = run_clicks;
                         let mut delivered = 0u32;
+                        let mut first_down_at = None;
                         for i in 0..presses {
                             if !shared.is_running() || superseded(&shared, generation) {
                                 break;
@@ -821,9 +823,10 @@ mod imp {
                                     );
                                     break;
                                 }
-                                if gap < gap_target {
+                                if duration_deadline.is_some_and(|d| d <= gap_target) {
                                     // The time limit ran out during
-                                    // the gap: no second press.
+                                    // (or exactly at the end of) the
+                                    // gap: no second press.
                                     shared.stop(Some("Time limit reached"));
                                     break;
                                 }
@@ -847,14 +850,26 @@ mod imp {
                                 // stop -> restart belongs to the
                                 // old run; do not count it into
                                 // the new run's fresh stats.
+                                if first_down_at.is_none() {
+                                    first_down_at = Some(down_at);
+                                }
                                 if !superseded(&shared, generation) {
                                     let mut st = crate::state::lock_mutex(&shared.stats);
-                                    if i == 0 {
-                                        st.record_cycle(down_at, presses, contiguous);
-                                    }
                                     run_clicks = st.record_click();
                                 }
                                 delivered += 1;
+                            }
+                        }
+
+                        // Record the cycle with the presses that
+                        // actually landed: assuming `presses`
+                        // overcounted a double cycle cut short
+                        // by a limit, and a failed first press
+                        // lost the cycle entirely.
+                        if delivered > 0 && !superseded(&shared, generation) {
+                            if let Some(down_at) = first_down_at {
+                                crate::state::lock_mutex(&shared.stats)
+                                    .record_cycle(down_at, delivered, contiguous);
                             }
                         }
 
@@ -870,7 +885,10 @@ mod imp {
                                 move_watch.set_parked(get_cursor_pos().or(Some((x, y))));
                             }
                         }
-                        if first_click_at.is_none() {
+                        if first_click_at.is_none() && delivered > 0 {
+                            // Warm-up clock starts on the first
+                            // click that actually landed, not the
+                            // first attempt input blocking ate.
                             first_click_at = Some(Instant::now());
                         }
 

@@ -67,6 +67,21 @@ fn enabled_ui<R>(ui: &mut Ui, enabled: bool, add: impl FnOnce(&mut Ui) -> R) -> 
     }
 }
 
+/// A widget rect in physical screen pixels. egui rects and the
+/// viewport inner rect are in points; the hook point and
+/// `cursor_pos()` are physical pixels, so at any scaling other
+/// than 100% the two must be converted or the pad/Cancel
+/// hit-tests land in the wrong place.
+fn screen_rect_px(ctx: &egui::Context, rect: egui::Rect) -> egui::Rect {
+    let origin = ctx
+        .input(|i| i.viewport().inner_rect)
+        .map(|r| r.min)
+        .unwrap_or(egui::Pos2::ZERO);
+    let ppp = ctx.pixels_per_point();
+    let r = rect.translate(origin.to_vec2());
+    egui::Rect::from_min_max(r.min * ppp, r.max * ppp)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Clicker,
@@ -80,6 +95,46 @@ impl Tab {
         (Tab::Advanced, "Advanced"),
         (Tab::Settings, "Settings"),
     ];
+}
+
+/// How soon the next frame must happen for time-based text on
+/// screen to stay honest without mouse movement, or `None` when
+/// nothing visible ages (the window then sleeps event-driven).
+///
+/// One central rule, armed from both `logic()` and `draw()`:
+/// egui only repaints on input or a scheduled wake, so every
+/// age/elapsed/countdown/expiry readout needs a timer behind
+/// it. The Input check age is shown to a tenth of a second, so
+/// it ticks at 100 ms like the running stats — the old 1 s
+/// timer left it visibly frozen between mouse moves. Capture
+/// and pick polling keep their faster 16 ms cadence.
+#[derive(Debug, Clone, Copy, Default)]
+struct LiveText {
+    window_visible: bool,
+    running: bool,
+    busy: bool,
+    toast_active: bool,
+    reset_armed: bool,
+    settings_tab: bool,
+    last_press_seen: bool,
+    trigger_held: bool,
+}
+
+fn live_repaint_interval(live: LiveText) -> Option<Duration> {
+    if !live.window_visible {
+        return None;
+    }
+    if live.busy {
+        return Some(Duration::from_millis(16));
+    }
+    if live.running
+        || live.toast_active
+        || live.reset_armed
+        || (live.settings_tab && (live.last_press_seen || live.trigger_held))
+    {
+        return Some(Duration::from_millis(100));
+    }
+    None
 }
 
 /// Which screen point a countdown pick is collecting.
@@ -114,6 +169,12 @@ struct PanelLayout {
     base_natural: f32,
     max_stretch: f32,
     est_gaps: (f32, f32),
+    /// Fraction of each panel's flex extra distributed through
+    /// row-gap stretch; the rest is explicit space the panel
+    /// closure inserts and reports back. Shares plus explicit
+    /// fractions sum to 1, so the extra height is distributed
+    /// exactly once — never amplified.
+    spacing_share: (f32, f32),
 }
 
 struct Preset {
@@ -221,25 +282,26 @@ pub struct App {
     was_running: bool,
     start_with_windows: bool,
     reset_armed: Option<Instant>,
-    scroll_reset: bool,
+    scroll_offset_override: Option<f32>,
+    /// Last frame's scroll geometry: (content height, viewport
+    /// height, clamped offset). The resize regression tests read
+    /// it to prove a fitting tab never keeps a scrollbar or a
+    /// stale offset after the window changes size.
+    last_scroll: (f32, f32, f32),
     /// Click test pad: recent click times seen inside the pad.
     pad_clicks: std::collections::VecDeque<Instant>,
     pad_total: u64,
     /// Window size last written to the settings file.
     saved_window: (f32, f32),
-    /// Last frame's measured natural content height per layout
-    /// slot (two panels x three tabs, then single-column x three).
-    /// The flex distribution subtracts it from the panel height,
-    /// so extra height is spread between sections exactly and a
-    /// tall window never ends in dead air. Estimates seed frame 1;
-    /// measurement corrects them on frame 2.
+    /// Measured natural content height per layout slot (two
+    /// panels x three tabs, then single-column x three): the
+    /// height the content takes with no flex distribution.
+    /// Flex extra is panel height minus this, computed fresh
+    /// every frame; the measurement itself subtracts the
+    /// applied distribution, so it stays true at any size.
+    /// Estimates seed frame 1; measurement corrects them on
+    /// frame 2.
     panel_natural: [f32; 9],
-    /// Flex extra per slot and the height it was computed for.
-    /// Adjusted by the drawn-height error each frame, so the
-    /// distribution converges to filling the panel exactly even
-    /// though row-gap stretch is only an estimate.
-    panel_extra: [f32; 9],
-    panel_extra_h: [f32; 9],
     window_changed_at: Option<Instant>,
 }
 
@@ -343,6 +405,17 @@ impl App {
         let github_tex = brand_tex("klick-github", crate::icon::Brand::GitHub);
 
         let tray = Tray::new(ctx);
+        #[cfg(windows)]
+        if tray.is_none() {
+            // Never silent: without a tray, close/minimize-to-tray
+            // degrade to quit/minimize while Settings still
+            // promises tray behaviour.
+            crate::diag::log("Klick: tray icon could not be created");
+            shared.set_startup_warning(
+                "The tray icon could not be created, so close and minimize will not hide Klick to the tray."
+                    .to_string(),
+            );
+        }
         // Start-minimized without a tray would strand an invisible app.
         let window_visible = !start_minimized || tray.is_none();
         if start_minimized && tray.is_none() {
@@ -389,15 +462,14 @@ impl App {
             was_running: false,
             start_with_windows: crate::startup::is_start_with_windows(),
             reset_armed: None,
-            scroll_reset: true,
+            scroll_offset_override: Some(0.0),
+            last_scroll: (0.0, 0.0, 0.0),
             pad_clicks: std::collections::VecDeque::new(),
             pad_total: 0,
             saved_window: (0.0, 0.0),
             panel_natural: [
                 511.0, 490.0, 400.0, 390.0, 470.0, 480.0, 1050.0, 820.0, 1010.0,
             ],
-            panel_extra: [0.0; 9],
-            panel_extra_h: [0.0; 9],
             window_changed_at: None,
         }
     }
@@ -467,7 +539,12 @@ impl App {
     }
 
     fn mark_dirty(&mut self) {
-        self.save_failures = 0;
+        // A fresh edit deserves one more save attempt, but
+        // resetting the failure count to zero let a persistently
+        // failing save retry (and re-log) every 500 ms forever
+        // while editing. Cap the reset so the retry budget and
+        // the final "could not be saved" message still settle.
+        self.save_failures = self.save_failures.min(4);
         self.shared.dirty.store(true, Ordering::SeqCst);
     }
 
@@ -499,6 +576,7 @@ impl App {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.pick = None;
+        crate::hotkey::set_pick_active(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -580,8 +658,12 @@ impl App {
         // The emergency chord is never a capture answer: it
         // stops runs, it does not become the trigger/target.
         // Keep listening (the chord's own latch already fired).
+        // Modifiers come from the hook latches, not egui: egui
+        // only sees keys while focused, so an unfocused chord
+        // used to answer the capture as plain F12.
         if matches!(target, Some(PressTarget::Key { key: 0x7B }))
-            && ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift)
+            && (ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift)
+                || crate::hotkey::emergency_modifiers_held())
         {
             return;
         }
@@ -777,6 +859,11 @@ impl App {
         }
         lock_mutex(&self.shared.stats).last_run = None;
         *lock_write(&self.shared.auto_stop_reason) = None;
+        // Stale run warnings must not survive a full reset.
+        self.shared.admin_blocked.store(false, Ordering::SeqCst);
+        self.shared.send_failures.store(0, Ordering::SeqCst);
+        self.save_error = None;
+        self.save_failures = 0;
         self.cps_hist.clear();
         self.cps_hist_target = 0.0;
         self.pad_clicks.clear();
@@ -811,6 +898,38 @@ impl App {
 
     fn busy(&self) -> bool {
         self.capture.is_some() || self.pick.is_some()
+    }
+
+    /// Arm the timed wake behind every time-based readout (see
+    /// `live_repaint_interval`). Called from `logic()` — which
+    /// runs on every wake, including logic-only passes — and
+    /// from `draw()`, so the timer is re-armed after every
+    /// paint and can never be lost to a pass that did not draw.
+    fn schedule_live_repaint(&self, ctx: &egui::Context) {
+        let trigger = lock_read(&self.shared.profile).click.trigger;
+        let live = LiveText {
+            window_visible: self.window_visible && !self.was_minimized,
+            running: self.shared.is_running(),
+            busy: self.busy(),
+            toast_active: self
+                .toast
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)),
+            reset_armed: self.reset_armed.is_some(),
+            settings_tab: self.tab == Tab::Settings,
+            last_press_seen: crate::hotkey::LAST_PRESS_MS.load(Ordering::Relaxed) != 0,
+            trigger_held: crate::hotkey::TRIGGER_DOWN.load(Ordering::Relaxed)
+                || crate::hotkey::target_down(&trigger),
+        };
+        let interval = live_repaint_interval(live);
+        if let Some(interval) = interval {
+            ctx.request_repaint_after(interval);
+        }
+        // Independent watchdog: egui's delayed repaint can be
+        // dropped inside egui/eframe, which froze the Input
+        // check age until the mouse moved. The watchdog wakes
+        // the UI through the immediate path at the same tick.
+        crate::state::arm_ui_tick(interval);
     }
 
     // ------------------------------------------------------------------
@@ -869,7 +988,7 @@ impl App {
             widgets::segmented(ui, dark, Id::unique("kc_tabs"), &Tab::ALL, &mut self.tab)
         });
         if tab_changed {
-            self.scroll_reset = true;
+            self.scroll_offset_override = Some(0.0);
             self.reset_armed = None;
         }
         let pill_r = egui::Rect::from_min_size(
@@ -1050,15 +1169,9 @@ impl App {
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let resp = mini_button(ui, dark, "Cancel", true);
-                                // Screen rect for poll_capture's
-                                // cancel-press check.
-                                let origin = ui
-                                    .ctx()
-                                    .input(|i| i.viewport().inner_rect)
-                                    .map(|r| r.min)
-                                    .unwrap_or(egui::Pos2::ZERO);
-                                self.notice_cancel_rect =
-                                    Some(resp.rect.translate(origin.to_vec2()));
+                                // Screen rect (physical px) for
+                                // poll_capture's cancel-press check.
+                                self.notice_cancel_rect = Some(screen_rect_px(ui.ctx(), resp.rect));
                                 self.notice_cancel_focused = resp.has_focus();
                                 if resp.clicked() {
                                     cancel = true;
@@ -1079,29 +1192,29 @@ impl App {
     // Clicker tab
     // ------------------------------------------------------------------
 
-    /// Extra height a layout slot may distribute this frame: the
-    /// panel/viewport height minus last frame's measured natural
-    /// content height. Zero when content genuinely overflows, so
-    /// the scroll area only ever scrolls for real.
-    fn flex_extra(&mut self, slot: usize, height: f32) -> f32 {
-        // Signed: a panel a few points too tall tightens its gaps
-        // instead of scrolling; the clamp keeps a genuinely
-        // overflowing panel (Route points, banners) scrolling.
-        let extra = if self.panel_extra_h[slot] == 0.0 {
-            height - self.panel_natural[slot]
-        } else {
-            self.panel_extra[slot] + (height - self.panel_extra_h[slot])
-        }
-        .clamp(-64.0, f32::MAX);
-        self.panel_extra[slot] = extra;
-        self.panel_extra_h[slot] = height;
-        extra
+    /// Extra height a layout slot may distribute this frame:
+    /// panel height minus the slot's measured natural content
+    /// height. A pure function of the CURRENT height and the
+    /// measured natural — nothing is carried across resizes.
+    ///
+    /// The 0.3.0 version carried the extra forward by the
+    /// height delta and corrected it by the drawn-height error,
+    /// skipping the correction when the panel overflowed by
+    /// more than 72pt. A small -> big drag therefore locked
+    /// the extra at a huge value: content grew with the window,
+    /// overflowed at every size, and the scrollbar never left.
+    fn flex_extra(&self, slot: usize, height: f32) -> f32 {
+        // Signed: a panel a few points too tall tightens its
+        // gaps instead of scrolling; the clamp keeps a
+        // genuinely overflowing panel (Route points, banners)
+        // scrolling with near-normal gaps.
+        (height - self.panel_natural[slot]).clamp(-64.0, 460.0)
     }
 
     /// Single-column variant: only tighten when the stack is
-    /// close to fitting; a stack far taller than the window keeps
-    /// its normal gaps and scrolls.
-    fn flex_extra_single(&mut self, slot: usize, height: f32) -> f32 {
+    /// close to fitting; a stack far taller than the window
+    /// keeps its normal gaps and scrolls.
+    fn flex_extra_single(&self, slot: usize, height: f32) -> f32 {
         let extra = self.flex_extra(slot, height);
         if extra < -36.0 {
             // Ease back to normal gaps as overflow grows instead
@@ -1112,19 +1225,21 @@ impl App {
         }
     }
 
-    /// Correct a slot's flex extra by the drawn-height error:
-    /// drawn short of the panel means spread more next frame,
-    /// drawn over means spread less. Converges in a frame or two
-    /// and then holds still (the test pad must not drift).
-    fn flex_record(&mut self, ui: &Ui, slot: usize, y0: f32, y1: f32, height: f32) {
+    /// Record a slot's natural content height from what was
+    /// drawn: drawn minus the flex distribution that was
+    /// applied to it. The distribution is accounted exactly
+    /// (explicit space reported by the closure, row-gap stretch
+    /// by estimate), so the measurement is valid at any size —
+    /// including mid-drag and while overflowing, the two cases
+    /// the old feedback loop could not recover from.
+    fn flex_record(&mut self, ui: &Ui, slot: usize, y0: f32, y1: f32, applied: f32) {
         let drawn = y1 - y0;
-        if drawn <= 0.0 || drawn > height + 72.0 {
-            return; // genuinely overflowing: keep the estimate
+        if drawn <= 0.0 {
+            return;
         }
-        let error = height - drawn;
-        if error.abs() > 0.75 {
-            self.panel_extra[slot] += error;
-            self.panel_natural[slot] = height - self.panel_extra[slot];
+        let natural = (drawn - applied).clamp(80.0, 4000.0);
+        if (natural - self.panel_natural[slot]).abs() > 0.75 {
+            self.panel_natural[slot] = natural;
             ui.ctx().request_repaint();
         }
     }
@@ -1132,7 +1247,8 @@ impl App {
     /// The two full-height glass panels every tab shares in a wide
     /// window. Panels fill the body height exactly (no trailing
     /// space, no phantom scroll); each closure receives its panel's
-    /// flex extra to spread between its sections.
+    /// flex extra and reports the explicit space it inserted, so
+    /// the natural-height measurement can subtract it exactly.
     fn two_panels<D>(
         &mut self,
         ui: &mut Ui,
@@ -1172,8 +1288,8 @@ impl App {
             self.flex_extra(layout.slots.1, inner_h),
         );
         let stretch = (
-            (extras.0 / layout.est_gaps.0).clamp(-3.0, 36.0),
-            (extras.1 / layout.est_gaps.1).clamp(-3.0, 36.0),
+            (extras.0 * layout.spacing_share.0 / layout.est_gaps.0).clamp(-3.0, 44.0),
+            (extras.1 * layout.spacing_share.1 / layout.est_gaps.1).clamp(-3.0, 44.0),
         );
         let mut spans = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)];
         ui.horizontal_top(|ui| {
@@ -1218,8 +1334,20 @@ impl App {
                 },
             );
         });
-        self.flex_record(ui, layout.slots.0, spans[0].0, spans[0].1, inner_h);
-        self.flex_record(ui, layout.slots.1, spans[1].0, spans[1].1, inner_h);
+        self.flex_record(
+            ui,
+            layout.slots.0,
+            spans[0].0,
+            spans[0].1,
+            stretch.0 * layout.est_gaps.0 + spans[0].2,
+        );
+        self.flex_record(
+            ui,
+            layout.slots.1,
+            spans[1].0,
+            spans[1].1,
+            stretch.1 * layout.est_gaps.1 + spans[1].2,
+        );
     }
 
     fn tab_clicker(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, app: &mut AppSettings) {
@@ -1238,14 +1366,20 @@ impl App {
                     slots: (0, 1),
                     base_natural: 490.0,
                     max_stretch: 360.0,
-                    est_gaps: (16.0, 22.0),
+                    est_gaps: (11.0, 13.0),
+                    spacing_share: (0.671, 1.0),
                 },
                 &mut (p, app),
                 |app_self, ui, extra, (p, app)| {
                     // Tall window: the pad grows into a bigger
                     // target, the rest spreads over the two gaps.
-                    let pad_grow = (extra * 0.25).clamp(-10.0, 64.0);
-                    let gap = extra * 0.12;
+                    // Fractions of the extra, normalized with
+                    // the spacing share (0.671) to sum to 1:
+                    // pad 0.168 + two gaps 0.0805 each. Same
+                    // proportions the approved look converged
+                    // to, now exact by construction.
+                    let pad_grow = (extra * 0.168).clamp(-10.0, 64.0);
+                    let gap = (extra * 0.0805).clamp(-6.0, 32.0);
                     enabled_ui(ui, !running, |ui| {
                         app_self.speed_card(ui, dark, p, app, true);
                     });
@@ -1261,9 +1395,9 @@ impl App {
                     let pad_bottom = app_self.pad_rect.map(|r| r.bottom());
                     app_self.admin_banner(ui, dark);
                     app_self.run_warnings(ui, dark);
-                    (extra, pad_bottom)
+                    (pad_grow + 2.0 * gap, pad_bottom)
                 },
-                |app_self, ui, extra, (p, _app)| {
+                |app_self, ui, _extra, (p, _app)| {
                     enabled_ui(ui, !running, |ui| {
                         app_self.click_card(ui, dark, p, true);
                         widgets::divider(ui, dark);
@@ -1271,7 +1405,7 @@ impl App {
                         widgets::divider(ui, dark);
                         app_self.limits_card(ui, dark, p, true);
                     });
-                    (extra, None)
+                    (0.0, None)
                 },
             );
             return;
@@ -1303,7 +1437,7 @@ impl App {
             self.limits_card(ui, dark, p, false);
         });
         let y1 = ui.cursor().top();
-        self.flex_record(ui, 6, y0, y1, height);
+        self.flex_record(ui, 6, y0, y1, 3.0 * (gap - theme::card_gap()));
     }
 
     /// Windows drops input into apps that run as administrator unless
@@ -1360,12 +1494,7 @@ impl App {
             egui::Sense::click(),
         );
         self.pad_rect = Some(rect);
-        let origin = ui
-            .ctx()
-            .input(|i| i.viewport().inner_rect)
-            .map(|r| r.min)
-            .unwrap_or(egui::Pos2::ZERO);
-        crate::hotkey::set_pad_rect(rect.translate(origin.to_vec2()));
+        crate::hotkey::set_pad_rect(screen_rect_px(ui.ctx(), rect));
         let now = Instant::now();
         // Count only the button the clicker presses: the hotkey itself
         // (say Mouse 5) pressed over the pad is not a click.
@@ -2417,24 +2546,25 @@ impl App {
                     slots: (2, 3),
                     base_natural: 400.0,
                     max_stretch: 360.0,
-                    est_gaps: (10.0, 10.0),
+                    est_gaps: (9.0, 9.0),
+                    spacing_share: (1.0, 1.0),
                 },
                 p,
-                |app_self, ui, extra, p| {
+                |app_self, ui, _extra, p| {
                     enabled_ui(ui, !running, |ui| {
                         app_self.rhythm_card(ui, dark, p, true);
                         widgets::divider(ui, dark);
                         app_self.timing_card(ui, dark, p, true);
                     });
-                    (extra, None)
+                    (0.0, None)
                 },
-                |app_self, ui, extra, p| {
+                |app_self, ui, _extra, p| {
                     enabled_ui(ui, !running, |ui| {
                         app_self.breaks_card(ui, dark, p, true);
                         widgets::divider(ui, dark);
                         app_self.pointer_card(ui, dark, p, true);
                     });
-                    (extra, None)
+                    (0.0, None)
                 },
             );
             return;
@@ -2453,7 +2583,7 @@ impl App {
             self.pointer_card(ui, dark, p, false);
         });
         let y1 = ui.cursor().top();
-        self.flex_record(ui, 7, y0, y1, height);
+        self.flex_record(ui, 7, y0, y1, 3.0 * (gap - theme::card_gap()));
     }
 
     fn rhythm_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
@@ -2648,20 +2778,21 @@ impl App {
                     slots: (4, 5),
                     base_natural: 460.0,
                     max_stretch: 360.0,
-                    est_gaps: (12.0, 12.0),
+                    est_gaps: (11.0, 13.0),
+                    spacing_share: (1.0, 1.0),
                 },
                 app,
-                |app_self, ui, extra, app| {
+                |app_self, ui, _extra, app| {
                     app_self.window_card(ui, dark, app, true);
                     widgets::divider(ui, dark);
                     app_self.safety_card(ui, dark, app, true);
-                    (extra, None)
+                    (0.0, None)
                 },
-                |app_self, ui, extra, _app| {
+                |app_self, ui, _extra, _app| {
                     app_self.input_check_card(ui, dark, true);
                     widgets::divider(ui, dark);
                     app_self.about_card(ui, dark, true);
-                    (extra, None)
+                    (0.0, None)
                 },
             );
             return;
@@ -2678,7 +2809,7 @@ impl App {
         ui.add_space(gap);
         self.about_card(ui, dark, false);
         let y1 = ui.cursor().top();
-        self.flex_record(ui, 8, y0, y1, height);
+        self.flex_record(ui, 8, y0, y1, 3.0 * (gap - theme::card_gap()));
     }
 
     fn window_card(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
@@ -2802,11 +2933,14 @@ impl App {
             // every button shares the panel's content edges.
             let content_w = ui.available_width();
             let gap = 8.0;
-            let credit_w = 118.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.label(theme::bold("Made by iK4w4", 12.0).color(theme::strong_text(dark)));
                 let label_w = ui.min_rect().width();
+                // Buttons shrink to fit at minimum width instead
+                // of overflowing the panel (fixed 118+118 clipped
+                // the GitHub button below ~396 pt wide).
+                let credit_w = ((content_w - label_w - gap * 2.0) / 2.0).clamp(72.0, 118.0);
                 let spacer = (content_w - label_w - gap - credit_w * 2.0 - gap).max(0.0);
                 ui.add_space(spacer);
                 if credit_button(
@@ -2887,17 +3021,11 @@ impl App {
         let held =
             crate::hotkey::TRIGGER_DOWN.load(O::Relaxed) || crate::hotkey::target_down(&trigger);
         let last = crate::hotkey::LAST_PRESS_MS.load(O::Relaxed);
-        // Poll fast only while input is actually happening (a key
-        // held, or a press in the last few seconds); an idle window
-        // sleeps event-driven instead of repainting on a timer.
-        let recent = last != 0 && crate::hotkey::monotonic_ms().saturating_sub(last) < 3_000;
-        if held || recent {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-        } else if last != 0 {
-            // Keep the "s ago" age honest instead of freezing
-            // at ~3.0 s on an idle Settings tab.
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
+        // The age/held/event readouts tick via the central
+        // live-repaint schedule (100 ms while this tab shows a
+        // press or a held trigger) — see `live_repaint_interval`.
+        // The old local 1 s timer left the tenth-of-a-second age
+        // visibly frozen between mouse moves.
         let outcome = crate::hotkey::PressOutcome::from_u8(
             crate::hotkey::LAST_PRESS_OUTCOME.load(O::Relaxed),
         );
@@ -3582,6 +3710,11 @@ impl eframe::App for App {
         if !self.window_visible || minimized_now {
             self.disarm_capture();
             self.pick = None;
+            // draw() re-syncs the pick gate, but it does not run
+            // while hidden: clear it here or the trigger stays
+            // swallowed until the window comes back.
+            crate::hotkey::set_pick_active(false);
+            crate::hotkey::clear_pad_rect();
         } else {
             self.poll_pick(ctx);
         }
@@ -3594,6 +3727,14 @@ impl eframe::App for App {
         // samples when the window comes back.
         if running && !self.was_running {
             self.cps_hist.clear();
+            // Freeze the sparkline target at run start even if
+            // the whole run happens hidden in the tray.
+            let p = lock_read(&self.shared.profile);
+            let per_cycle = match p.click.click_type {
+                ClickType::Single => 1.0,
+                ClickType::Double => 2.0,
+            };
+            self.cps_hist_target = p.cps() as f32 * per_cycle;
         }
         self.was_running = running;
         if self.last_title_running != Some(running) {
@@ -3642,6 +3783,9 @@ impl eframe::App for App {
             if to_tray && self.tray.is_some() && self.saw_full_size && minimized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
+                // One more logic pass so the tray menu text
+                // flips to "Show window" now, not next wake.
+                ctx.request_repaint();
             } else if minimized {
                 self.window_visible = false;
             }
@@ -3657,6 +3801,10 @@ impl eframe::App for App {
         if !self.maybe_save() && self.shared.dirty.load(Ordering::SeqCst) {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+
+        // Time-based readouts (Input check age, run time,
+        // countdowns, toast/reset expiry) tick without input.
+        self.schedule_live_repaint(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -3669,9 +3817,7 @@ impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
-        if self.shared.is_running() || self.busy() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+        self.schedule_live_repaint(&ctx);
         let capture_was_active = self.capture.is_some();
         self.poll_capture(&ctx);
         // The gate covers both modes that take input over (see
@@ -3713,6 +3859,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
+                ctx.request_repaint();
             }
         }
 
@@ -3807,10 +3954,10 @@ impl App {
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     );
-                if self.scroll_reset {
-                    area = area.vertical_scroll_offset(0.0);
+                if let Some(offset) = self.scroll_offset_override {
+                    area = area.vertical_scroll_offset(offset);
                 }
-                area.show(ui, |ui| {
+                let scroll_out = area.show(ui, |ui| {
                     // 12pt inset inside the scroll clip: panel
                     // shadows and borders get room instead of
                     // being clipped flush, and the overlay bar
@@ -3820,6 +3967,11 @@ impl App {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
+                            if self.tab != Tab::Clicker {
+                                // No test pad on this tab: its
+                                // screen rect must not stay live.
+                                crate::hotkey::clear_pad_rect();
+                            }
                             enabled_ui(ui, !self.capture_blocks_input, |ui| match self.tab {
                                 Tab::Clicker => {
                                     self.tab_clicker(ui, dark, &mut profile, &mut app_cfg)
@@ -3829,8 +3981,27 @@ impl App {
                             });
                         });
                 });
+                self.last_scroll = (
+                    scroll_out.content_size.y,
+                    scroll_out.inner_rect.height(),
+                    scroll_out.state.clamped_offset().y,
+                );
+                // A stale offset must never survive the content
+                // shrinking under it (window grown after
+                // scrolling small): clamp to the range the
+                // CURRENT content allows, next frame. When the
+                // content fits, that range is exactly zero and
+                // the top of the tab comes back.
+                let max_offset =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                if scroll_out.state.clamped_offset().y > max_offset + 0.5 {
+                    self.scroll_offset_override = Some(max_offset);
+                    ctx.request_repaint();
+                } else {
+                    self.scroll_offset_override = None;
+                }
             });
-        self.scroll_reset = false;
+
         self.notice_banner(&ctx, dark, window_w);
 
         // Write back only edits made in THIS frame (a capture or pick
@@ -3848,15 +4019,84 @@ impl App {
             self.mark_dirty();
         }
 
-        if self.busy() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
+        // Re-arm after painting: the next wake is scheduled from
+        // the state this frame actually showed.
+        self.schedule_live_repaint(&ctx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_text_ticks_without_input() {
+        let idle = LiveText {
+            window_visible: true,
+            ..Default::default()
+        };
+        // Nothing ages on screen: sleep event-driven.
+        assert_eq!(live_repaint_interval(idle), None);
+        // Settings with a last press: the "s ago" age (shown to
+        // 0.1 s) ticks at 100 ms even with no mouse movement.
+        let settings_age = LiveText {
+            settings_tab: true,
+            last_press_seen: true,
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(settings_age),
+            Some(Duration::from_millis(100))
+        );
+        // Held trigger lights up live too.
+        let held = LiveText {
+            settings_tab: true,
+            trigger_held: true,
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(held),
+            Some(Duration::from_millis(100))
+        );
+        // Other tabs do not pay for the Input check card.
+        let clicker_age = LiveText {
+            last_press_seen: true,
+            ..idle
+        };
+        assert_eq!(live_repaint_interval(clicker_age), None);
+        // Running stats, toast and reset-arm expiry tick.
+        for live in [
+            LiveText {
+                running: true,
+                ..idle
+            },
+            LiveText {
+                toast_active: true,
+                ..idle
+            },
+            LiveText {
+                reset_armed: true,
+                ..idle
+            },
+        ] {
+            assert_eq!(
+                live_repaint_interval(live),
+                Some(Duration::from_millis(100))
+            );
+        }
+        // Capture/pick polling stays fast.
+        let busy = LiveText { busy: true, ..idle };
+        assert_eq!(live_repaint_interval(busy), Some(Duration::from_millis(16)));
+        // Hidden to tray: no UI timer at all.
+        let hidden = LiveText {
+            window_visible: false,
+            running: true,
+            settings_tab: true,
+            last_press_seen: true,
+            ..Default::default()
+        };
+        assert_eq!(live_repaint_interval(hidden), None);
+    }
 
     #[test]
     fn number_formats() {

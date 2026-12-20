@@ -5,6 +5,20 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+
+- **Resizing the window:** stretching the window small and then big no longer leaves a permanent scrollbar or a shifted, clipped layout — the layout is now computed from the current window size every frame, so a fitting tab always fits exactly and the scrollbar only appears when content genuinely needs more room.
+- **Input check age:** the "Last press" age, held state and hook counts now tick live on their own — they no longer freeze until the mouse moves.
+- **Point picks and hiding:** hiding or minimizing Klick during a point-pick countdown no longer leaves the hotkey swallowed until the window returns.
+- **Display scaling:** the test pad and the capture Cancel button now hit-test correctly at 125%/150% scaling, and the pad area no longer stays live on other tabs.
+- **Emergency chord and capture:** Ctrl + Shift + F12 can no longer become the new hotkey when pressed while another app is in front.
+- **New hotkey test tap:** a quick tap right after capturing a new hotkey is no longer lost.
+- **Timing numbers:** a double click cut short by a limit now counts the presses that actually landed, and a click no longer fires exactly on the time-limit boundary.
+- **Small widths:** the About credit buttons shrink to fit instead of clipping at the minimum window width.
+- **Warnings:** a tray icon that cannot be created now says so, and resetting settings clears stale run warnings.
+
 ## [0.3.0] - 2026-12-20
 
 ### Changed

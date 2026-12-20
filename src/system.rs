@@ -126,10 +126,11 @@ mod imp {
         // SAFETY: Win32 FFI; the event handle lives for the process.
         let Ok(event) = (unsafe { CreateEventW(None, false, false, w!("Klick-ShowWindow")) })
         else {
+            crate::diag::log("Klick: show-window event could not be created");
             return;
         };
         let raw = event.0 as usize;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("klick-show".into())
             .spawn(move || loop {
                 let event = HANDLE(raw as *mut core::ffi::c_void);
@@ -141,6 +142,9 @@ mod imp {
                 SHOW_REQUESTED.store(true, Ordering::SeqCst);
                 crate::state::wake_ui();
             });
+        if spawned.is_err() {
+            crate::diag::log("Klick: show-window listener failed to start");
+        }
     }
 
     /// Second copy: ask the running one to show its window.

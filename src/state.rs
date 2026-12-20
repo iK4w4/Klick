@@ -37,6 +37,57 @@ pub fn wake_ui() {
     }
 }
 
+/// Timed UI wake watchdog. egui's `request_repaint_after` is a
+/// single-shot delayed request that can be dropped inside
+/// egui/eframe (min-delay callback suppression, pass-number
+/// discard, a withheld redraw running logic only) — after
+/// which time-based text froze until the next mouse move.
+/// This thread is the independent guarantee: the UI publishes
+/// the next tick deadline, the thread parks until it, then
+/// wakes the UI through the proven immediate path. A frame
+/// that publishes nothing leaves the thread parked, so an
+/// idle window still costs zero wakeups.
+static UI_TICK: (Mutex<Option<std::time::Instant>>, Condvar) = (Mutex::new(None), Condvar::new());
+static UI_TICK_THREAD: std::sync::Once = std::sync::Once::new();
+
+/// Publish (or clear, with `None`) the next timed UI wake.
+pub fn arm_ui_tick(after: Option<std::time::Duration>) {
+    UI_TICK_THREAD.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("klick-ui-tick".into())
+            .spawn(|| loop {
+                let (lock, cvar) = &UI_TICK;
+                let mut deadline = lock_mutex(lock);
+                loop {
+                    match *deadline {
+                        None => {
+                            deadline = cvar.wait(deadline).unwrap_or_else(|e| e.into_inner());
+                        }
+                        Some(at) => {
+                            let now = std::time::Instant::now();
+                            if now >= at {
+                                *deadline = None;
+                                drop(deadline);
+                                wake_ui();
+                                break;
+                            }
+                            let (guard, _) = cvar
+                                .wait_timeout(deadline, at - now)
+                                .unwrap_or_else(|e| e.into_inner());
+                            deadline = guard;
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            crate::diag::log("Klick: UI tick watchdog failed to start");
+        }
+    });
+    let (lock, cvar) = &UI_TICK;
+    *lock_mutex(lock) = after.map(|d| std::time::Instant::now() + d);
+    cvar.notify_all();
+}
+
 pub struct SharedState {
     /// The whole config file.
     pub config: RwLock<ConfigFile>,
