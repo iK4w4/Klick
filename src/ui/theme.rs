@@ -1,15 +1,14 @@
-//! Klick in Folio's design language, remastered (round 3).
+//! Klick in Folio's design language.
 //!
-//! Round 2 ran Folio's derivation at full tint and the whole window
-//! washed green: bg, panels and fields were one hue at one volume.
-//! The remaster keeps the derivation but deepens and desaturates the
-//! base slots, so the hierarchy reads by lightness — darkest bg,
-//! panel a step up, fields recessed into the panel — and mint is
-//! reserved for the accent alone.
+//! The palette derivation deepens and desaturates the base slots,
+//! so the hierarchy reads by lightness — darkest bg, panel a step
+//! up, fields recessed into the panel — and mint is reserved for
+//! the accent alone. Running the derivation at full tint washes
+//! the whole window green: bg, panels and fields become one hue
+//! at one volume.
 //!
 //! Folio is a derivation, not a fixed scheme: six palette slots turn
-//! into every token (see ds12-audit/FOLIO-STYLE.md for the measured
-//! values). Klick keeps its mint in the accent slots and runs the
+//! into every token. Klick keeps its mint in the accent slots and runs the
 //! same formulas: deep tinted bg, glass panels a step up, cream-mint
 //! text, muted/faint as mixes toward bg, and accent as a 135°
 //! gradient. The backdrop is deliberately flat: decorative glows

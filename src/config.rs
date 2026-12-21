@@ -89,6 +89,10 @@ pub enum PointOrder {
 }
 
 /// What the app presses: a mouse button or a keyboard key.
+///
+/// The Serialize derive emits exactly the shapes the old
+/// version wrote (`"left"` / `{ key = 65 }`), so a file saved
+/// by 0.4.x still parses in 0.3.x.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum PressTarget {
@@ -416,6 +420,36 @@ impl Profile {
 #[serde(default)]
 pub struct AppSettings {
     pub minimize_to_tray_on_close: bool,
+    /// All-time totals (clicks, whole seconds) banked at the
+    /// end of every run and kept in the config file across
+    /// restarts. Written by Klick, never read by 0.3.x (extra
+    /// keys are ignored there), and defaults to zero so an old
+    /// file reads as 0.
+    pub session_clicks: u64,
+    pub session_seconds: u64,
+    /// Sub-second remainder (0..1000 ms) carried between runs
+    /// so short runs are not undercounted by flooring each
+    /// run's seconds on its own.
+    pub session_fraction_ms: u32,
+    /// Named profile auto-switch: when the foreground window's
+    /// title contains this name, the profile saved under the
+    /// same name is loaded; when it goes away, the profile in
+    /// effect before the switch is restored. Empty (default)
+    /// disables the feature entirely, so nothing happens for
+    /// an untouched install.
+    pub auto_switch_window: String,
+    /// Whether auto-switching is armed. Kept separate from the
+    /// name so a name can be prepared before arming, and so a
+    /// disabled watcher stays disabled even if a name remains.
+    pub auto_switch_enabled: bool,
+    /// The setup in effect before an auto-switch loaded the
+    /// named profile, persisted while the named profile is
+    /// active. The watcher restores it on the falling edge;
+    /// if Klick exits or crashes while the named profile is
+    /// active, the next launch restores it instead of making
+    /// the named setup permanent. Absent in normal use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_restore_profile: Option<Profile>,
     pub minimize_button_to_tray: bool,
     pub start_minimized: bool,
     pub play_sounds: bool,
@@ -435,6 +469,12 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            session_clicks: 0,
+            session_seconds: 0,
+            session_fraction_ms: 0,
+            auto_switch_window: String::new(),
+            auto_switch_enabled: false,
+            auto_restore_profile: None,
             minimize_to_tray_on_close: true,
             minimize_button_to_tray: false,
             start_minimized: false,
@@ -535,11 +575,49 @@ fn resolve_config_path() -> PathBuf {
 /// NaN or infinity there. A non-finite value becomes 0. The
 /// fields are compatibility only (the frame is fixed and
 /// saved sizes are ignored), so nothing else needs clamping.
+/// Bank one finished run into the all-time totals: clicks
+/// exactly, seconds with the sub-second remainder carried so
+/// two 0.4 s runs add up to a second instead of vanishing.
+pub fn bank_session(app: &mut AppSettings, clicks: u64, seconds: f64) {
+    app.session_clicks = app.session_clicks.saturating_add(clicks);
+    let run_ms = if seconds.is_finite() && seconds > 0.0 {
+        (seconds * 1000.0).round() as u64
+    } else {
+        0
+    };
+    let total_ms = u64::from(app.session_fraction_ms.min(999)).saturating_add(run_ms);
+    app.session_seconds = app.session_seconds.saturating_add(total_ms / 1000);
+    app.session_fraction_ms = (total_ms % 1000) as u32;
+}
+
+/// Bound a string to `max` characters (never bytes: cutting a
+/// `String` at a byte offset inside a multibyte character
+/// panics, and these fields are typed by the user).
+pub fn truncate_chars(text: &mut String, max: usize) {
+    if text.chars().count() > max {
+        *text = text.chars().take(max).collect();
+    }
+}
+
 fn sanitize_window(app: &mut AppSettings) {
     for v in [&mut app.window_w, &mut app.window_h] {
         if !v.is_finite() {
             *v = 0.0;
         }
+    }
+    // Hand-edited files can carry an unbounded name; keep it
+    // to a displayable length with control characters out.
+    // Character-bounded, never byte-truncated (a multibyte
+    // name cut mid-character would panic the whole app).
+    app.auto_switch_window = app
+        .auto_switch_window
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    truncate_chars(&mut app.auto_switch_window, 128);
+    app.session_fraction_ms = app.session_fraction_ms.min(999);
+    if let Some(profile) = &mut app.auto_restore_profile {
+        profile.clamp();
     }
 }
 
@@ -605,6 +683,12 @@ fn write_synced(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
     f.write_all(bytes)?;
     f.sync_all()
+}
+
+/// `write_synced` for other modules (profile saving reuses the
+/// same flush-then-rename discipline as the config save).
+pub fn write_synced_pub(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_synced(path, bytes)
 }
 
 pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
@@ -806,5 +890,102 @@ dark_theme = true
         p.position.mode = PositionMode::Points;
         p.clamp();
         assert_eq!(p.position.mode, PositionMode::Points);
+    }
+
+    #[test]
+    fn press_target_serializes_in_the_old_format() {
+        // 0.3.x wrote a button as its bare name and a key as
+        // `{ key = N }`; 0.4.x must write the same shapes so
+        // an old version can still read a new file.
+        let mut cfg = ConfigFile::default();
+        cfg.setup.click.target = PressTarget::Mouse(ClickButton::Right);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("button = \"right\""), "{text}");
+        cfg.setup.click.target = PressTarget::Key { key: 65 };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("key = 65"), "{text}");
+        assert!(!text.contains("Mouse"), "{text}");
+    }
+
+    #[test]
+    fn new_keys_do_not_break_parsing_them() {
+        // Round trip with the session counters set.
+        let mut cfg = ConfigFile::default();
+        cfg.app.session_clicks = 12345;
+        cfg.app.session_seconds = 678;
+        cfg.app.auto_switch_window = "Genshin".to_string();
+        cfg.app.auto_switch_enabled = true;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(back.app.session_clicks, 12345);
+        assert_eq!(back.app.session_seconds, 678);
+        assert_eq!(back.app.auto_switch_window, "Genshin");
+        assert!(back.app.auto_switch_enabled);
+        // And a 0.3.x-shaped file (none of the new keys) parses
+        // with them at their defaults.
+        let old = toml::to_string_pretty(&ConfigFile::default()).unwrap();
+        let old: ConfigFile = toml::from_str(&old).unwrap();
+        assert_eq!(old.app.session_clicks, 0);
+        assert!(!old.app.auto_switch_enabled);
+        assert_eq!(old.app.auto_switch_window, "");
+    }
+
+    #[test]
+    fn sanitize_window_bounds_new_string_fields() {
+        let mut cfg = ConfigFile::default();
+        cfg.app.auto_switch_window = "a\u{7}b".repeat(200);
+        sanitize_window(&mut cfg.app);
+        assert!(cfg.app.auto_switch_window.chars().count() <= 128);
+        assert!(!cfg.app.auto_switch_window.contains('\u{7}'));
+    }
+
+    #[test]
+    fn sanitize_window_survives_multibyte_names() {
+        // Regression: byte-wise truncate(128) panicked when
+        // byte 128 fell inside a multibyte character, and the
+        // field is reachable by typing in the UI.
+        for unit in ["\u{e9}", "\u{1f600}", "\u{6f22}"] {
+            let mut cfg = ConfigFile::default();
+            cfg.app.auto_switch_window = unit.repeat(200);
+            sanitize_window(&mut cfg.app);
+            assert_eq!(cfg.app.auto_switch_window.chars().count(), 128);
+            // And the sanitized value still round-trips.
+            let text = toml::to_string_pretty(&cfg).unwrap();
+            let back: ConfigFile = toml::from_str(&text).unwrap();
+            assert_eq!(back.app.auto_switch_window, cfg.app.auto_switch_window);
+        }
+    }
+
+    #[test]
+    fn bank_session_carries_sub_second_remainders() {
+        let mut app = AppSettings::default();
+        bank_session(&mut app, 10, 0.4);
+        assert_eq!(app.session_clicks, 10);
+        assert_eq!(app.session_seconds, 0);
+        bank_session(&mut app, 5, 0.4);
+        assert_eq!(app.session_clicks, 15);
+        assert_eq!(app.session_seconds, 0);
+        bank_session(&mut app, 1, 0.4);
+        assert_eq!(app.session_seconds, 1, "three short runs make a second");
+        bank_session(&mut app, 100, 61.5);
+        assert_eq!(app.session_seconds, 62);
+        assert_eq!(app.session_clicks, 116);
+    }
+
+    #[test]
+    fn auto_restore_profile_round_trips_and_stays_absent_when_none() {
+        let cfg = ConfigFile::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("auto_restore"), "{text}");
+        let mut cfg = ConfigFile::default();
+        let mut profile = Profile::default();
+        profile.click.interval_ms = 42.0;
+        cfg.app.auto_restore_profile = Some(profile);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(
+            back.app.auto_restore_profile.unwrap().click.interval_ms,
+            42.0
+        );
     }
 }

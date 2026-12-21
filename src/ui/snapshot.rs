@@ -161,7 +161,7 @@ fn raster(canvas: &mut Canvas, prims: &[ClippedPrimitive], texes: &HashMap<Textu
 }
 
 fn shot(name: &str, w: f32, h: f32, setup: impl Fn(&mut App)) {
-    if let Ok(only) = std::env::var("KLICK_PROOF_ONLY") {
+    if let Ok(only) = std::env::var("KLICK_SHOT_ONLY") {
         if !only.split(',').any(|part| name.contains(part)) {
             return;
         }
@@ -399,159 +399,17 @@ fn resize_seq(
     out_steps
 }
 
-/// Layout probe (ignored): prints panel spans / naturals /
-/// section rects / divider ys for the states the audit flagged,
-/// plus the true item-spacing insertion count per panel
-/// (drawn-height delta between stretch 0 and stretch 10 on
-/// frame 1, where the explicit distribution is identical).
-#[test]
-#[ignore]
-fn layout_probe() {
-    let report = |label: &str, app: &App| {
-        let [(y0, y1, ih), (z0, z1, _)] = app.panel_spans;
-        eprintln!(
-            "{label}: L {y0:.1}..{y1:.1} dead {:.1} | R {z0:.1}..{z1:.1} dead {:.1} | inner {ih:.1} scroll {:?} pad {:?} div {:?} sect {:?} natural {:?}",
-            y0 + ih - y1,
-            z0 + ih - z1,
-            app.last_scroll,
-            app.pad_rect.map(|r| (r.top(), r.bottom())),
-            app.divider_ys,
-            app.section_rects
-                .iter()
-                .map(|r| r.map(|r| (r.top(), r.bottom())))
-                .collect::<Vec<_>>(),
-            app.panel_natural,
-        );
-    };
-    for (label, setup) in [
-        ("clicker-cursor", 0),
-        ("clicker-spot", 1),
-        ("clicker-area", 2),
-        ("clicker-route0", 3),
-        ("clicker-route3", 4),
-        ("clicker-key", 5),
-        ("advanced", 6),
-        ("settings", 7),
-        ("settings-warn", 8),
-        ("advanced-custom", 9),
-    ] {
-        if let Ok(only) = std::env::var("KLICK_PROBE_ONLY") {
-            if !label.contains(&only) {
-                continue;
-            }
-        }
-        let app = settled(
-            960.0,
-            660.0,
-            |a| match setup {
-                1 => {
-                    let mut p = lock_write(&a.shared.profile);
-                    p.position.mode = PositionMode::Fixed;
-                    p.position.fixed = Some(Point { x: 640, y: 360 });
-                }
-                2 => lock_write(&a.shared.profile).position.mode = PositionMode::Area,
-                3 => lock_write(&a.shared.profile).position.mode = PositionMode::Points,
-                4 => {
-                    let mut p = lock_write(&a.shared.profile);
-                    p.position.mode = PositionMode::Points;
-                    p.position.points = vec![
-                        Point { x: 100, y: 200 },
-                        Point { x: 640, y: 360 },
-                        Point { x: 1200, y: 90 },
-                    ];
-                }
-                5 => {
-                    lock_write(&a.shared.profile).click.target = PressTarget::Key { key: 0x41 };
-                }
-                6 => a.tab = Tab::Advanced,
-                7 => a.tab = Tab::Settings,
-                8 => {
-                    a.tab = Tab::Settings;
-                    *lock_write(&a.shared.hotkey_conflict) =
-                        Some("Emergency stop key is taken by another app".to_string());
-                    a.shared
-                        .set_startup_warning("Start with Windows could not be read.".to_string());
-                }
-                9 => {
-                    a.tab = Tab::Advanced;
-                    lock_write(&a.shared.profile).random.jitter_percent = 7.0;
-                }
-                _ => {}
-            },
-            5,
-        );
-        report(label, &app);
-        // Gap-count probe: frame 1 at stretch 0 vs 10.
-        let mut drawn = [0.0f32; 4];
-        for (k, s) in [0.0f32, 10.0].iter().enumerate() {
-            let app = settled(
-                960.0,
-                660.0,
-                |a| {
-                    a.flex_stretch_override = Some(*s);
-                    match setup {
-                        1 => {
-                            let mut p = lock_write(&a.shared.profile);
-                            p.position.mode = PositionMode::Fixed;
-                            p.position.fixed = Some(Point { x: 640, y: 360 });
-                        }
-                        2 => lock_write(&a.shared.profile).position.mode = PositionMode::Area,
-                        3 => lock_write(&a.shared.profile).position.mode = PositionMode::Points,
-                        4 => {
-                            let mut p = lock_write(&a.shared.profile);
-                            p.position.mode = PositionMode::Points;
-                            p.position.points = vec![
-                                Point { x: 100, y: 200 },
-                                Point { x: 640, y: 360 },
-                                Point { x: 1200, y: 90 },
-                            ];
-                        }
-                        5 => {
-                            lock_write(&a.shared.profile).click.target =
-                                PressTarget::Key { key: 0x41 };
-                        }
-                        6 => a.tab = Tab::Advanced,
-                        7 => a.tab = Tab::Settings,
-                        8 => {
-                            a.tab = Tab::Settings;
-                            *lock_write(&a.shared.hotkey_conflict) =
-                                Some("Emergency stop key is taken by another app".to_string());
-                            a.shared.set_startup_warning(
-                                "Start with Windows could not be read.".to_string(),
-                            );
-                        }
-                        9 => {
-                            a.tab = Tab::Advanced;
-                            lock_write(&a.shared.profile).random.jitter_percent = 7.0;
-                        }
-                        _ => {}
-                    }
-                },
-                1,
-            );
-            drawn[k * 2] = app.panel_spans[0].1 - app.panel_spans[0].0;
-            drawn[k * 2 + 1] = app.panel_spans[1].1 - app.panel_spans[1].0;
-        }
-        eprintln!(
-            "  gaps L {:.2} R {:.2} (drawn0 {:.1}/{:.1})",
-            (drawn[2] - drawn[0]) / 10.0,
-            (drawn[3] - drawn[1]) / 10.0,
-            drawn[0],
-            drawn[1]
-        );
-    }
-}
-
 /// The fixed frame only changes when the monitor work area
 /// forces a clamp. Returning to a normal display must restore
 /// the exact fitting layout: no permanent scrollbar, no stale
 /// scroll offset (the 0.3.0 resize bug class).
 #[test]
 fn fixed_frame_clamp_then_restore_removes_scrollbar() {
-    let save = std::env::var_os("KLICK_PROOF").is_some();
+    let save = std::env::var_os("KLICK_SAVE_SHOTS").is_some();
     for (tab_name, tab) in [
         ("clicker", Tab::Clicker),
         ("advanced", Tab::Advanced),
+        ("profiles", Tab::Profiles),
         ("settings", Tab::Settings),
     ] {
         let seq = vec![
@@ -595,7 +453,7 @@ fn fixed_frame_clamp_then_restore_removes_scrollbar() {
 /// overflow at the exact fixed size, and running.
 #[test]
 fn fixed_frame_transitions_all_states() {
-    let save = std::env::var_os("KLICK_PROOF").is_some();
+    let save = std::env::var_os("KLICK_SAVE_SHOTS").is_some();
     let check_default = |label: &str, steps: &[SeqStep]| {
         for (i, step) in steps.iter().enumerate() {
             eprintln!(
@@ -829,10 +687,18 @@ fn panel_bottom_dead_space_bounded() {
     for (label, tab) in [
         ("clicker", Tab::Clicker),
         ("advanced", Tab::Advanced),
+        ("profiles", Tab::Profiles),
         ("settings", Tab::Settings),
     ] {
-        let app = settled(960.0, 660.0, |a| a.tab = tab, 4);
+        let app = settled(960.0, 660.0, |a| a.tab = tab, 6);
         for (side, (y0, y1, inner_h)) in app.panel_spans.iter().enumerate() {
+            // A tab that never draws two panels leaves the
+            // spans at zero and would pass vacuously (that is
+            // how the Profiles dead space hid).
+            assert!(
+                *inner_h > 0.0,
+                "{label} panel {side}: no two-panel layout drawn"
+            );
             let dead = y0 + inner_h - y1;
             assert!(
                 (-1.0..=4.0).contains(&dead),
@@ -889,264 +755,9 @@ fn route_button_rects_inside_and_non_overlapping() {
     }
 }
 
-/// Proof renders for the 0.3.0 UI-fix round (KLICK_PROOF=1):
-/// every width/state the audit flagged, at real window sizes.
-fn proof_shots() {
-    let route3 = |a: &mut App| {
-        let mut p = lock_write(&a.shared.profile);
-        p.position.mode = PositionMode::Points;
-        p.position.points = vec![
-            Point { x: 100, y: 200 },
-            Point { x: 640, y: 360 },
-            Point { x: 1200, y: 90 },
-        ];
-    };
-    shot("proof_clicker_960x660", 960.0, 660.0, |_| {});
-    shot("proof_advanced_960x660", 960.0, 660.0, |a| {
-        a.tab = Tab::Advanced
-    });
-    shot("proof_settings_960x660", 960.0, 660.0, |a| {
-        a.tab = Tab::Settings
-    });
-    shot("proof_clicker_light_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.config).app.dark_theme = false;
-    });
-    shot("proof_advanced_light_960x660", 960.0, 660.0, |a| {
-        a.tab = Tab::Advanced;
-        lock_write(&a.shared.config).app.dark_theme = false;
-    });
-    for w in [791.0, 792.0, 880.0, 912.0, 960.0] {
-        shot(&format!("proof_clicker_{w:.0}x660"), w, 660.0, |_| {});
-        shot(&format!("proof_route3_{w:.0}x660"), w, 660.0, route3);
-    }
-    // Work-area clamps: the only smaller fixed sizes possible.
-    for (name, w, h) in [
-        ("820x540", 820.0, 540.0),
-        ("700x500", 700.0, 500.0),
-        ("960x540", 960.0, 540.0),
-        ("700x660", 700.0, 660.0),
-    ] {
-        shot(&format!("proof_clicker_{name}"), w, h, |_| {});
-        shot(&format!("proof_advanced_{name}"), w, h, |a| {
-            a.tab = Tab::Advanced
-        });
-        shot(&format!("proof_settings_{name}"), w, h, |a| {
-            a.tab = Tab::Settings
-        });
-    }
-    shot("proof_clicker_light_700x500", 700.0, 500.0, |a| {
-        lock_write(&a.shared.config).app.dark_theme = false;
-    });
-    shot("proof_route3_700x500", 700.0, 500.0, route3);
-    // Sparkline states: few samples and a full history must both
-    // fill the chart width.
-    shot("proof_spark_few_960x660", 960.0, 660.0, |a| {
-        a.cps_hist = [9.2, 10.1, 10.0, 9.8].into_iter().collect();
-    });
-    shot("proof_spark_full_960x660", 960.0, 660.0, |a| {
-        a.cps_hist = (0..64)
-            .map(|i| 10.0 + (i as f32 * 0.35).sin() * 0.8)
-            .collect();
-    });
-    if std::env::var_os("KLICK_MATRIX").is_some() {
-        // Only reachable sizes: exact fixed frame and clamps.
-        for w in [380.0, 440.0, 700.0, 820.0, 960.0] {
-            for h in [480.0, 540.0, 660.0] {
-                shot(&format!("matrix_clicker_{w:.0}x{h:.0}"), w, h, |_| {});
-                shot(&format!("matrix_advanced_{w:.0}x{h:.0}"), w, h, |a| {
-                    a.tab = Tab::Advanced
-                });
-                shot(&format!("matrix_settings_{w:.0}x{h:.0}"), w, h, |a| {
-                    a.tab = Tab::Settings
-                });
-            }
-        }
-    }
-    shot("proof_clicker_440x660", 440.0, 660.0, |_| {});
-    shot("proof_clicker_380x480", 380.0, 480.0, |_| {});
-    shot("proof_advanced_380x480", 380.0, 480.0, |a| {
-        a.tab = Tab::Advanced
-    });
-    shot("proof_settings_380x480", 380.0, 480.0, |a| {
-        a.tab = Tab::Settings
-    });
-    shot("proof_advanced_440x660", 440.0, 660.0, |a| {
-        a.tab = Tab::Advanced
-    });
-    shot("proof_settings_armed_380x480", 380.0, 480.0, |a| {
-        a.tab = Tab::Settings;
-        a.reset_armed = Some(Instant::now());
-    });
-    shot("proof_settings_armed_792x660", 792.0, 660.0, |a| {
-        a.tab = Tab::Settings;
-        a.reset_armed = Some(Instant::now());
-    });
-    shot("proof_route3_380x480", 380.0, 480.0, route3);
-    shot("proof_route3_960x660", 960.0, 660.0, route3);
-    shot("proof_area_380x480", 380.0, 480.0, |a| {
-        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
-    });
-    shot("proof_area_792x660", 792.0, 660.0, |a| {
-        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
-    });
-    shot("proof_spot_380x480", 380.0, 480.0, |a| {
-        let mut p = lock_write(&a.shared.profile);
-        p.position.mode = PositionMode::Fixed;
-        p.position.fixed = Some(Point { x: 640, y: 360 });
-    });
-    shot("proof_limits_380x480", 380.0, 480.0, |a| {
-        let mut p = lock_write(&a.shared.profile);
-        p.repeat.limit_clicks = true;
-        p.repeat.limit_time = true;
-        p.repeat.count = 10_000_000;
-    });
-    shot("proof_running_960x660", 960.0, 660.0, |a| {
-        a.shared.start();
-        a.cps_hist = (0..18)
-            .map(|i| 9.2 + ((i * 37 % 11) as f32) * 0.16)
-            .collect();
-        let mut st = lock_mutex(&a.shared.stats);
-        let t0 = Instant::now();
-        for i in 0..30 {
-            st.record_cycle(t0 + Duration::from_millis(100 * i), 1, i > 0);
-            st.record_click();
-        }
-    });
-    shot("proof_running_light_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.config).app.dark_theme = false;
-        a.shared.start();
-    });
-    shot("proof_conflict_saveerr_440x660", 440.0, 660.0, |a| {
-        *lock_write(&a.shared.hotkey_conflict) =
-            Some("Emergency stop key is taken by another app".to_string());
-        a.save_error = Some("Settings could not be saved. Retrying.".to_string());
-    });
-    shot("proof_conflict_saveerr_380x480", 380.0, 480.0, |a| {
-        *lock_write(&a.shared.hotkey_conflict) =
-            Some("Emergency stop key is taken by another app".to_string());
-        a.save_error = Some("Settings could not be saved. Retrying.".to_string());
-    });
-    shot("proof_interval_double_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.config).app.speed_as_interval = true;
-        let mut p = lock_write(&a.shared.profile);
-        p.click.click_type = ClickType::Double;
-        p.repeat.limit_clicks = true;
-        p.repeat.limit_time = true;
-    });
-    shot("proof_interval_double_380x480", 380.0, 480.0, |a| {
-        lock_write(&a.shared.config).app.speed_as_interval = true;
-        lock_write(&a.shared.profile).click.click_type = ClickType::Double;
-    });
-    shot("proof_extreme_380x480", 380.0, 480.0, |a| {
-        lock_mutex(&a.shared.stats).last_run = Some(crate::stats::RunSummary {
-            clicks: 10_000_000,
-            seconds: 3725.0,
-            avg_cps: 1000.0,
-            mean_interval_ms: 1.0,
-            spread_ms: 0.1,
-            timing_n: 999,
-            target_interval_ms: 1.0,
-            jitter_on: false,
-        });
-    });
-    shot("proof_toast_960x660", 960.0, 660.0, |a| {
-        a.toast = Some(("Trigger set to Mouse 5.".to_string(), Instant::now()));
-    });
-    shot("proof_startup_warning_960x660", 960.0, 660.0, |a| {
-        a.tab = Tab::Settings;
-        a.shared
-            .set_startup_warning("Start with Windows could not be read.".to_string());
-    });
-    // Batch B states: Where modes, warning overlay, banners.
-    shot("proof_spot_960x660", 960.0, 660.0, |a| {
-        let mut p = lock_write(&a.shared.profile);
-        p.position.mode = PositionMode::Fixed;
-        p.position.fixed = Some(Point { x: 640, y: 360 });
-    });
-    shot("proof_spot_none_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.profile).position.mode = PositionMode::Fixed;
-    });
-    shot("proof_area_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.profile).position.mode = PositionMode::Area;
-    });
-    shot("proof_route0_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.profile).position.mode = PositionMode::Points;
-    });
-    shot("proof_route24_960x660", 960.0, 660.0, |a| {
-        let mut p = lock_write(&a.shared.profile);
-        p.position.mode = PositionMode::Points;
-        p.position.points = (0..24)
-            .map(|i| Point {
-                x: 100 + i * 40,
-                y: 200 + i * 20,
-            })
-            .collect();
-    });
-    shot("proof_key_target_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.profile).click.target = PressTarget::Key { key: 0x41 };
-    });
-    shot("proof_admin_warning_960x660", 960.0, 660.0, |a| {
-        a.shared.admin_blocked.store(true, Ordering::SeqCst);
-    });
-    shot("proof_admin_warning_light_960x660", 960.0, 660.0, |a| {
-        lock_write(&a.shared.config).app.dark_theme = false;
-        a.shared.admin_blocked.store(true, Ordering::SeqCst);
-    });
-    shot("proof_run_warning_960x660", 960.0, 660.0, |a| {
-        a.shared.send_failures.store(3, Ordering::SeqCst);
-    });
-    shot("proof_capture_trigger_960x660", 960.0, 660.0, |a| {
-        a.capture = Some((Instant::now(), true));
-    });
-    shot("proof_capture_key_960x660", 960.0, 660.0, |a| {
-        a.capture = Some((Instant::now(), false));
-    });
-    shot("proof_countdown_960x660", 960.0, 660.0, |a| {
-        a.pick = Some((Pick::Fixed, Instant::now() + Duration::from_secs(3)));
-    });
-    shot("proof_footer_warnings_960x660", 960.0, 660.0, |a| {
-        a.shared
-            .set_startup_warning("The tray icon could not be created.".to_string());
-        *lock_write(&a.shared.hotkey_conflict) =
-            Some("Emergency stop key is taken by another app".to_string());
-        a.save_error = Some("Settings could not be saved.".to_string());
-    });
-    shot("proof_footer_warnings_380x480", 380.0, 480.0, |a| {
-        a.shared
-            .set_startup_warning("The tray icon could not be created.".to_string());
-        *lock_write(&a.shared.hotkey_conflict) =
-            Some("Emergency stop key is taken by another app".to_string());
-        a.save_error = Some("Settings could not be saved.".to_string());
-    });
-    shot("proof_toast_long_380x480", 380.0, 480.0, |a| {
-        a.toast = Some((
-            "F12 can't be the click target — Ctrl + Shift + F12 is the emergency stop. Press another key."
-                .to_string(),
-            Instant::now(),
-        ));
-    });
-    shot("proof_settings_light_960x660", 960.0, 660.0, |a| {
-        a.tab = Tab::Settings;
-        lock_write(&a.shared.config).app.dark_theme = false;
-    });
-    shot("proof_clicker_320x480", 320.0, 480.0, |_| {});
-    shot("proof_settings_320x480", 320.0, 480.0, |a| {
-        a.tab = Tab::Settings;
-    });
-    shot("proof_advanced_320x480", 320.0, 480.0, |a| {
-        a.tab = Tab::Advanced;
-    });
-    shot_tabs("proof_focus_tab1_960x660", 960.0, 660.0, |_| {}, 1);
-    shot_tabs("proof_focus_tab8_960x660", 960.0, 660.0, |_| {}, 8);
-}
-
 #[test]
 #[ignore]
 fn snapshots() {
-    if std::env::var_os("KLICK_PROOF").is_some() {
-        proof_shots();
-        return;
-    }
     if std::env::var_os("KLICK_PREVIEW_ONLY").is_some() {
         shot("clicker_preview", DEFAULT_W, DEFAULT_H, |_| {});
         shot("advanced_preview", DEFAULT_W, DEFAULT_H, |app| {
@@ -1212,6 +823,15 @@ fn snapshots() {
         }
     });
     shot("advanced", w, h, |a| a.tab = Tab::Advanced);
+    shot("profiles", w, h, |a| a.tab = Tab::Profiles);
+    shot("profiles_light", w, h, |a| {
+        a.tab = Tab::Profiles;
+        lock_write(&a.shared.config).app.dark_theme = false;
+    });
+    shot("settings_light", w, h, |a| {
+        a.tab = Tab::Settings;
+        lock_write(&a.shared.config).app.dark_theme = false;
+    });
     shot("settings", w, h, |a| a.tab = Tab::Settings);
     shot("capture", w, h, |a| {
         a.capture = Some((Instant::now(), true))

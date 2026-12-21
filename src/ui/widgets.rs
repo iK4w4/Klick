@@ -1,12 +1,9 @@
-//! Hand-built widgets in Folio's language, remastered: glass panels,
+//! Hand-built widgets in Folio's language: glass panels,
 //! pill segmented control (gradient for primary switches, quiet tint
 //! for secondary ones), choice chips, Folio switch, accent-gradient
-//! hero button, live stats, sparkline. Paint + interact only; state
-//! rules identical to 0.2.0.
+//! hero button, live stats, sparkline. Paint + interact only.
 
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, FontId, Id, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use super::theme;
 
@@ -20,6 +17,15 @@ fn shadow_rect(ui: &Ui, rect: Rect, radius: f32, shadow: egui::Shadow) {
 /// seam visible around buttons at 125% scaling; one shape lets
 /// egui tessellate the edge once, cleanly.
 pub fn rounded(ui: &Ui, rect: Rect, radius: f32, fill: Color32, stroke: Stroke) {
+    // A 1pt border is 1.25 physical pixels at 125% scaling: it
+    // can never render symmetric (one side 1px, the other 2px-ish
+    // and feathered soft), which read as rough, uneven edges.
+    // Snap hairline borders to exactly one physical pixel.
+    let stroke = if (stroke.width - 1.0).abs() < f32::EPSILON {
+        Stroke::new(1.0 / ui.ctx().pixels_per_point().max(0.5), stroke.color)
+    } else {
+        stroke
+    };
     ui.painter()
         .add(egui::Shape::Rect(egui::epaint::RectShape::new(
             rect,
@@ -88,6 +94,91 @@ pub fn highlight_line(ui: &Ui, rect: Rect, radius: f32, color: Color32) {
             );
         }
     }
+}
+
+/// Optical text centring, shared by every hand-painted control.
+///
+/// `Painter::text` with `Align2::CENTER_CENTER` centres the
+/// *galley rect* (full line height, ascent+descent+leading), not
+/// the ink. At 125% scaling the pixel-rounded row height shifts
+/// the ink up to ~0.8 pt above the control's true centre, which
+/// reads as "text not dead centre" in the tab pill and every
+/// segmented control. These helpers centre the cap-height band
+/// vertically (baseline = centre + cap_height/2, so labels in a
+/// row keep one shared baseline) and the ink width horizontally
+/// (side bearings differ per label). Cap height is measured from
+/// a laid-out "H" in the same font, so it tracks the bundled
+/// Inter subset and any size/scaling exactly.
+fn cap_height(painter: &egui::Painter, font: &FontId) -> f32 {
+    let g = painter.layout_no_wrap("H".to_string(), font.clone(), Color32::WHITE);
+    match g.rows.first().and_then(|r| r.row.glyphs.first()) {
+        Some(glyph) => {
+            let baseline = g.rows[0].pos.y + glyph.pos.y;
+            (baseline - g.mesh_bounds.top()).max(1.0)
+        }
+        None => font.size * 0.72,
+    }
+}
+
+/// Paint `text` optically centred on `centre`. Returns ink width.
+pub fn paint_centered(
+    painter: &egui::Painter,
+    centre: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    let ink_w = galley.mesh_bounds.width();
+    paint_optical(painter, centre, &galley, &font, color, true);
+    ink_w
+}
+
+/// Paint `text` with its ink left edge at `left` and the
+/// cap-height band centred on `centre_y`. Returns ink width.
+pub fn paint_left_centered(
+    painter: &egui::Painter,
+    left: f32,
+    centre_y: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    let ink_w = galley.mesh_bounds.width();
+    let centre = Pos2::new(left + ink_w / 2.0, centre_y);
+    paint_optical(painter, centre, &galley, &font, color, true);
+    ink_w
+}
+
+/// Ink width of `text` in `font` (for centring icon+text groups).
+pub fn ink_width(painter: &egui::Painter, text: &str, font: FontId) -> f32 {
+    painter
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+        .mesh_bounds
+        .width()
+}
+
+fn paint_optical(
+    painter: &egui::Painter,
+    centre: Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    font: &FontId,
+    color: Color32,
+    _centre_x: bool,
+) {
+    let baseline = galley
+        .rows
+        .first()
+        .and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y))
+        .unwrap_or(galley.rect.height() * 0.8);
+    // Galley origin that puts the ink centre on `centre.x` and
+    // the cap band centre on `centre.y`.
+    let origin = Pos2::new(
+        centre.x - galley.mesh_bounds.center().x,
+        centre.y + cap_height(painter, font) / 2.0 - baseline,
+    );
+    painter.galley(origin, galley.clone(), color);
 }
 
 /// Bold font shrunk just enough for `label` to fit `max_w`.
@@ -164,6 +255,28 @@ pub fn gradient_rect(ui: &Ui, rect: Rect, radius: f32, from: Color32, to: Color3
     let n = pts.len() as u32;
     for i in 0..n {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    // Feathered edge ring: a raw mesh gets no anti-aliasing from
+    // the tessellator (only Path/Rect shapes do), so the curved
+    // edge stair-stepped visibly at 125% scaling — the selected
+    // tab segment and START looked jagged. An outer ring pushed
+    // ~1 physical pixel out along each point's normal from the
+    // centre, fading to transparent, is the same trick epaint's
+    // fill_closed_path uses.
+    let feather = 1.0 / ui.ctx().pixels_per_point().max(0.5);
+    let ring_start = mesh.vertices.len() as u32;
+    for p in &pts {
+        let dir = (*p - centre).normalized();
+        let outer = *p + dir * feather;
+        mesh.colored_vertex(outer, color_at(*p).gamma_multiply(0.0));
+    }
+    for i in 0..n {
+        let a = 1 + i;
+        let b = 1 + (i + 1) % n;
+        let a2 = ring_start + i;
+        let b2 = ring_start + (i + 1) % n;
+        mesh.add_triangle(a, a2, b);
+        mesh.add_triangle(b, a2, b2);
     }
     ui.painter().add(egui::Shape::Mesh(mesh.into()));
 }
@@ -583,10 +696,10 @@ fn segmented_styled<T: Copy + PartialEq>(
         };
         let color = lerp_color(base, chosen, under);
         let font = fit_bold(ui, label, 12.0, (seg_w - 10.0).max(24.0));
-        painter.text(
+        paint_centered(
+            &painter,
             r.center() + Vec2::new(0.0, 0.5 * pressed),
-            Align2::CENTER_CENTER,
-            *label,
+            label,
             font,
             color,
         );
@@ -737,9 +850,9 @@ fn chip_inner(
     let font = fit_bold(ui, label, 12.0, (w - 12.0).max(20.0));
     let mut color = lerp_color(theme::muted_text(dark), theme::strong_text(dark), hover);
     color = lerp_color(color, theme::accent_text(dark), chosen);
-    ui.painter().text(
+    paint_centered(
+        ui.painter(),
         rect.center() + Vec2::new(0.0, 0.5 * pressed),
-        Align2::CENTER_CENTER,
         label,
         font,
         color,
@@ -850,14 +963,15 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
         theme::on_accent(dark)
     };
     let font = FontId::new(17.0, egui::FontFamily::Name("bold".into()));
-    let text_w = painter
-        .layout_no_wrap(label.to_string(), font.clone(), fg)
-        .size()
-        .x;
-    let group_w = 20.0 + 12.0 + text_w;
+    let text_w = ink_width(&painter, label, font.clone());
+    // Centre the ink group, not an assumed slot: the play
+    // triangle's ink is 15 wide, the stop square 11 — the old
+    // fixed 20-wide slot pushed the whole group ~2pt right.
+    let icon_w = if running { 11.0 } else { 15.0 };
+    let group_w = icon_w + 12.0 + text_w;
     let left = rect.center().x - group_w / 2.0;
     let content_y = rect.center().y + 0.5 * pressed;
-    let icon_center = Pos2::new(left + 10.0, content_y);
+    let icon_center = Pos2::new(left + icon_w / 2.0, content_y);
     if running {
         painter.rect_filled(
             Rect::from_center_size(icon_center, Vec2::splat(11.0)),
@@ -867,19 +981,13 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
     } else {
         let s = 7.0;
         let pts = vec![
-            Pos2::new(icon_center.x - s, icon_center.y - s),
-            Pos2::new(icon_center.x - s, icon_center.y + s),
-            Pos2::new(icon_center.x + s + 1.0, icon_center.y),
+            Pos2::new(icon_center.x - s - 0.5, icon_center.y - s),
+            Pos2::new(icon_center.x - s - 0.5, icon_center.y + s),
+            Pos2::new(icon_center.x + s + 0.5, icon_center.y),
         ];
         painter.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
     }
-    painter.text(
-        Pos2::new(left + 32.0, content_y),
-        Align2::LEFT_CENTER,
-        label,
-        font,
-        fg,
-    );
+    paint_left_centered(&painter, left + icon_w + 12.0, content_y, label, font, fg);
 
     if resp.has_focus() && enabled {
         focus_ring_color(
@@ -940,39 +1048,35 @@ pub fn stat_row(ui: &mut Ui, dark: bool, stats: [(String, &str, String); 3]) {
         // minimum width) so neighbouring columns never collide.
         let value_font = fit_bold(ui, value, 24.0, (col_w - 10.0).max(30.0));
         let unit_font = FontId::new(10.5, egui::FontFamily::Proportional);
-        let value_w = painter
-            .layout_no_wrap(value.clone(), value_font.clone(), theme::strong_text(dark))
-            .size()
-            .x;
+        let value_w = ink_width(painter, value, value_font.clone());
         let unit_w = if unit.is_empty() {
             0.0
         } else {
-            3.0 + painter
-                .layout_no_wrap(unit.clone(), unit_font.clone(), theme::muted_text(dark))
-                .size()
-                .x
+            3.0 + ink_width(painter, unit, unit_font.clone())
         };
         let left = cx - (value_w + unit_w) / 2.0;
-        painter.text(
-            Pos2::new(left, rect.top() + 15.0),
-            Align2::LEFT_CENTER,
-            value.clone(),
+        paint_left_centered(
+            painter,
+            left,
+            rect.top() + 15.0,
+            value,
             value_font,
             theme::strong_text(dark),
         );
         if !unit.is_empty() {
-            painter.text(
-                Pos2::new(left + value_w + 3.0, rect.top() + 19.0),
-                Align2::LEFT_CENTER,
-                unit.clone(),
+            paint_left_centered(
+                painter,
+                left + value_w + 3.0,
+                rect.top() + 19.0,
+                unit,
                 unit_font,
                 theme::muted_text(dark),
             );
         }
-        painter.text(
+        paint_centered(
+            painter,
             Pos2::new(cx, rect.top() + 40.0),
-            Align2::CENTER_CENTER,
-            *label,
+            label,
             FontId::new(10.5, egui::FontFamily::Proportional),
             theme::faint_text(dark),
         );
@@ -1122,12 +1226,10 @@ pub fn progress_bar(ui: &mut Ui, dark: bool, frac: f32) {
 /// Status chip: glass pill, dot + label.
 pub fn status_pill(ui: &mut Ui, dark: bool, running: bool, text: &str) {
     let font = FontId::new(11.0, egui::FontFamily::Name("bold".into()));
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), theme::muted_text(dark))
-        .size()
-        .x;
-    let w = text_w + 34.0;
+    let text_w = ink_width(ui.painter(), text, font.clone());
+    // Equal ink pads: dot ink starts 9.8 from the left edge,
+    // so the right pad matches at 9.8 (was 12, group sat left).
+    let w = text_w + 31.8;
     let h = 28.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, text));
@@ -1149,9 +1251,10 @@ pub fn status_pill(ui: &mut Ui, dark: bool, running: bool, text: &str) {
     );
     let dot = lerp_color(theme::faint_text(dark), theme::accent(dark), active);
     painter.circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 3.2, dot);
-    painter.text(
-        Pos2::new(rect.left() + 22.0, rect.center().y),
-        Align2::LEFT_CENTER,
+    paint_left_centered(
+        painter,
+        rect.left() + 22.0,
+        rect.center().y,
         text,
         font,
         lerp_color(theme::muted_text(dark), theme::accent_text(dark), active),

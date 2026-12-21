@@ -1,6 +1,6 @@
 //! Klick — the whole window.
 //!
-//! Three tabs, one system (remastered round 3):
+//! Four tabs, one system:
 //! **Clicker** is a run deck — speed as the hero number, START under
 //! it, live stats and the test pad in the same panel; what is pressed,
 //! where and when to stop sit in a quiet setup panel beside it.
@@ -37,7 +37,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Fixed inner size in logical points. This is the safe frame
-/// from the approved screenshot: exactly this size on any display
+/// exactly this size on any display
 /// whose work area can contain the framed window.
 pub const DEFAULT_W: f32 = 960.0;
 pub const DEFAULT_H: f32 = 660.0;
@@ -141,13 +141,35 @@ fn screen_rect_px(ctx: &egui::Context, rect: egui::Rect) -> egui::Rect {
 pub enum Tab {
     Clicker,
     Advanced,
+    Profiles,
     Settings,
 }
 
+/// What the Profiles tab asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileAction {
+    /// Save the live profile under the typed name.
+    Save,
+    /// Load / delete a named profile straight from the list
+    /// row (the name travels with the action).
+    LoadNamed(String),
+    DeleteNamed(String),
+}
+
+/// A destructive profile action waiting for its second,
+/// confirming click (same pattern as Reset all): overwriting
+/// a saved profile, or deleting one. Expires after 5 s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileArmed {
+    Overwrite(String),
+    Delete(String),
+}
+
 impl Tab {
-    const ALL: [(Tab, &'static str); 3] = [
+    const ALL: [(Tab, &'static str); 4] = [
         (Tab::Clicker, "Clicker"),
         (Tab::Advanced, "Advanced"),
+        (Tab::Profiles, "Profiles"),
         (Tab::Settings, "Settings"),
     ];
 }
@@ -176,15 +198,25 @@ struct LiveText {
     busy: bool,
     toast_active: bool,
     reset_armed: bool,
+    /// A profile notice or armed confirm is showing on the
+    /// Profiles tab and must expire on its own.
+    profile_notice_active: bool,
     settings_tab: bool,
     /// Age of the last hotkey press, ms (`None` = no press yet).
     last_press_age_ms: Option<u64>,
     trigger_held: bool,
     /// A fixed-frame size/position correction is still owed.
     frame_pending: bool,
+    /// Settings are waiting for their deferred save retry.
+    save_pending: bool,
 }
 
 fn live_repaint_interval(live: LiveText) -> Option<Duration> {
+    if live.save_pending {
+        // Even hidden: the deferred save retry must not rely
+        // on a delayed repaint that can be dropped.
+        return Some(Duration::from_millis(500));
+    }
     if !live.window_visible {
         return None;
     }
@@ -195,6 +227,7 @@ fn live_repaint_interval(live: LiveText) -> Option<Duration> {
     if live.running
         || live.toast_active
         || live.reset_armed
+        || live.profile_notice_active
         || (live.settings_tab && (fresh_press || live.trigger_held))
     {
         return Some(Duration::from_millis(100));
@@ -440,15 +473,14 @@ pub struct App {
     /// Click test pad: recent click times seen inside the pad.
     pad_clicks: std::collections::VecDeque<Instant>,
     pad_total: u64,
-    /// Measured natural content height per layout slot (two
-    /// panels x three tabs, then single-column x three): the
+    /// Measured natural content height per layout slot: the
     /// height the content takes with no flex distribution.
     /// Flex extra is panel height minus this, computed fresh
     /// every frame; the measurement itself subtracts the
     /// applied distribution, so it stays true at any size.
     /// Estimates seed frame 1; measurement corrects them on
     /// frame 2.
-    panel_natural: [f32; 9],
+    panel_natural: [f32; 13],
     /// Last frame's two-panel geometry for layout regression
     /// tests: (content top, content bottom drawn, inner height)
     /// per panel, plus the Clicker setup sections' rects, the
@@ -468,6 +500,18 @@ pub struct App {
     /// can never move the Click rows or the limits. Measured
     /// from the previous frame; the seed only shapes frame 1.
     where_rest: f32,
+    /// Profile-card UI state: the pending save name typed in
+    /// the card's field, and the transient confirmation the
+    /// card shows after a save/load/delete (expiry-checked).
+    profile_name: String,
+    profile_notice: Option<(String, Instant)>,
+    /// Destructive profile action armed for its confirming
+    /// second click, with when it was armed (5 s expiry).
+    profile_armed: Option<(ProfileArmed, Instant)>,
+    /// Profile action clicked last frame, executed at the top
+    /// of the next Profiles draw so the saved list and notice
+    /// refresh in the same frame the action lands.
+    pending_profile_action: Option<ProfileAction>,
 }
 
 impl App {
@@ -625,7 +669,8 @@ impl App {
             pad_clicks: std::collections::VecDeque::new(),
             pad_total: 0,
             panel_natural: [
-                511.0, 486.0, 436.0, 433.0, 463.0, 501.0, 1050.0, 860.0, 1010.0,
+                511.0, 486.0, 436.0, 433.0, 463.0, 501.0, 1050.0, 860.0, 1010.0, 500.0, 400.0,
+                486.0, 486.0,
             ],
             panel_spans: [(0.0, 0.0, 0.0); 2],
             section_rects: [None; 3],
@@ -635,6 +680,10 @@ impl App {
             #[cfg(test)]
             flex_stretch_override: None,
             where_rest: 392.0, // 486 inner - 94 details at 960x660
+            profile_name: String::new(),
+            profile_notice: None,
+            profile_armed: None,
+            pending_profile_action: None,
         }
     }
 
@@ -650,6 +699,10 @@ impl App {
         self.shared.request_exit();
         self.disarm_capture();
         engine::release_all_buttons(&self.shared);
+        // Leaving while a named auto-switch profile is active
+        // must not make it permanent: the pre-switch setup is
+        // what gets saved.
+        self.shared.auto_restore();
         self.save_now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -731,6 +784,124 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    fn profile_say(&mut self, msg: String) {
+        self.profile_notice = Some((msg, Instant::now()));
+    }
+
+    /// Is this destructive action armed and still fresh?
+    fn profile_is_armed(&self, armed: &ProfileArmed) -> bool {
+        self.profile_armed
+            .as_ref()
+            .is_some_and(|(a, at)| a == armed && at.elapsed() < Duration::from_secs(5))
+    }
+
+    /// Save / load / delete named profiles. The Profiles tab
+    /// queues these; they run at the top of its next draw so
+    /// the saved list refreshes in the same frame. Every path
+    /// reports through the card's notice line and never touches
+    /// a live run. Overwriting or deleting takes a second,
+    /// confirming click (the Reset all pattern) — no silent
+    /// data loss.
+    fn profile_action(&mut self, action: ProfileAction) {
+        if self.shared.is_running() {
+            self.profile_armed = None;
+            self.profile_say(
+                "Stop the run first — a profile cannot change a live setup.".to_string(),
+            );
+            return;
+        }
+        match action {
+            ProfileAction::Save => {
+                let name = self.profile_name.trim().to_string();
+                if name.is_empty() {
+                    self.profile_say("Type a profile name first.".to_string());
+                    return;
+                }
+                let safe = match crate::profiles::validate_name(&name) {
+                    Ok(safe) => safe,
+                    Err(why) => {
+                        self.profile_say(why.to_string());
+                        return;
+                    }
+                };
+                if crate::profiles::profile_exists(&safe)
+                    && !self.profile_is_armed(&ProfileArmed::Overwrite(safe.clone()))
+                {
+                    self.profile_armed =
+                        Some((ProfileArmed::Overwrite(safe.clone()), Instant::now()));
+                    self.profile_say(format!(
+                        "Profile “{safe}” already exists. Press Save again to overwrite it."
+                    ));
+                    return;
+                }
+                self.profile_armed = None;
+                // Re-check after the disk probe: a run that
+                // started meanwhile locks profile changes.
+                if self.shared.is_running() {
+                    self.profile_say(
+                        "Stop the run first — a profile cannot change a live setup.".to_string(),
+                    );
+                    return;
+                }
+                let profile = lock_read(&self.shared.profile).clone();
+                match crate::profiles::save_profile(&safe, &profile) {
+                    Ok(()) => {
+                        self.profile_name = safe.clone();
+                        self.profile_say(format!("Saved profile “{safe}”."));
+                    }
+                    Err(e) => {
+                        crate::diag::log(&format!("Klick: profile save failed: {e}"));
+                        self.profile_say("The profile could not be saved.".to_string());
+                    }
+                }
+            }
+            ProfileAction::LoadNamed(name) => {
+                self.profile_armed = None;
+                match crate::profiles::load_profile(&name) {
+                    Some(profile) => {
+                        // The swap re-checks `is_running` under
+                        // the transition lock, so a run that
+                        // started during the disk read is never
+                        // swapped under.
+                        if self.shared.replace_profile_if_stopped(profile) {
+                            self.mark_dirty();
+                            self.profile_say(format!(
+                                "Loaded profile “{name}”. Your previous setup was replaced."
+                            ));
+                        } else {
+                            self.profile_say(
+                                "Stop the run first — a profile cannot change a live setup."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    None => {
+                        self.profile_say(format!("No profile named “{name}” is saved."));
+                    }
+                }
+            }
+            ProfileAction::DeleteNamed(name) => {
+                if !self.profile_is_armed(&ProfileArmed::Delete(name.clone())) {
+                    self.profile_armed = Some((ProfileArmed::Delete(name.clone()), Instant::now()));
+                    self.profile_say(format!("Press Delete again to delete profile “{name}”."));
+                    return;
+                }
+                self.profile_armed = None;
+                if self.shared.is_running() {
+                    self.profile_say(
+                        "Stop the run first — a profile cannot change a live setup.".to_string(),
+                    );
+                    return;
+                }
+                if crate::profiles::delete_profile(&name) {
+                    self.profile_say(format!("Deleted profile “{name}”."));
+                } else {
+                    self.profile_say(format!("No profile named “{name}” is saved."));
+                }
+            }
+        }
     }
 
     fn toggle_run(&mut self) {
@@ -1128,6 +1299,10 @@ impl App {
         if self.shared.is_running() {
             self.shared.stop(None);
         }
+        // Clear any owed auto-switch restore first, or the
+        // watcher writes the pre-switch setup back over the
+        // defaults below.
+        self.shared.auto_restore();
         let mut fresh = Profile::default();
         fresh.clamp();
         *lock_write(&self.shared.profile) = fresh.clone();
@@ -1151,6 +1326,10 @@ impl App {
         } else {
             self.start_with_windows = crate::startup::is_start_with_windows();
         }
+        // All-time totals reset with everything else: they
+        // live in the config, which was just defaulted above.
+        self.profile_armed = None;
+        self.pending_profile_action = None;
         lock_mutex(&self.shared.stats).last_run = None;
         *lock_write(&self.shared.auto_stop_reason) = None;
         // Stale run warnings must not survive a full reset.
@@ -1190,6 +1369,28 @@ impl App {
         }
     }
 
+    /// All-time totals for the hero line: what finished runs
+    /// banked in the config, plus the live run while it runs.
+    fn all_time_totals(&self, running: bool, run_clicks: u64, elapsed_s: f64) -> (u64, u64) {
+        let (clicks, seconds, fraction_ms) = {
+            let cfg = lock_read(&self.shared.config);
+            (
+                cfg.app.session_clicks,
+                cfg.app.session_seconds,
+                cfg.app.session_fraction_ms,
+            )
+        };
+        if running {
+            let live_ms = u64::from(fraction_ms) + (elapsed_s.max(0.0) * 1000.0) as u64;
+            (
+                clicks.saturating_add(run_clicks),
+                seconds.saturating_add(live_ms / 1000),
+            )
+        } else {
+            (clicks, seconds)
+        }
+    }
+
     fn busy(&self) -> bool {
         self.capture.is_some() || self.pick.is_some()
     }
@@ -1210,6 +1411,15 @@ impl App {
                 .as_ref()
                 .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)),
             reset_armed: self.reset_armed.is_some(),
+            profile_notice_active: self.tab == Tab::Profiles
+                && (self
+                    .profile_notice
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(5250))
+                    || self
+                        .profile_armed
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(5250))),
             settings_tab: self.tab == Tab::Settings,
             last_press_age_ms: {
                 let last = crate::hotkey::LAST_PRESS_MS.load(Ordering::Relaxed);
@@ -1218,6 +1428,7 @@ impl App {
             trigger_held: crate::hotkey::TRIGGER_DOWN.load(Ordering::Relaxed)
                 || crate::hotkey::target_down(&trigger),
             frame_pending: self.frame_mismatch_pending || self.frame_position_pending,
+            save_pending: self.shared.dirty.load(Ordering::SeqCst),
         };
         let interval = live_repaint_interval(live);
         if let Some(interval) = interval {
@@ -1253,9 +1464,10 @@ impl App {
             egui::Color32::WHITE,
         );
         if width >= 600.0 {
-            painter.text(
-                egui::pos2(rect.left() + 36.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
+            widgets::paint_left_centered(
+                &painter,
+                rect.left() + 36.0,
+                rect.center().y,
                 "Klick",
                 egui::FontId::new(15.0, egui::FontFamily::Name("bold".into())),
                 theme::strong_text(dark),
@@ -1265,15 +1477,11 @@ impl App {
         // chip (right) allow: at 380 the old fixed 180 squeezed the
         // three labels into each other.
         let status_text = if running { "Clicking" } else { "Ready" };
-        let status_w = painter
-            .layout_no_wrap(
-                status_text.to_string(),
-                egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
-                theme::muted_text(dark),
-            )
-            .size()
-            .x
-            + 34.0;
+        let status_w = widgets::ink_width(
+            &painter,
+            status_text,
+            egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
+        ) + 31.8;
         let left_reserve = if width >= 600.0 { 92.0 } else { 36.0 };
         let max_pill = 2.0 * (width / 2.0 - left_reserve).min(width / 2.0 - status_w - 10.0);
         let pill_w = (width * 0.42).clamp(210.0, 336.0).min(max_pill.max(150.0));
@@ -1737,16 +1945,19 @@ impl App {
                     // Fractions of the extra, normalized with
                     // the spacing share (0.671) to sum to 1:
                     // pad 0.168 + two gaps 0.0805 each. Same
-                    // proportions the approved look converged
+                    // proportions the layout converged
                     // to, now exact by construction.
                     let pad_grow = (extra * 0.168).clamp(-10.0, 64.0);
                     let gap = (extra * 0.0805).clamp(-6.0, 32.0);
                     enabled_ui(ui, !running, |ui| {
                         app_self.speed_card(ui, dark, p, app, true);
                     });
-                    ui.add_space(14.0 + gap);
+                    ui.add_space(10.0 + gap);
                     app_self.hero_card(ui, dark, p, true);
-                    ui.add_space(12.0 + gap);
+                    ui.add_space(8.0 + gap);
+                    // The pad keeps its full 58pt: the all-time
+                    // line's height is reclaimed from the deck
+                    // gaps and hero spacing, not from the pad.
                     app_self.test_pad(ui, dark, p.click.target, 58.0 + pad_grow);
                     // Run warnings are an overlay banner (see
                     // warning_banner): in flow below the pad they
@@ -1810,9 +2021,9 @@ impl App {
             enabled_ui(ui, !running, |ui| {
                 self.speed_card(ui, dark, p, app, true);
             });
-            ui.add_space(14.0);
+            ui.add_space(10.0);
             self.hero_card(ui, dark, p, true);
-            ui.add_space(12.0);
+            ui.add_space(8.0);
             self.test_pad(ui, dark, p.click.target, 58.0);
         });
         enabled_ui(ui, !running, |ui| {
@@ -2051,16 +2262,16 @@ impl App {
                 self.pad_clicks.len()
             )
         };
-        painter.text(
+        widgets::paint_centered(
+            painter,
             rect.center() - egui::vec2(0.0, 9.0),
-            egui::Align2::CENTER_CENTER,
-            title,
+            &title,
             egui::FontId::new(13.5, egui::FontFamily::Name("bold".into())),
             theme::strong_text(dark),
         );
-        painter.text(
+        widgets::paint_centered(
+            painter,
             rect.center() + egui::vec2(0.0, 11.0),
-            egui::Align2::CENTER_CENTER,
             if wanted.is_none() {
                 "The test pad counts mouse clicks; you picked a key"
             } else if self.pad_total == 0 {
@@ -2217,11 +2428,42 @@ impl App {
                     (clock(secs), "time", String::new()),
                 ],
             );
+            // All-time totals: every finished run banks its
+            // clicks and time into the settings file, so this
+            // line adds up across runs and restarts (the live
+            // run counts too, while it runs). One quiet line
+            // under the hero numbers; reserved height so
+            // toggling nothing ever moves the pad.
+            ui.add_space(1.0);
+            let (all_clicks, all_seconds) = self.all_time_totals(running, run_clicks, elapsed_s);
+            let session_line = format!(
+                "All time: {} clicks · {}",
+                group(all_clicks),
+                clock(all_seconds as f64)
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 16.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), 16.0));
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(session_line.clone())
+                                    .size(10.5)
+                                    .color(theme::faint_text(dark)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(session_line);
+                    });
+                },
+            );
             // Fixed layout: the chart, the progress bar (when a
             // limit is on) and one status line are ALWAYS drawn, idle or
             // running, so starting a run never pushes the test pad and
             // the cards below it down under the pointer.
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             // Samples are presses/sec, so the target is too
             // (Double = 2 presses per cycle); after the run it
             // stays at the run's own target instead of following
@@ -3212,6 +3454,361 @@ impl App {
         self.flex_record(ui, 7, y0, y1, 3.0 * (gap - theme::card_gap()));
     }
 
+    // ------------------------------------------------------------------
+    // Profiles tab: named setups, save/load/delete, and the
+    // auto-switch. Same two full-height panels as every other
+    // tab in a wide window (saved profiles left, auto-switch
+    // right); stacked cards when narrow. The live profile is
+    // never edited here, only swapped.
+    // ------------------------------------------------------------------
+
+    fn tab_profiles(&mut self, ui: &mut Ui, dark: bool) {
+        // Execute last frame's click before drawing, so the
+        // saved list and notice below already show its result
+        // in this frame — never a stale list for one frame.
+        if let Some(action) = self.pending_profile_action.take() {
+            self.profile_action(action);
+        }
+        // Expired armed confirms clear visibly (the live
+        // repaint schedule ticks while one is showing).
+        if self
+            .profile_armed
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.profile_armed = None;
+        }
+        // The auto-switch state rides in the config, not the
+        // profile copy this tab draws from.
+        let mut app = lock_read(&self.shared.config).app.clone();
+        let app_before = app.clone();
+        if ui.available_width() >= TWO_COL_MIN {
+            self.two_panels(
+                ui,
+                dark,
+                PanelLayout {
+                    slots: (11, 12),
+                    est_gaps: (5.0, 9.0),
+                    spacing_share: (0.0, 1.0),
+                    base_spacing: (4.0, 4.0),
+                },
+                &mut app,
+                |app_self, ui, _extra, inner_h, _app| {
+                    // The list takes whatever height the rest of
+                    // the card leaves, like the Where viewport:
+                    // the panel fills the frame at any profile
+                    // count and the save row never moves.
+                    let list_h = (inner_h - 104.0).clamp(80.0, 720.0);
+                    app_self.profiles_main_card(ui, dark, true, list_h);
+                    (list_h - 180.0, None)
+                },
+                |app_self, ui, _extra, _inner_h, app| {
+                    app_self.profiles_auto_card(ui, dark, app, true);
+                    app_self.divider(ui, dark);
+                    app_self.profiles_about_card(ui, dark, true);
+                    (0.0, None)
+                },
+            );
+        } else {
+            let height = ui.available_height();
+            let extra = self.flex_extra_single(10, height);
+            let gap = (theme::card_gap() + extra / 2.0).clamp(6.0, 32.0);
+            let y0 = ui.cursor().top();
+            self.profiles_main_card(ui, dark, false, 180.0);
+            ui.add_space(gap);
+            self.profiles_auto_card(ui, dark, &mut app, false);
+            ui.add_space(gap);
+            self.profiles_about_card(ui, dark, false);
+            let y1 = ui.cursor().top();
+            self.flex_record(ui, 10, y0, y1, 2.0 * (gap - theme::card_gap()));
+        }
+        if app != app_before {
+            // Same bookkeeping guard as the main write-back:
+            // totals/snapshot changed under this frame win.
+            let mut cfg = lock_write(&self.shared.config);
+            app.session_clicks = cfg.app.session_clicks;
+            app.session_seconds = cfg.app.session_seconds;
+            app.session_fraction_ms = cfg.app.session_fraction_ms;
+            app.auto_restore_profile = cfg.app.auto_restore_profile.clone();
+            cfg.app = app.clone();
+            drop(cfg);
+            self.mark_dirty();
+        }
+    }
+
+    /// The saved-profiles card: list, save, load, delete.
+    /// `list_h` is the list viewport height (the panel's flex
+    /// share in a wide window, fixed when stacked).
+    fn profiles_main_card(&mut self, ui: &mut Ui, dark: bool, bare: bool, list_h: f32) {
+        // Every action is locked while a run is live (a swap
+        // mid-run would change the target/trigger under the
+        // engine).
+        let running = self.shared.is_running();
+        let mut name_buf = self.profile_name.clone();
+        let mut action: Option<ProfileAction> = None;
+        let saved = crate::profiles::list_profiles();
+        section(ui, dark, bare, |ui| {
+            ui.label(theme::caption("Saved profiles", dark));
+            ui.add_space(8.0);
+            // Fixed-height list viewport: empty or 64 profiles,
+            // the save row and notice never move, and a long
+            // list scrolls inside its own area only.
+            // The list lives in a recessed well that fills the
+            // panel: empty state centred in it, rows inset from
+            // its edges — never a void with text in one corner.
+            let (well, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), list_h),
+                egui::Sense::hover(),
+            );
+            widgets::rounded(
+                ui,
+                well,
+                theme::inner_r(),
+                theme::field_fill(dark),
+                egui::Stroke::new(1.0, theme::border(dark)),
+            );
+            let inner = well.shrink2(egui::vec2(10.0, 8.0));
+            {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                let ui = &mut child;
+                ui.set_min_size(inner.size());
+                if saved.is_empty() {
+                    let centre = inner.center();
+                    widgets::paint_centered(
+                        ui.painter(),
+                        centre - egui::vec2(0.0, 22.0),
+                        "Nothing saved yet",
+                        egui::FontId::new(13.5, egui::FontFamily::Name("bold".into())),
+                        theme::strong_text(dark),
+                    );
+                    widgets::paint_centered(
+                        ui.painter(),
+                        centre + egui::vec2(0.0, 2.0),
+                        "Set up a clicker the way you like it,",
+                        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                        theme::muted_text(dark),
+                    );
+                    widgets::paint_centered(
+                        ui.painter(),
+                        centre + egui::vec2(0.0, 20.0),
+                        "give it a name below, and press Save.",
+                        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                        theme::muted_text(dark),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("kc_profile_list")
+                        .max_height(inner.height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for name in &saved {
+                                let delete_armed =
+                                    self.profile_is_armed(&ProfileArmed::Delete(name.clone()));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.set_width((ui.available_width() - 136.0).max(60.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(name)
+                                                    .size(12.5)
+                                                    .color(theme::strong_text(dark)),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(name);
+                                    });
+                                    if quiet_button(
+                                        ui,
+                                        dark,
+                                        "Load",
+                                        !running,
+                                        Some(56.0),
+                                        None,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        action = Some(ProfileAction::LoadNamed(name.clone()));
+                                    }
+                                    if quiet_button_styled(
+                                        ui,
+                                        dark,
+                                        if delete_armed { "Sure?" } else { "Delete" },
+                                        !running,
+                                        Some(64.0),
+                                        None,
+                                        false,
+                                        delete_armed,
+                                    )
+                                    .clicked()
+                                    {
+                                        action = Some(ProfileAction::DeleteNamed(name.clone()));
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
+            ui.add_space(8.0);
+            let save_armed = {
+                let typed = name_buf.trim();
+                !typed.is_empty()
+                    && self.profile_is_armed(&ProfileArmed::Overwrite(
+                        crate::profiles::sanitize_name(typed),
+                    ))
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let field_w = (ui.available_width() - 98.0).max(120.0);
+                ui.add_sized(
+                    [field_w, 34.0],
+                    egui::TextEdit::singleline(&mut name_buf)
+                        // Stock singleline text hugs the top of a
+                        // 34pt field (measured 2-3px high, off
+                        // baseline from its label); centre it.
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text("Profile name")
+                        .desired_width(field_w),
+                );
+                if quiet_button_styled(
+                    ui,
+                    dark,
+                    if save_armed { "Save again" } else { "Save" },
+                    !running,
+                    Some(90.0),
+                    None,
+                    false,
+                    save_armed,
+                )
+                .clicked()
+                {
+                    action = Some(ProfileAction::Save);
+                }
+            });
+            // Typing a name is not a settings edit: it never
+            // marks dirty or rewrites the config per keystroke.
+            // The field itself is length-bounded.
+            crate::config::truncate_chars(&mut name_buf, 64);
+            self.profile_name = name_buf;
+            if let Some(action) = action {
+                self.pending_profile_action = Some(action);
+                ui.ctx().request_repaint();
+            }
+            // Notice line, reserved height: a save/load never
+            // moves anything below it. Auto-expires (the live
+            // repaint schedule ticks while it shows).
+            let mut notice = String::new();
+            if let Some((msg, at)) = &self.profile_notice {
+                if at.elapsed() < Duration::from_secs(5) {
+                    notice = msg.clone();
+                } else {
+                    self.profile_notice = None;
+                }
+            }
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), 18.0));
+                    let (text, color) = if notice.is_empty() {
+                        (
+                            "Profiles are saved beside the settings file and survive restarts.",
+                            theme::muted_text(dark),
+                        )
+                    } else {
+                        (notice.as_str(), theme::accent_text(dark))
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(11.0).color(color)).truncate(),
+                    )
+                    .on_hover_text(text);
+                },
+            );
+        });
+    }
+
+    /// The auto-switch card: window name and armed state. The
+    /// one home for this control (Settings carries no copy).
+    fn profiles_auto_card(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
+        section(ui, dark, bare, |ui| {
+            ui.label(theme::caption("Auto profile switch", dark));
+            ui.add_space(8.0);
+            widgets::switch_row(
+                ui,
+                dark,
+                "Switch by window title",
+                "When the app in front matches the name, the profile saved under that name loads; when it goes away, the setup you had before returns. Off by default. A running clicker is never interrupted.",
+                &mut app.auto_switch_enabled,
+            );
+            row_h(ui, dark, "Window name", 34.0, |ui| {
+                let field = ui.add_sized(
+                    [220.0, 34.0],
+                    egui::TextEdit::singleline(&mut app.auto_switch_window)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text("e.g. Genshin Impact")
+                        .desired_width(220.0),
+                );
+                field.on_hover_text(
+                    "Matched case-insensitively against the window title. Save a profile with the same name first.",
+                );
+            });
+            // Bound the field as typed (characters, never
+            // bytes), matching the config sanitizer.
+            crate::config::truncate_chars(&mut app.auto_switch_window, 128);
+            ui.add_space(2.0);
+            let name = app.auto_switch_window.trim();
+            let status = if !app.auto_switch_enabled {
+                "Off. Nothing switches until you turn this on.".to_string()
+            } else if name.is_empty() {
+                "On, but no window name is set yet.".to_string()
+            } else if crate::profiles::profile_exists(name) {
+                format!("On. Profile “{name}” loads when a matching window comes to the front.")
+            } else {
+                format!("On, but no profile named “{name}” is saved yet — save one with that name.")
+            };
+            widgets::hint(ui, dark, &status);
+            ui.add_space(2.0);
+            widgets::hint(
+                ui,
+                dark,
+                "The watcher checks every half second and only acts while no run is live; a switch that has to wait is retried, not dropped.",
+            );
+        });
+    }
+
+    /// What profiles are and where they live — the right
+    /// panel's second section, so both panels fill the frame.
+    fn profiles_about_card(&mut self, ui: &mut Ui, dark: bool, bare: bool) {
+        section(ui, dark, bare, |ui| {
+            ui.label(theme::caption("About profiles", dark));
+            ui.add_space(8.0);
+            widgets::hint(
+                ui,
+                dark,
+                "A profile is the whole clicker setup — speed, button, trigger, rhythm, position and limits — saved as a plain file in the profiles folder beside the settings file.",
+            );
+            ui.add_space(2.0);
+            widgets::hint(
+                ui,
+                dark,
+                "Loading a profile replaces your current setup. Save the current one first if you want it back.",
+            );
+            ui.add_space(2.0);
+            widgets::hint(
+                ui,
+                dark,
+                "Overwriting or deleting a profile asks for a second click, so a stray press cannot lose a setup.",
+            );
+        });
+    }
+
     fn rhythm_card(&mut self, ui: &mut Ui, dark: bool, p: &mut Profile, bare: bool) {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Rhythm", dark));
@@ -3567,7 +4164,7 @@ impl App {
                 },
             );
             ui.add_space(8.0);
-            // Credit (standing rule): made by iK4w4, with clickable
+            // Credit: made by iK4w4, with clickable
             // Telegram + GitHub buttons carrying the real brand
             // glyphs. The URLs decode from obf.rs only on a click.
             // One grid for the whole block: label on the left edge,
@@ -3863,9 +4460,9 @@ fn centered_text(ui: &mut Ui, dark: bool, text: RichText, height: f32) {
 /// A small muted joining word inside a row ("for", "from", "varies").
 fn joiner(ui: &mut Ui, dark: bool, text: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(42.0, 40.0), egui::Sense::hover());
-    ui.painter().text(
+    widgets::paint_centered(
+        ui.painter(),
         rect.center(),
-        egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::new(11.5, egui::FontFamily::Proportional),
         theme::muted_text(dark),
@@ -3994,11 +4591,7 @@ fn quiet_button_styled(
     danger: bool,
 ) -> Response {
     let font = egui::FontId::new(12.5, egui::FontFamily::Name("bold".into()));
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), theme::strong_text(dark))
-        .size()
-        .x;
+    let text_w = widgets::ink_width(ui.painter(), text, font.clone());
     let icon_w = if icon.is_some() { 14.0 + 8.0 } else { 0.0 };
     let w = width.unwrap_or(text_w + icon_w + 28.0);
     let live = enabled && ui.is_enabled();
@@ -4074,9 +4667,10 @@ fn quiet_button_styled(
         );
         x += icon_w;
     }
-    painter.text(
-        egui::pos2(x, rect.center().y + 0.5 * pressed),
-        egui::Align2::LEFT_CENTER,
+    widgets::paint_left_centered(
+        painter,
+        x,
+        rect.center().y + 0.5 * pressed,
         text,
         font,
         if danger && live {
@@ -4218,9 +4812,9 @@ fn text_button_exact(
     } else {
         theme::faint_text(dark)
     };
-    ui.painter().text(
+    widgets::paint_centered(
+        ui.painter(),
         rect.center() + egui::vec2(0.0, 0.5 * pressed),
-        egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::new(11.5, egui::FontFamily::Name("bold".into())),
         fg,
@@ -4469,6 +5063,7 @@ impl eframe::App for App {
         self.shared.request_exit();
         self.disarm_capture();
         engine::release_all_buttons(&self.shared);
+        self.shared.auto_restore();
         self.save_now();
     }
 
@@ -4520,6 +5115,8 @@ impl eframe::App for App {
             self.cps_hist_target = p.cps() as f32 * per_cycle;
         }
         self.was_running = running;
+        // All-time totals bank in the stop transition itself
+        // (state.rs), so tray/hidden/exit stops all count.
         if self.last_title_running != Some(running) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 if running {
@@ -4742,6 +5339,7 @@ impl App {
                                     self.tab_clicker(ui, dark, &mut profile, &mut app_cfg)
                                 }
                                 Tab::Advanced => self.tab_advanced(ui, dark, &mut profile),
+                                Tab::Profiles => self.tab_profiles(ui, dark),
                                 Tab::Settings => self.tab_settings(ui, dark, &mut app_cfg),
                             });
                         });
@@ -4797,7 +5395,17 @@ impl App {
         }
 
         if app_cfg != app_before {
-            lock_write(&self.shared.config).app = app_cfg.clone();
+            // Bookkeeping the UI does not edit (all-time totals,
+            // the auto-switch snapshot) may have changed under
+            // this frame; never write the stale copy back over
+            // it.
+            let mut cfg = lock_write(&self.shared.config);
+            app_cfg.session_clicks = cfg.app.session_clicks;
+            app_cfg.session_seconds = cfg.app.session_seconds;
+            app_cfg.session_fraction_ms = cfg.app.session_fraction_ms;
+            app_cfg.auto_restore_profile = cfg.app.auto_restore_profile.clone();
+            cfg.app = app_cfg.clone();
+            drop(cfg);
             self.apply_app_settings(&ctx, &app_cfg);
             self.mark_dirty();
         }
@@ -4930,6 +5538,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(live_repaint_interval(hidden), None);
+        // A pending deferred save still ticks while hidden,
+        // so the retry cannot be lost with a dropped repaint.
+        let hidden_save = LiveText {
+            save_pending: true,
+            ..hidden
+        };
+        assert_eq!(
+            live_repaint_interval(hidden_save),
+            Some(Duration::from_millis(500))
+        );
     }
 
     #[test]
@@ -4976,7 +5594,7 @@ mod tests {
 
     #[test]
     fn fixed_frame_is_exactly_the_safe_size() {
-        // Normal/large display: exactly the approved frame.
+        // Normal/large display: exactly the fixed frame.
         assert_eq!(fixed_window_size(None), (960.0, 660.0));
         assert_eq!(fixed_window_size(Some((1920.0, 1040.0))), (960.0, 660.0));
         assert_eq!(fixed_window_size(Some((3840.0, 2160.0))), (960.0, 660.0));

@@ -10,7 +10,7 @@
 //! cursor, and a mint ring + burst at the cursor's tip, centred by
 //! the glyph's bounding box on a 256-unit grid.
 
-/// Which framing of the mark to render. The approved artwork pads
+/// Which framing of the mark to render. The standard artwork pads
 /// the glyph inside its tile; at tray/titlebar sizes (16-32 px)
 /// that padding shrank the glyph to a few pixels and it read
 /// small next to neighbouring icons, so small surfaces use the
@@ -349,7 +349,7 @@ mod tests {
     fn tray_variant_fills_the_frame() {
         // Bright/mint glyph coverage at 16 px: the full-frame
         // variant must cover clearly more of the canvas than the
-        // padded approved mark (that smallness is the bug).
+        // padded standard mark (that smallness is the bug).
         let coverage = |px: &[u8]| {
             px.as_chunks::<4>()
                 .0
@@ -357,11 +357,11 @@ mod tests {
                 .filter(|p| p[3] > 127 && (p[0] > 120 || p[1] > 150))
                 .count()
         };
-        let approved = coverage(&rgba(16, false));
+        let standard = coverage(&rgba(16, false));
         let tray = coverage(&tray_rgba(16, false));
         assert!(
-            tray >= approved * 3 / 2,
-            "tray glyph {tray} vs approved {approved} at 16px"
+            tray >= standard * 3 / 2,
+            "tray glyph {tray} vs standard {standard} at 16px"
         );
         assert!(tray_rgba(16, false)[3] < 64, "corner mostly transparent");
         assert_ne!(tray_rgba(32, true), tray_rgba(32, false));
@@ -374,33 +374,6 @@ mod tests {
         };
         assert!(has([235, 241, 248]), "cursor colour present");
         assert!(has([96, 232, 170]), "mint present");
-    }
-
-    /// Proof dump: `cargo test -- --ignored dump_icon_proof`
-    /// writes PPMs of both variants at tray sizes.
-    #[test]
-    #[ignore]
-    fn dump_icon_proof() {
-        let dir = std::path::Path::new("target/icon-proof");
-        std::fs::create_dir_all(dir).unwrap();
-        for size in [16u32, 20, 24, 32, 48, 256] {
-            for (name, px) in [
-                ("approved", rgba(size, false)),
-                ("tray", tray_rgba(size, false)),
-                ("tray-active", tray_rgba(size, true)),
-            ] {
-                let mut ppm = format!("P6\n{size} {size}\n255\n").into_bytes();
-                for p in px.as_chunks::<4>().0 {
-                    // Composite over a dark taskbar grey.
-                    let a = p[3] as u32;
-                    for &c in p.iter().take(3) {
-                        ppm.push(((c as u32 * a + 32 * (255 - a)) / 255) as u8);
-                    }
-                }
-                std::fs::write(dir.join(format!("{name}-{size}.ppm")), ppm).unwrap();
-                std::fs::write(dir.join(format!("{name}-{size}.rgba")), &px).unwrap();
-            }
-        }
     }
 
     #[test]

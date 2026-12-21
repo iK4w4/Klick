@@ -271,6 +271,53 @@ pub fn is_held_key(vk: u32) -> bool {
 /// the press belongs to the capture, not the trigger.
 static CAPTURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// ---------------------------------------------------------------------------
+// FOREGROUND AUTO-SWITCH (opt-in): does the app in front match
+// the user's chosen name, and is a switch due? Pure logic so
+// the rules are unit-tested on any host; only the watcher
+// thread touches Win32.
+// ---------------------------------------------------------------------------
+
+/// Which side of a switch decision this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchAction {
+    /// The named app just came to the front: load its profile.
+    ToNamed,
+    /// The named app went away: restore the main profile.
+    FromNamed,
+    /// Nothing to do this tick.
+    None,
+}
+
+/// The switch decision for one watcher tick. `named_now` is
+/// the raw "does the foreground title match" reading; `front_before`
+/// is the latch from the previous tick. A rising edge asks for
+/// ToNamed, a falling edge for FromNamed; steady states ask
+/// for nothing, so a switch happens exactly once per edge.
+pub fn auto_switch_action(
+    enabled: bool,
+    configured: &str,
+    named_now: bool,
+    front_before: bool,
+) -> (SwitchAction, bool) {
+    let named_now = enabled && !configured.trim().is_empty() && named_now;
+    let action = if named_now && !front_before {
+        SwitchAction::ToNamed
+    } else if !named_now && front_before {
+        SwitchAction::FromNamed
+    } else {
+        SwitchAction::None
+    };
+    (action, named_now)
+}
+
+/// Case-insensitive substring match of a window title against
+/// a configured profile trigger name.
+pub fn title_matches(title: &str, configured: &str) -> bool {
+    let name = configured.trim();
+    !name.is_empty() && title.to_lowercase().contains(&name.to_lowercase())
+}
+
 pub fn set_capture_active(active: bool) {
     CAPTURE_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
 }
@@ -2181,6 +2228,134 @@ pub use imp::{
     poll_key_capture, seed_key_scan, set_click_target, spawn_hotkeys, trigger_held,
 };
 
+// ---------------------------------------------------------------------------
+// PROFILE AUTO-SWITCH WATCHER (opt-in).
+//
+// A 500 ms poll thread: while `auto_switch_enabled` is set and
+// a name is configured, a rising edge of "the foreground window
+// title contains the name" snapshots the current setup and
+// loads the profile saved under that name; a falling edge (or
+// disarming, or renaming) restores the snapshot. The snapshot
+// is persisted in the config while the named profile is
+// active, so exiting or crashing mid-switch restores the
+// pre-switch setup on the next launch instead of making the
+// named one permanent. A run in progress is never interrupted:
+// the edge stays pending and is retried until it can apply —
+// it is never consumed by a skip. When the watcher is off and
+// nothing is owed, the thread costs one cheap settings read
+// every 500 ms and does nothing else.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn auto_switch_thread(shared: Arc<SharedState>) {
+    // Latch: the named app was in front at the last applied
+    // decision. Only an applied switch (or a steady state)
+    // moves it; a skipped edge stays pending.
+    let mut front_before = false;
+    // The name the active switch was made for, so disarming or
+    // renaming while active restores before anything else.
+    let mut active_name: Option<String> = None;
+    // Log a missing profile once per pending episode, not
+    // twice a second while the edge retries.
+    let mut missing_logged = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Re-read the watcher settings every tick: the user
+        // can arm or disarm it while Klick sits in the tray.
+        let (enabled, name) = {
+            let cfg = crate::state::lock_read(&shared.config);
+            (
+                cfg.app.auto_switch_enabled,
+                cfg.app.auto_switch_window.trim().to_string(),
+            )
+        };
+        let armed = enabled && !name.is_empty();
+        // Disarmed or renamed while the named profile is
+        // active: restore the pre-switch setup first. A live
+        // run defers it; the restore stays owed.
+        if shared.auto_switch_active() && (!armed || active_name.as_deref() != Some(name.as_str()))
+        {
+            if shared.auto_restore() {
+                active_name = None;
+                front_before = false;
+                missing_logged = false;
+                crate::diag::log("Klick: previous profile restored");
+            }
+            continue;
+        }
+        if !armed {
+            front_before = false;
+            missing_logged = false;
+            continue;
+        }
+        let title = crate::system::foreground_title();
+        let named_now = title.is_some_and(|t| title_matches(&t, &name));
+        let (action, _) = auto_switch_action(true, &name, named_now, front_before);
+        match action {
+            SwitchAction::None => {
+                front_before = named_now;
+                missing_logged = false;
+            }
+            SwitchAction::ToNamed => {
+                // Disk I/O first, then the swap re-checks
+                // `is_running` under the transition lock: a
+                // run that started during the load is never
+                // swapped under.
+                match crate::profiles::load_profile(&name) {
+                    Some(profile) => {
+                        if shared.auto_switch_to_named(profile) {
+                            front_before = true;
+                            active_name = Some(name.clone());
+                            missing_logged = false;
+                            crate::diag::log(&format!("Klick: profile '{name}' loaded"));
+                        }
+                        // Running: edge stays pending, retried
+                        // next tick.
+                    }
+                    None => {
+                        if !missing_logged {
+                            missing_logged = true;
+                            crate::diag::log(&format!(
+                                "Klick: auto-switch found no profile '{name}'"
+                            ));
+                        }
+                        // Missing profile: edge stays pending
+                        // (saving the profile applies it).
+                    }
+                }
+            }
+            SwitchAction::FromNamed => {
+                if shared.auto_restore() {
+                    front_before = false;
+                    active_name = None;
+                    missing_logged = false;
+                    crate::diag::log("Klick: previous profile restored");
+                }
+                // Running: restore stays owed, retried.
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn auto_switch_thread(_shared: Arc<SharedState>) {}
+
+/// Spawn the auto-switch watcher (the thread itself no-ops
+/// while the setting is off).
+pub fn spawn_auto_switch(shared: Arc<SharedState>) {
+    let watcher = shared.clone();
+    if std::thread::Builder::new()
+        .name("klick-auto-switch".to_string())
+        .spawn(move || auto_switch_thread(watcher))
+        .is_err()
+    {
+        crate::diag::log("Klick: failed to spawn the profile auto-switch thread");
+        shared.set_startup_warning(
+            "The profile auto-switch could not start. Restart Klick.".to_string(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2486,6 +2661,58 @@ mod tests {
             mouse,
             PressTarget::Mouse(ClickButton::Left)
         ));
+    }
+
+    #[test]
+    fn auto_switch_fires_once_per_edge() {
+        use super::SwitchAction::*;
+        // Disabled watcher: never fires, whatever the title is.
+        assert_eq!(
+            auto_switch_action(false, "Game", true, false),
+            (None, false)
+        );
+        // Empty name never matches (must not mean "every window").
+        assert_eq!(auto_switch_action(true, "  ", true, false), (None, false));
+        // Rising edge -> ToNamed; steady inside -> None; falling -> FromNamed.
+        assert_eq!(
+            auto_switch_action(true, "Game", true, false),
+            (ToNamed, true)
+        );
+        assert_eq!(auto_switch_action(true, "Game", true, true), (None, true));
+        assert_eq!(
+            auto_switch_action(true, "Game", false, true),
+            (FromNamed, false)
+        );
+        assert_eq!(
+            auto_switch_action(true, "Game", false, false),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn auto_switch_matching_is_case_insensitive_substring() {
+        assert!(title_matches("Genshin Impact", "genshin"));
+        assert!(title_matches("Genshin Impact", "Impact"));
+        assert!(title_matches("Minecraft 1.21.4", "minecraft"));
+        assert!(!title_matches("Notepad", "minecraft"));
+        assert!(!title_matches("Anything", ""));
+        assert!(title_matches("\u{c9}clair", "\u{e9}CLAIR"));
+    }
+
+    #[test]
+    fn skipped_edge_stays_pending_until_applied() {
+        use super::SwitchAction::*;
+        // The watcher only moves its latch on an applied
+        // switch: while a skip keeps `front_before` at the old
+        // value, the same edge is asked for again next tick.
+        let (action, _) = auto_switch_action(true, "Game", true, false);
+        assert_eq!(action, ToNamed);
+        let (action, _) = auto_switch_action(true, "Game", true, false);
+        assert_eq!(action, ToNamed, "unapplied rising edge retries");
+        let (action, _) = auto_switch_action(true, "Game", false, true);
+        assert_eq!(action, FromNamed);
+        let (action, _) = auto_switch_action(true, "Game", false, true);
+        assert_eq!(action, FromNamed, "unapplied falling edge retries");
     }
 
     #[test]

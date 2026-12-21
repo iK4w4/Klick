@@ -146,13 +146,32 @@ pub struct SharedState {
     pub play_sounds: AtomicBool,
     pub safety_corner_stop: AtomicBool,
     pub stats: Mutex<Stats>,
+    /// The setup in effect before an auto-switch loaded the
+    /// named profile, while that profile is active. Mirrored
+    /// into the config file (`auto_restore_profile`) so an
+    /// exit or crash mid-switch restores it instead of making
+    /// the named setup permanent.
+    pub auto_snapshot: RwLock<Option<Profile>>,
     /// Serialises every run-state transition.
     transition: Mutex<()>,
 }
 
 impl SharedState {
-    pub fn new(cfg: ConfigFile) -> Self {
-        let profile = cfg.active_profile();
+    pub fn new(mut cfg: ConfigFile) -> Self {
+        // Crash/exit recovery: a persisted auto-switch snapshot
+        // means the last session ended while the named profile
+        // was active. The pre-switch setup comes back as the
+        // live setup; the named one never becomes permanent.
+        let recovered = cfg.app.auto_restore_profile.take();
+        let profile = match &recovered {
+            Some(snapshot) => {
+                let mut snapshot = snapshot.clone();
+                snapshot.clamp();
+                cfg.setup = snapshot.clone();
+                snapshot
+            }
+            None => cfg.active_profile(),
+        };
         let play_sounds = cfg.app.play_sounds;
         let safety_corner_stop = cfg.app.safety_corner_stop;
         Self {
@@ -169,12 +188,13 @@ impl SharedState {
             startup_warning: RwLock::new(None),
             send_failures: AtomicU64::new(0),
             admin_blocked: AtomicBool::new(false),
-            dirty: AtomicBool::new(false),
+            dirty: AtomicBool::new(recovered.is_some()),
             profile_version: AtomicU64::new(0),
             run_signal: (Mutex::new(false), Condvar::new()),
             play_sounds: AtomicBool::new(play_sounds),
             safety_corner_stop: AtomicBool::new(safety_corner_stop),
             stats: Mutex::new(Stats::default()),
+            auto_snapshot: RwLock::new(None),
             transition: Mutex::new(()),
         }
     }
@@ -351,8 +371,111 @@ impl SharedState {
         if let Some(r) = reason {
             *lock_write(&self.auto_stop_reason) = Some(r.to_string());
         }
-        lock_mutex(&self.stats).end_run();
+        let summary = {
+            let mut stats = lock_mutex(&self.stats);
+            stats.end_run();
+            stats.last_run
+        };
+        // Bank the finished run into the all-time totals here,
+        // at the one transition every stop path shares (button,
+        // hotkey, tray, limits, emergency, exit): banking in
+        // the UI missed runs that ended while it was hidden or
+        // exiting. `dirty` makes the UI persist it.
+        if let Some(run) = summary {
+            let mut cfg = lock_write(&self.config);
+            crate::config::bank_session(&mut cfg.app, run.clicks, run.seconds);
+            drop(cfg);
+            self.dirty.store(true, Ordering::SeqCst);
+        }
         true
+    }
+
+    /// Swap the live profile, but only while no run is live.
+    /// The check and the swap hold the transition lock, so a
+    /// run cannot start between them (the manual-Load and
+    /// auto-switch mid-run race). False when a run is live.
+    pub fn replace_profile_if_stopped(&self, profile: Profile) -> bool {
+        let swapped = {
+            let _transition = lock_mutex(&self.transition);
+            if self.is_running() {
+                false
+            } else {
+                *lock_write(&self.profile) = profile;
+                self.bump_profile_version();
+                true
+            }
+        };
+        if swapped {
+            wake_ui();
+        }
+        swapped
+    }
+
+    /// Auto-switch rising edge: snapshot the current setup
+    /// (first time only — a name change mid-switch keeps the
+    /// original), persist the snapshot, load the named
+    /// profile. False while a run is live: the watcher keeps
+    /// the edge pending and retries, nothing is consumed.
+    pub fn auto_switch_to_named(&self, named: Profile) -> bool {
+        let swapped = self.auto_switch_to_named_locked(named);
+        if swapped {
+            wake_ui();
+        }
+        swapped
+    }
+
+    fn auto_switch_to_named_locked(&self, named: Profile) -> bool {
+        let _transition = lock_mutex(&self.transition);
+        if self.is_running() {
+            return false;
+        }
+        {
+            let mut snapshot = lock_write(&self.auto_snapshot);
+            if snapshot.is_none() {
+                let current = lock_read(&self.profile).clone();
+                lock_write(&self.config).app.auto_restore_profile = Some(current.clone());
+                *snapshot = Some(current);
+            }
+        }
+        *lock_write(&self.profile) = named;
+        self.bump_profile_version();
+        self.dirty.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Auto-switch falling edge (or disarm, or exit): put the
+    /// pre-switch setup back and clear the persisted snapshot.
+    /// True when nothing is owed; false while a run is live
+    /// (the caller retries — the restore is never dropped).
+    pub fn auto_restore(&self) -> bool {
+        let done = self.auto_restore_locked();
+        if done {
+            wake_ui();
+        }
+        done
+    }
+
+    fn auto_restore_locked(&self) -> bool {
+        let _transition = lock_mutex(&self.transition);
+        if lock_read(&self.auto_snapshot).is_none() {
+            return true;
+        }
+        if self.is_running() {
+            return false;
+        }
+        let snapshot = lock_write(&self.auto_snapshot).take();
+        if let Some(snapshot) = snapshot {
+            *lock_write(&self.profile) = snapshot;
+            self.bump_profile_version();
+        }
+        lock_write(&self.config).app.auto_restore_profile = None;
+        self.dirty.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Is a named auto-switch profile currently active?
+    pub fn auto_switch_active(&self) -> bool {
+        lock_read(&self.auto_snapshot).is_some()
     }
 
     /// Emergency stop: latch + stop. Returns true when a run
@@ -638,6 +761,95 @@ mod tests {
         assert_eq!(press_action(false, Hold), StartHold);
         assert_eq!(press_action(true, Toggle), Stop);
         assert_eq!(press_action(true, Hold), Ignore);
+    }
+
+    #[test]
+    fn finished_runs_bank_all_time_totals_on_every_stop_path() {
+        // Regression: totals were folded in the UI behind an
+        // edge flag that was overwritten first, so they never
+        // moved. Banking lives in the stop transition now.
+        let s = SharedState::new(ConfigFile::default());
+        // A short run: clicks bank exactly, sub-second time is
+        // carried, not floored away.
+        assert!(s.start());
+        s.record_click_if_current(s.run_generation());
+        s.record_click_if_current(s.run_generation());
+        lock_mutex(&s.stats).run_started =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
+        assert!(s.stop(None));
+        {
+            let cfg = lock_read(&s.config);
+            assert_eq!(cfg.app.session_clicks, 2);
+            assert_eq!(cfg.app.session_seconds, 0);
+            assert!(cfg.app.session_fraction_ms >= 350);
+        }
+        assert!(s.dirty.load(Ordering::SeqCst), "banking marks dirty");
+        // Exit while running banks too (tray Exit path).
+        assert!(s.start());
+        s.record_click_if_current(s.run_generation());
+        lock_mutex(&s.stats).run_started =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(700));
+        assert!(s.request_exit());
+        let cfg = lock_read(&s.config);
+        assert_eq!(cfg.app.session_clicks, 3);
+        assert_eq!(cfg.app.session_seconds, 1, "0.4 + 0.7 s carries to 1 s");
+    }
+
+    #[test]
+    fn auto_switch_snapshots_restores_and_recovers() {
+        let s = SharedState::new(ConfigFile::default());
+        lock_write(&s.profile).click.interval_ms = 111.0;
+        let mut named = Profile::default();
+        named.click.interval_ms = 22.0;
+        assert!(s.auto_switch_to_named(named));
+        assert_eq!(lock_read(&s.profile).click.interval_ms, 22.0);
+        assert!(s.auto_switch_active());
+        // The snapshot is persisted for exit/crash recovery.
+        assert_eq!(
+            lock_read(&s.config)
+                .app
+                .auto_restore_profile
+                .as_ref()
+                .unwrap()
+                .click
+                .interval_ms,
+            111.0
+        );
+        // A live run blocks the restore; it is owed, not lost.
+        assert!(s.start());
+        assert!(!s.auto_restore());
+        assert!(s.auto_switch_active());
+        assert!(s.stop(None));
+        assert!(s.auto_restore());
+        assert_eq!(lock_read(&s.profile).click.interval_ms, 111.0);
+        assert!(!s.auto_switch_active());
+        assert!(lock_read(&s.config).app.auto_restore_profile.is_none());
+        // Nothing owed: restore is a no-op success.
+        assert!(s.auto_restore());
+        // Startup recovery: a config left mid-switch restores
+        // the pre-switch setup as the live one.
+        let mut cfg = ConfigFile::default();
+        cfg.setup.click.interval_ms = 22.0;
+        let mut snapshot = Profile::default();
+        snapshot.click.interval_ms = 111.0;
+        cfg.app.auto_restore_profile = Some(snapshot);
+        let s2 = SharedState::new(cfg);
+        assert_eq!(lock_read(&s2.profile).click.interval_ms, 111.0);
+        assert!(lock_read(&s2.config).app.auto_restore_profile.is_none());
+        assert!(s2.dirty.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn profile_swap_is_refused_while_running() {
+        let s = SharedState::new(ConfigFile::default());
+        assert!(s.start());
+        let mut other = Profile::default();
+        other.click.interval_ms = 22.0;
+        assert!(!s.replace_profile_if_stopped(other.clone()));
+        assert!(!s.auto_switch_to_named(other.clone()));
+        assert!(s.stop(None));
+        assert!(s.replace_profile_if_stopped(other));
+        assert_eq!(lock_read(&s.profile).click.interval_ms, 22.0);
     }
 
     #[test]

@@ -8,7 +8,6 @@
 *.log
 *.toml.tmp
 *.toml.bak.tmp
-klick.log
 
 # Keep the manifest
 !Cargo.toml
@@ -19,5 +18,3 @@ klick.log
 Thumbs.db
 desktop.ini
 
-# Rig scratch (never commit)
-/rig-app/

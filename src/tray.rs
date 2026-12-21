@@ -6,7 +6,7 @@
 //! Live status rides in the tooltip and the icon's status dot
 //! instead of a menu line.
 //!
-//! All actions are returned to `app.rs` as a small [`TrayCommand`]
+//! All actions are returned to the UI as a small [`TrayCommand`]
 //! list instead of callbacks. Window/config/engine mutation stays in
 //! one place (the `App`), which is what keeps the hidden-state path
 //! honest.

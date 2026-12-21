@@ -5,6 +5,27 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- **Profiles tab:** save the current clicker setup under a name and load or delete it any time; profiles are plain files saved beside the settings file and survive restarts, and overwriting or deleting one asks for a second click first.
+- **Auto profile switch (off by default):** when the app in front matches a window name you set on the Profiles tab, the profile saved under that name loads, and the setup you had before returns when it goes away, when you turn it off, or when Klick exits; a running clicker is never interrupted and a switch that has to wait is retried, not dropped.
+- **All-time totals:** clicks and time from every finished run add up across runs and restarts, shown as one line under the live numbers and cleared by Reset all.
+
+### Changed
+
+- **Settings file:** new optional keys (all-time counters, auto-switch name and state) are written by Klick and ignored by older versions; old 0.3.x settings files still load unchanged, and press targets are still written in the exact old format.
+- **Tabs:** the header now has Clicker, Advanced, Profiles and Settings, every tab fills the fixed 960 × 660 frame on the same layout grid, and the test pad keeps its full height.
+- **Text and edges:** every button, tab and segmented label now sits dead centre, rounded edges and gradient fills are anti-aliased smooth instead of stair-stepped, and the Profiles list sits in its own panel area with a centred empty state instead of a blank void.
+
+### Fixed
+
+- **Long names:** profile and window names with non-English letters are kept as typed and bounded safely instead of being mangled into underscores or crashing Klick.
+- **Reset all:** resetting while an auto-switch profile is active no longer lets the old setup come back over the defaults, and auto-switch window names with non-English letters now match case-insensitively like the rest.
+- **Auto-switch start:** if the auto-switch watcher cannot start, Klick now says so instead of showing it as on while nothing watches.
+- **Settings save:** a deferred settings save now retries on its own even while Klick is hidden in the tray.
+
 ## [0.3.2] - 2026-12-21
 
 ### Changed
@@ -83,44 +104,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Press durations at the widest setting (short press, maximum
-  variation) no longer pile onto exactly the requested length on
-  about a third of presses; the sampler keeps resampling until a
-  draw lands in range, as it was always meant to.
-- A run that reaches its click limit on the same click that
-  completes a burst no longer takes the full burst rest before
-  stopping; it stops at once.
-- Picked-point coordinates from a hand-edited settings file are
-  now bounded like the area's, so an extreme value can no longer
-  wrap the pointer to the wrong side of the screen.
-- A second launch can no longer break the running copy's
-  settings save: the folder-writability probe used the save
-  temp's filename and could delete it mid-save. It uses its own
-  name now.
-- A failed settings-backup refresh is now written to the log
-  instead of passing silently.
-- Restarting as administrator now waits up to ~30 s for the old
-  copy to close (it always closes — it launched the new one), so
-  a slow shutdown can no longer leave no Klick running.
-- Quitting from the tray without ever opening the window no
-  longer resets the saved window size to the default.
-- During a point-pick countdown the controls and tabs are now
-  locked, like they are during a hotkey capture, so the landing
-  pick cannot silently undo a change made underneath it.
-- The click-rate graph no longer shows the previous run's bars
-  when a run is stopped and a new one started while the window
-  is hidden in the tray.
+- Press durations at the widest setting (short press, maximum variation) no longer pile onto exactly the requested length on about a third of presses; the sampler keeps resampling until a draw lands in range, as it was always meant to.
+- A run that reaches its click limit on the same click that completes a burst no longer takes the full burst rest before stopping; it stops at once.
+- Picked-point coordinates from a hand-edited settings file are now bounded like the area's, so an extreme value can no longer wrap the pointer to the wrong side of the screen.
+- A second launch can no longer break the running copy's settings save: the folder-writability probe used the save temp's filename and could delete it mid-save. It uses its own name now.
+- A failed settings-backup refresh is now written to the log instead of passing silently.
+- Restarting as administrator now waits up to ~30 s for the old copy to close (it always closes — it launched the new one), so a slow shutdown can no longer leave no Klick running.
+- Quitting from the tray without ever opening the window no longer resets the saved window size to the default.
+- During a point-pick countdown the controls and tabs are now locked, like they are during a hotkey capture, so the landing pick cannot silently undo a change made underneath it.
+- The click-rate graph no longer shows the previous run's bars when a run is stopped and a new one started while the window is hidden in the tray.
 
 ## [0.1.1] - 2026-12-09
 
 ### Fixed
 
-- "Start in the tray" now works: with the setting on, Klick starts
-  hidden in the tray on every launch (including the Start-with-Windows
-  `--tray` launch) instead of opening its window. The window framework
-  shows the window after the first frame regardless of the requested
-  hidden start; the app now orders the hidden state again at creation
-  so it is applied in the same turn.
+- "Start in the tray" now works: with the setting on, Klick starts hidden in the tray on every launch (including the Start-with-Windows `--tray` launch) instead of opening its window. The window framework shows the window after the first frame regardless of the requested hidden start; the app now orders the hidden state again at creation so it is applied in the same turn.
 
 ## [0.1.0] - 2026-12-08
 

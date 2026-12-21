@@ -461,6 +461,30 @@ mod imp {
             );
         }
     }
+
+    /// Title of the window in front, if any. One GetWindowTextW
+    /// per call; the auto-switch watcher polls this at 500 ms,
+    /// which is nothing next to the trigger thread's 2 ms loop.
+    pub fn foreground_title() -> Option<String> {
+        // SAFETY: Win32 FFI with valid arguments; the buffer is local.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut title = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut title);
+            if len <= 0 {
+                return None;
+            }
+            let s = String::from_utf16_lossy(&title[..len as usize]);
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -488,6 +512,9 @@ mod imp {
         // No window to clamp on this host; report "checked"
         // so a pending correction does not retry forever.
         true
+    }
+    pub fn foreground_title() -> Option<String> {
+        None
     }
 }
 

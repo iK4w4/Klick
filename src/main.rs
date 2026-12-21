@@ -10,6 +10,7 @@ mod engine;
 mod hotkey;
 mod icon;
 mod obf;
+mod profiles;
 mod random;
 mod scheduler;
 mod startup;
@@ -114,25 +115,49 @@ fn main() -> eframe::Result<()> {
 
     engine::spawn_engine(shared.clone());
     hotkey::spawn_hotkeys(shared.clone());
+    hotkey::spawn_auto_switch(shared.clone());
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([fixed_size.0, fixed_size.1])
-            .with_min_inner_size([fixed_size.0, fixed_size.1])
-            .with_max_inner_size([fixed_size.0, fixed_size.1])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_maximized(false)
-            .with_fullscreen(false)
-            .with_visible(!start_minimized)
-            .with_icon(icon::egui_icon(256)),
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        "Klick",
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared)) as Box<dyn eframe::App>)),
-    );
+    // 4x MSAA: epaint's feathering anti-aliases paths/rects,
+    // but raw meshes (gradient fills, sparkline) and diagonal
+    // edges got a hard binary edge that stair-stepped visibly
+    // at 125% scaling. The window is small and mostly static,
+    // so the cost is negligible. Some GL stacks offer no 4x
+    // config at all (window creation fails outright), so a
+    // failed first attempt retries with
+    // MSAA off — smoother edges where possible, never a
+    // startup failure for them.
+    let mut result = None;
+    for multisampling in [4u16, 0] {
+        let options = eframe::NativeOptions {
+            multisampling,
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([fixed_size.0, fixed_size.1])
+                .with_min_inner_size([fixed_size.0, fixed_size.1])
+                .with_max_inner_size([fixed_size.0, fixed_size.1])
+                .with_resizable(false)
+                .with_maximize_button(false)
+                .with_maximized(false)
+                .with_fullscreen(false)
+                .with_visible(!start_minimized)
+                .with_icon(icon::egui_icon(256)),
+            ..Default::default()
+        };
+        let shared = shared.clone();
+        let attempt = eframe::run_native(
+            "Klick",
+            options,
+            Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared)) as Box<dyn eframe::App>)),
+        );
+        let failed = attempt.is_err();
+        result = Some(attempt);
+        if !failed {
+            break;
+        }
+        if multisampling != 0 {
+            diag::log("Klick: 4x MSAA unavailable, retrying without it");
+        }
+    }
+    let result = result.expect("at least one window attempt");
     if let Err(e) = &result {
         diag::log(&format!("Klick: window failed to start: {e}"));
     }

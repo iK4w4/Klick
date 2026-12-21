@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/Klick/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Klick" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~5.8_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~6.0_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
 </p>
 
@@ -25,13 +25,16 @@
 
 ## Screenshots
 
-![Clicker tab, dark theme](screenshots/clicker_dark.png?v=035)
+![Clicker tab, dark theme](screenshots/clicker_dark.png?v=040)
 *Clicker — set the speed, pick the button, press START*
 
-![Advanced tab](screenshots/advanced.png?v=035)
+![Advanced tab](screenshots/advanced.png?v=040)
 *Advanced — rhythm, timing, breaks and pointer*
 
-![Settings tab](screenshots/settings.png?v=035)
+![Profiles tab](screenshots/profiles.png?v=040)
+*Profiles — saved setups and auto profile switch*
+
+![Settings tab](screenshots/settings.png?v=040)
 *Settings — theme, tray, startup and input check*
 
 ## Download
@@ -52,16 +55,18 @@ Set the speed, press START, or tap the hotkey (Mouse 5 by default) anywhere. Tap
 - Press length and its variation, and the gap between the two clicks of a double click.
 - Stop after a number of clicks and/or a length of time.
 - A test pad on the main tab counts the clicks it receives, so a setup can be checked without leaving the app.
-- Live numbers while running: clicks per second, click count, time, and how close the measured timing is to the target.
+- Live numbers while running: clicks per second, click count, time, and how close the measured timing is to the target. Plus all-time totals (clicks and time) that add up across runs and restarts.
+- Named profiles on the Profiles tab: save a setup under a name, load or delete it later; overwriting or deleting asks for a second click. Profiles are saved beside the settings file.
+- Auto profile switch (off by default): when the app in front matches a window name you set, that name's profile loads; when it goes away, the previous profile returns. A running clicker is never interrupted.
 - An input check card shows whether your hotkey is held, what the last press did, and whether mouse and keyboard input is arriving.
 - If the app in front runs as administrator, Windows blocks the clicks; Klick notices and offers a one-click restart as administrator.
 - Fixed-size 960 × 660 window with no resize grips, maximize or fullscreen button; on a display too small for that frame it uses the largest fixed size that fits whole, and it re-checks that fit when the monitor, scaling or taskbar space changes.
 - Dark and light themes, always on top, tray icon (left click shows the window; the menu has Show/Hide and Exit), start with Windows, start in the tray, sounds on start and stop.
-- Clicker and Advanced settings are locked while a run is active, so a run cannot click the app's own switches.
+- Clicker, Advanced and Profiles settings are locked while a run is active, so a run cannot click the app's own switches.
 
 ## Where your data lives
 
-Settings are saved automatically to `klick.toml` next to the exe when that folder is writable, otherwise to `%LOCALAPPDATA%\Klick\`. A `.bak` copy is kept for recovery, and a small log sits next to the settings file. Nothing leaves your machine.
+Settings are saved automatically to `klick.toml` next to the exe when that folder is writable, otherwise to `%LOCALAPPDATA%\Klick\`. Named profiles live in a `profiles\` folder beside it. A `.bak` copy is kept for recovery, and a small log sits next to the settings file. Nothing leaves your machine.
 
 ## Build from source
 
