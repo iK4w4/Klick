@@ -2,7 +2,7 @@
 //! threads. Every cross-thread transition goes through here, so there is
 //! exactly one state machine for Start/Stop.
 
-use crate::config::{ClickMode, ConfigFile, JitterDist, Profile};
+use crate::config::{ClickMode, ClickType, ConfigFile, JitterDist, Profile};
 use crate::stats::Stats;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -211,12 +211,16 @@ impl SharedState {
                 // Fresh run, fresh warnings.
                 self.admin_blocked.store(false, Ordering::SeqCst);
                 self.send_failures.store(0, Ordering::SeqCst);
-                let (mode_now, target_interval_ms, jitter_on) = {
+                let (mode_now, target_interval_ms, jitter_on, per_cycle) = {
                     let p = lock_read(&self.profile);
                     (
                         p.click.mode,
                         p.click.interval_ms,
                         p.random.distribution != JitterDist::Off && p.random.jitter_percent > 0.0,
+                        match p.click.click_type {
+                            ClickType::Single => 1,
+                            ClickType::Double => 2,
+                        },
                     )
                 };
                 self.start_mode.store(
@@ -238,7 +242,7 @@ impl SharedState {
                 // Bumping after the reset left a window where
                 // an old click landed in the new run's stats.
                 self.run_generation.fetch_add(1, Ordering::SeqCst);
-                lock_mutex(&self.stats).begin_run(target_interval_ms, jitter_on);
+                lock_mutex(&self.stats).begin_run(target_interval_ms, jitter_on, per_cycle);
                 self.running.store(true, Ordering::SeqCst);
                 let (lock, cvar) = &self.run_signal;
                 *lock_mutex(lock) = true;
@@ -262,14 +266,21 @@ impl SharedState {
     }
 
     /// Record one landed click for run `generation`, or
-    /// nothing when that run was superseded. The generation
-    /// is re-checked WHILE HOLDING the stats lock: checking
-    /// before the lock left a stop -> restart window where
-    /// the old run's click landed in the new run's fresh
-    /// stats. Returns the run's click count when recorded.
+    /// nothing when that run was superseded or has stopped.
+    /// The generation is re-checked WHILE HOLDING the stats
+    /// lock: checking before the lock left a stop -> restart
+    /// window where the old run's click landed in the new
+    /// run's fresh stats. The live check closes the plain
+    /// stop window: stop does not bump the generation, so a
+    /// click recording after end_run/banking would count in
+    /// run_clicks but never in the totals or summary. Both
+    /// checks under the lock order against stop_locked,
+    /// which flips `running` before taking the same lock —
+    /// a record that passes here is banked, one after the
+    /// flip is dropped. Returns the click count when recorded.
     pub fn record_click_if_current(&self, generation: u64) -> Option<u64> {
         let mut stats = lock_mutex(&self.stats);
-        if self.run_generation() != generation {
+        if self.run_generation() != generation || !self.is_running() {
             return None;
         }
         Some(stats.record_click())
@@ -286,7 +297,7 @@ impl SharedState {
         contiguous: bool,
     ) -> bool {
         let mut stats = lock_mutex(&self.stats);
-        if self.run_generation() != generation {
+        if self.run_generation() != generation || !self.is_running() {
             return false;
         }
         stats.record_cycle(at, delivered, contiguous);
@@ -394,14 +405,21 @@ impl SharedState {
     /// The check and the swap hold the transition lock, so a
     /// run cannot start between them (the manual-Load and
     /// auto-switch mid-run race). False when a run is live.
+    /// A manual swap also cancels any owed auto-switch
+    /// restore (like Reset all): it is the user's latest
+    /// word, and the falling edge — or exit — must not write
+    /// the pre-switch setup back over it.
     pub fn replace_profile_if_stopped(&self, profile: Profile) -> bool {
         let swapped = {
             let _transition = lock_mutex(&self.transition);
             if self.is_running() {
                 false
             } else {
+                *lock_write(&self.auto_snapshot) = None;
+                lock_write(&self.config).app.auto_restore_profile = None;
                 *lock_write(&self.profile) = profile;
                 self.bump_profile_version();
+                self.dirty.store(true, Ordering::SeqCst);
                 true
             }
         };
@@ -529,10 +547,6 @@ impl SharedState {
     }
 }
 
-pub fn should_hide_on_close(exit_requested: bool, minimize_to_tray: bool) -> bool {
-    !exit_requested && minimize_to_tray
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDecision {
     Allow,
@@ -540,7 +554,7 @@ pub enum CloseDecision {
 }
 
 pub fn close_decision(exit_requested: bool, minimize_to_tray: bool) -> CloseDecision {
-    if should_hide_on_close(exit_requested, minimize_to_tray) {
+    if !exit_requested && minimize_to_tray {
         CloseDecision::CancelAndHide
     } else {
         CloseDecision::Allow
@@ -560,7 +574,9 @@ pub fn close_decision(exit_requested: bool, minimize_to_tray: bool) -> CloseDeci
 //   not running + Toggle -> Start
 //   not running + Hold   -> StartHold
 //   running     + Toggle -> Stop
-//   running     + Hold   -> Ignore (the release stops it)
+//   running     + Hold   -> Ignore, except a run the trigger
+//     did not start (button/tray) stops on the press: it
+//     never ends on a release (hotkey.rs applies this).
 
 pub fn hold_release_stop(
     mode_now: ClickMode,
@@ -726,6 +742,25 @@ mod tests {
     }
 
     #[test]
+    fn stopped_run_cannot_record_after_banking() {
+        // A click that lands just before Stop but records just
+        // after it: the generation is unchanged (only begin
+        // bumps it), so the record must also require a live
+        // run — otherwise it lands after end_run/banking and
+        // the click is in run_clicks but never in the totals
+        // or the last-run summary.
+        let s = SharedState::new(ConfigFile::default());
+        assert!(s.start());
+        let gen = s.run_generation();
+        assert_eq!(s.record_click_if_current(gen), Some(1));
+        assert!(s.stop(None));
+        assert_eq!(s.record_click_if_current(gen), None);
+        assert!(!s.record_cycle_if_current(gen, std::time::Instant::now(), 1, true));
+        assert_eq!(lock_mutex(&s.stats).run_clicks, 1);
+        assert_eq!(lock_read(&s.config).app.session_clicks, 1);
+    }
+
+    #[test]
     fn transitions_report_whether_they_flipped() {
         let s = SharedState::new(ConfigFile::default());
         assert!(!s.stop(None), "nothing to stop");
@@ -850,6 +885,26 @@ mod tests {
         assert!(s.stop(None));
         assert!(s.replace_profile_if_stopped(other));
         assert_eq!(lock_read(&s.profile).click.interval_ms, 22.0);
+    }
+
+    #[test]
+    fn manual_load_cancels_an_owed_auto_restore() {
+        // A manual Load is the user's latest word, like Reset
+        // all: the owed auto-switch restore must not write the
+        // pre-switch setup back over it on the falling edge
+        // (or at exit).
+        let s = SharedState::new(ConfigFile::default());
+        lock_write(&s.profile).click.interval_ms = 111.0;
+        let mut named = Profile::default();
+        named.click.interval_ms = 22.0;
+        assert!(s.auto_switch_to_named(named));
+        let mut manual = Profile::default();
+        manual.click.interval_ms = 33.0;
+        assert!(s.replace_profile_if_stopped(manual));
+        assert!(!s.auto_switch_active());
+        assert!(lock_read(&s.config).app.auto_restore_profile.is_none());
+        assert!(s.auto_restore());
+        assert_eq!(lock_read(&s.profile).click.interval_ms, 33.0);
     }
 
     #[test]

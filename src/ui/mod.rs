@@ -29,6 +29,7 @@ use crate::config::{
 };
 use crate::engine;
 use crate::state::{close_decision, lock_mutex, lock_read, lock_write, CloseDecision, SharedState};
+use crate::stats::fmt_cps;
 use crate::tray::{Tray, TrayCommand};
 use egui::{Align, Id, Layout, Response, RichText, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -247,12 +248,36 @@ fn live_repaint_interval(live: LiveText) -> Option<Duration> {
 /// while fresh (the 100 ms tick), whole seconds past a
 /// minute (the 1 s tick), whole minutes past an hour.
 fn press_age_text(ago_secs: f64) -> String {
+    // Same floor as fmt_cps/fmt_ms/clock: negative printed
+    // "-5.0 s ago" raw, NaN fell through every branch to
+    // "0 min ago", and infinity saturated the minute count.
+    let ago_secs = if ago_secs.is_finite() {
+        ago_secs.max(0.0)
+    } else {
+        0.0
+    };
     if ago_secs <= 60.0 {
         format!("{ago_secs:.1} s ago")
     } else if ago_secs < 3600.0 {
         format!("{} s ago", ago_secs.floor() as u64)
     } else {
         format!("{} min ago", (ago_secs / 60.0).floor() as u64)
+    }
+}
+
+/// Hero CPS readout. One decimal at normal rates, but a
+/// slow rate must not round to a false "0.0" while clicks
+/// are landing (intervals run to 3 600 000 ms = 0.000278
+/// CPS): below the one-decimal floor it uses the shared
+/// `fmt_cps` ladder. A true zero (idle / no run yet) and
+/// non-finite values still read plain "0.0".
+fn hero_cps_text(cps: f64) -> String {
+    if !cps.is_finite() || cps <= 0.0 {
+        "0.0".to_string()
+    } else if cps < 0.05 {
+        fmt_cps(cps)
+    } else {
+        format!("{cps:.1}")
     }
 }
 
@@ -514,6 +539,35 @@ pub struct App {
     pending_profile_action: Option<ProfileAction>,
 }
 
+/// Windows system fonts used only for glyphs the bundled
+/// subset lacks (accented Latin, Arabic/Persian, Greek,
+/// Cyrillic, Hebrew). Read from the Fonts folder at startup;
+/// a missing or unreadable file just leaves that fallback
+/// out. Empty off Windows (headless tests render with the
+/// subset alone, as before).
+#[cfg(windows)]
+fn system_fallback_fonts() -> Vec<(String, Vec<u8>)> {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let dir = root.join("Fonts");
+    ["segoeui.ttf", "tahoma.ttf", "arial.ttf"]
+        .iter()
+        .filter_map(|file| {
+            let data = std::fs::read(dir.join(file)).ok()?;
+            // A real system font is well under this; the cap
+            // only stops a hostile replacement file from being
+            // slurped whole at startup.
+            (data.len() <= 8 * 1024 * 1024).then(|| (file.to_string(), data))
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn system_fallback_fonts() -> Vec<(String, Vec<u8>)> {
+    Vec::new()
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<SharedState>) -> Self {
         Self::with_ctx(&cc.egui_ctx, shared)
@@ -522,8 +576,15 @@ impl App {
     /// Build the app on any egui context (the window's, or a headless
     /// one in the screenshot tests).
     pub fn with_ctx(ctx: &egui::Context, shared: Arc<SharedState>) -> Self {
-        // One font for everything: the Inter SemiBold subset ships with
-        // the exe (eframe's default fonts are off).
+        // The Inter SemiBold subset ships with the exe and draws
+        // the whole UI (eframe's default fonts are off). It has
+        // no glyphs past ASCII + UI symbols, so a profile or
+        // window name with other letters (café, Persian, Greek)
+        // drew as missing-glyph boxes even though the name
+        // itself was kept and matched correctly. Windows' own
+        // fonts ride behind it as fallback — only glyphs the
+        // subset lacks ever reach them, so the UI itself is
+        // unchanged, and nothing is bundled.
         let mut fonts = egui::FontDefinitions::empty();
         fonts.font_data.insert(
             "inter-semibold".to_owned(),
@@ -531,12 +592,20 @@ impl App {
                 "../../assets/Inter-SemiBold-Subset.ttf"
             ))),
         );
+        let mut chain = vec!["inter-semibold".to_string()];
+        for (name, data) in system_fallback_fonts() {
+            fonts.font_data.insert(
+                name.clone(),
+                std::sync::Arc::new(egui::FontData::from_owned(data)),
+            );
+            chain.push(name);
+        }
         for family in [
             egui::FontFamily::Proportional,
             egui::FontFamily::Monospace,
             egui::FontFamily::Name("bold".into()),
         ] {
-            fonts.families.insert(family, vec!["inter-semibold".into()]);
+            fonts.families.insert(family, chain.clone());
         }
         ctx.set_fonts(fonts);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -878,7 +947,18 @@ impl App {
                         }
                     }
                     None => {
-                        self.profile_say(format!("No profile named “{name}” is saved."));
+                        // A file that exists but does not load
+                        // (damaged, or another format version)
+                        // is not "no profile saved" — saying so
+                        // sends the user hunting for a file that
+                        // is right there in the list.
+                        if crate::profiles::profile_exists(&name) {
+                            self.profile_say(format!(
+                                "Profile “{name}” could not be read — its file may be damaged or from another version."
+                            ));
+                        } else {
+                            self.profile_say(format!("No profile named “{name}” is saved."));
+                        }
                     }
                 }
             }
@@ -897,6 +977,11 @@ impl App {
                 }
                 if crate::profiles::delete_profile(&name) {
                     self.profile_say(format!("Deleted profile “{name}”."));
+                } else if crate::profiles::profile_exists(&name) {
+                    // Still there: locked or read-only, not missing.
+                    self.profile_say(format!(
+                        "Profile “{name}” could not be deleted — its file may be locked or read-only."
+                    ));
                 } else {
                     self.profile_say(format!("No profile named “{name}” is saved."));
                 }
@@ -1446,8 +1531,8 @@ impl App {
     // ------------------------------------------------------------------
 
     fn header(&mut self, ui: &mut Ui, dark: bool) {
-        // Folio title bar: mark + wordmark left (wordmark hides
-        // first when narrow), the tab switch as Folio's view pill
+        // Title bar: mark + wordmark left (wordmark hides
+        // first when narrow), the tab switch as a view pill
         // dead centre, status chip right. One 32-tall row.
         let running = self.shared.is_running();
         let width = ui.available_width();
@@ -2416,7 +2501,7 @@ impl App {
                 dark,
                 [
                     (
-                        format!("{show_cps:.1}"),
+                        hero_cps_text(show_cps),
                         if running {
                             "clicks / s"
                         } else {
@@ -2670,13 +2755,14 @@ impl App {
             } else {
                 let mut cps = p.cps();
                 let cps_speed = cps_drag_speed(cps);
+                let cps_decimals = cps_field_decimals(cps);
                 ui.horizontal(|ui| {
                     let r = big_field(
                         ui,
                         egui::DragValue::new(&mut cps)
-                            .range(0.05..=1000.0)
+                            .range((1000.0 / 3_600_000.0)..=1000.0)
                             .speed(cps_speed)
-                            .max_decimals(2)
+                            .max_decimals(cps_decimals)
                             .suffix(" CPS"),
                     );
                     if r.changed() {
@@ -2691,7 +2777,7 @@ impl App {
                     .logarithmic(true)
                     .show_value(false);
                 ui.spacing_mut().slider_width = ui.available_width();
-                // Folio slider: 6 track in text-14%, accent fill,
+                // Slider: 6 track in text-14%, accent fill,
                 // 20 accent thumb with an on-accent ring.
                 let slider_resp = ui
                     .scope(|ui| {
@@ -2705,7 +2791,7 @@ impl App {
                         ui.add(slider)
                     })
                     .inner;
-                // Folio thumb over the stock handle: 20 accent
+                // Thumb over the stock handle: 20 accent
                 // circle, 2 on-accent ring, soft shadow.
                 {
                     let r = slider_resp.rect;
@@ -3759,15 +3845,24 @@ impl App {
                     "Matched case-insensitively against the window title. Save a profile with the same name first.",
                 );
             });
-            // Bound the field as typed (characters, never
-            // bytes), matching the config sanitizer.
-            crate::config::truncate_chars(&mut app.auto_switch_window, 128);
+            // Clean the field as typed through the same
+            // sanitizer the config load/save path uses, so a
+            // pasted invisible char or NBSP cannot make the
+            // live name match the window yet miss its profile
+            // until a restart.
+            crate::config::sanitize_auto_switch_name(&mut app.auto_switch_window);
             ui.add_space(2.0);
             let name = app.auto_switch_window.trim();
             let status = if !app.auto_switch_enabled {
                 "Off. Nothing switches until you turn this on.".to_string()
             } else if name.is_empty() {
                 "On, but no window name is set yet.".to_string()
+            } else if crate::profiles::is_reserved_name(&crate::profiles::sanitize_name(name)) {
+                // Save refuses reserved names, so telling the
+                // user to save one with that name is a dead end.
+                format!(
+                    "On, but “{name}” is reserved by Windows and cannot be a profile name — pick another name."
+                )
             } else if crate::profiles::profile_exists(name) {
                 format!("On. Profile “{name}” loads when a matching window comes to the front.")
             } else {
@@ -4338,7 +4433,7 @@ impl App {
 // Small drawing helpers
 // ---------------------------------------------------------------------------
 
-/// A tab section: its own Folio panel in one column, or bare inside
+/// A tab section: its own panel in one column, or bare inside
 /// a split panel (sections separated by dividers, no nested cards).
 fn section<R>(ui: &mut Ui, dark: bool, bare: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
     if bare {
@@ -4703,8 +4798,8 @@ fn telegram_tint(dark: bool) -> egui::Color32 {
 }
 
 /// Footer credit-icon geometry: a 14 pt brand glyph and nothing
-/// else — the name lives in the hover tooltip, like Airo's status
-/// bar. The separator is the space between the two icons; the
+/// else — the name lives in the hover tooltip. The separator is
+/// the space between the two icons; the
 /// group gap separates them from the version text.
 const FOOTER_ICON: f32 = 14.0;
 const FOOTER_ICON_SEP: f32 = 8.0;
@@ -4720,7 +4815,7 @@ fn footer_icon(
     name: &str,
     dark: bool,
 ) -> bool {
-    // Folio icon button: 26 painted tile, radius 9, hover fill,
+    // Icon button: 26 painted tile, radius 9, hover fill,
     // glyph 14 — inside a 30 hit tile.
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(30.0), egui::Sense::click());
     let tile_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(26.0));
@@ -4908,7 +5003,28 @@ fn num_i32_stacked(
 /// Drag sensitivity that scales with the value, so fine edits at low
 /// speeds and fast sweeps at high speeds both feel right.
 fn cps_drag_speed(cps: f64) -> f64 {
-    (cps * 0.01).clamp(0.01, 5.0)
+    // No 0.01 floor: at the slowest rates (one click an hour
+    // is 0.000278 CPS) that floor made one drag pixel a 36x
+    // jump. Speed stays proportional to the value.
+    (cps * 0.01).clamp(0.000_001, 5.0)
+}
+
+/// Decimals the CPS field shows: two normally, more at slow
+/// rates so an hour-long interval never reads as a false
+/// "0.00 CPS" (the same ladder as `fmt_cps`, floored at two
+/// so fast rates keep their editing precision).
+fn cps_field_decimals(cps: f64) -> usize {
+    if cps >= 0.9995 {
+        2
+    } else if cps >= 0.09995 {
+        3
+    } else if cps >= 0.009995 {
+        4
+    } else if cps >= 0.0009995 {
+        5
+    } else {
+        6
+    }
 }
 
 fn interval_drag_speed(ms: f64) -> f64 {
@@ -4929,23 +5045,55 @@ fn preset_matches(profile: &Profile, p: &Preset) -> bool {
     let near = |a: f64, b: f64| (a - b).abs() < 0.01;
     // "Exact" is any setting with no variation anywhere: gaps,
     // press length and landing spot all identical, no breaks,
-    // no ramp.
+    // and no effective ramp (a warm-up starting at 100% holds
+    // the engine's ramp factor at 1.0, so it varies nothing).
     if p.dist == JitterDist::Off {
         return (r.distribution == JitterDist::Off || r.jitter_percent <= 0.0)
             && (r.pause_every_secs <= 0.0 || r.pause_for_ms <= 0.0)
-            && r.ramp_secs <= 0.0
+            && (r.ramp_secs <= 0.0 || r.ramp_start_pct >= 100.0)
             && (r.burst_clicks == 0 || r.burst_pause_ms <= 0.0)
             && profile.click.hold_jitter_ms <= 0.0
-            && profile.position.jitter_px <= 0.0;
+            // Landing spot identical too: scatter never
+            // applies in Cursor mode (the engine clicks at
+            // the cursor and returns before the offset), nor
+            // in Spot/Route with no point picked (same early
+            // return), but Area picks a random point in its
+            // box and Route walks its points, so those vary
+            // the spot by themselves even with scatter at 0.
+            && match profile.position.mode {
+                PositionMode::Cursor => true,
+                PositionMode::Fixed => {
+                    profile.position.fixed.is_none() || profile.position.jitter_px <= 0.0
+                }
+                PositionMode::Area => {
+                    profile.position.jitter_px <= 0.0
+                        && profile.position.area_w <= 1
+                        && profile.position.area_h <= 1
+                }
+                PositionMode::Points => {
+                    profile.position.points.is_empty()
+                        || (profile.position.jitter_px <= 0.0
+                            && profile
+                                .position
+                                .points
+                                .iter()
+                                .all(|pt| Some(pt) == profile.position.points.first()))
+                }
+            };
     }
+    // A value whose break is off in both the profile and the
+    // preset cannot change anything, so it cannot break the
+    // match either: editing the rest length while burst is
+    // off (or the ramp start while warm-up is off) flipped
+    // the chip to Custom over a field that does nothing.
     r.distribution == p.dist
         && near(r.jitter_percent, p.jitter)
         && near(r.pause_every_secs, p.pause_every)
         && near(r.pause_for_ms, p.pause_for)
         && near(r.ramp_secs, p.ramp)
-        && near(r.ramp_start_pct, p.ramp_start)
+        && (near(r.ramp_start_pct, p.ramp_start) || (r.ramp_secs <= 0.0 && p.ramp <= 0.0))
         && r.burst_clicks == p.burst
-        && near(r.burst_pause_ms, p.burst_rest)
+        && (near(r.burst_pause_ms, p.burst_rest) || (r.burst_clicks == 0 && p.burst == 0))
 }
 
 fn apply_preset(profile: &mut Profile, p: &Preset) {
@@ -4978,7 +5126,10 @@ fn group(n: u64) -> String {
 }
 
 fn clock(secs: f64) -> String {
-    let total = secs.max(0.0) as u64;
+    // Non-finite floors to zero like fmt_cps: `as u64` would
+    // saturate infinity into a 16-digit hour count.
+    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    let total = secs as u64;
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
@@ -4987,27 +5138,29 @@ fn clock(secs: f64) -> String {
     }
 }
 
-/// "12.5 ms", "1.25 s", "2 min 5 s" — never more precision than useful.
+/// "12.5 ms", "1.25 s", "2 min 5 s", "1 h 0 min" — never more
+/// precision than useful. Branch thresholds sit half a displayed
+/// step below each unit boundary, so rounding can never cross it:
+/// 999.99 ms reads "1.00 s", not "1000.0 ms", and the longest
+/// allowed interval (3 600 000 ms) reads "1 h 0 min", not
+/// "60 min 0 s".
 fn fmt_ms(ms: f64) -> String {
-    if ms < 10.0 {
+    // Same floor as fmt_cps: negative read "-5.00 ms" raw,
+    // NaN fell through every branch to "0 h 0 min", and
+    // infinity saturated the hour count.
+    let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    if ms < 9.995 {
         format!("{ms:.2} ms")
-    } else if ms < 1000.0 {
+    } else if ms < 999.95 {
         format!("{ms:.1} ms")
-    } else if ms < 60_000.0 {
+    } else if ms < 59_995.0 {
         format!("{:.2} s", ms / 1000.0)
-    } else {
+    } else if ms < 3_599_500.0 {
         let s = (ms / 1000.0).round() as u64;
         format!("{} min {} s", s / 60, s % 60)
-    }
-}
-
-fn fmt_cps(cps: f64) -> String {
-    if cps >= 100.0 {
-        format!("{cps:.0}")
-    } else if cps >= 10.0 {
-        format!("{cps:.1}")
     } else {
-        format!("{cps:.2}")
+        let m = (ms / 60_000.0).round() as u64;
+        format!("{} h {} min", m / 60, m % 60)
     }
 }
 
@@ -5041,8 +5194,8 @@ fn cursor_pos() -> (i32, i32) {
     (0, 0)
 }
 
-/// Flat window backdrop. This used to paint Folio's aurora (four
-/// large radial glows), but the panels above it are opaque, so the
+/// Flat window backdrop. Decorative radial glows behind it do
+/// not work: the panels above are opaque, so the
 /// glows were visible only in the margins and the inter-panel gap
 /// — exactly where they read as green pouring around the panel
 /// corners. A clean solid backdrop cannot leak.
@@ -5559,6 +5712,13 @@ mod tests {
         assert_eq!(press_age_text(3599.0), "3599 s ago");
         assert_eq!(press_age_text(3600.0), "60 min ago");
         assert_eq!(press_age_text(7325.0), "122 min ago");
+        // Same floor as fmt_cps/fmt_ms/clock: a negative age
+        // printed "-5.0 s ago" raw, NaN fell through to
+        // "0 min ago", and infinity saturated the minute
+        // count.
+        assert_eq!(press_age_text(-5.0), "0.0 s ago");
+        assert_eq!(press_age_text(f64::NAN), "0.0 s ago");
+        assert_eq!(press_age_text(f64::INFINITY), "0.0 s ago");
     }
 
     #[test]
@@ -5620,7 +5780,51 @@ mod tests {
         assert_eq!(fmt_ms(5.0), "5.00 ms");
         assert_eq!(fmt_ms(50.0), "50.0 ms");
         assert_eq!(fmt_ms(1500.0), "1.50 s");
+        // Rounding must not cross the unit boundary it just
+        // missed: 999.99 ms is "1.00 s", never "1000.0 ms".
+        assert_eq!(fmt_ms(9.999), "10.0 ms");
+        assert_eq!(fmt_ms(999.99), "1.00 s");
+        assert_eq!(fmt_ms(59_999.0), "1 min 0 s");
+        // The longest allowed interval is exactly one hour:
+        // it must not read as "60 min 0 s". Just under the
+        // rounding boundary the seconds stay exact.
+        assert_eq!(fmt_ms(3_599_499.0), "59 min 59 s");
+        assert_eq!(fmt_ms(3_600_000.0), "1 h 0 min");
         assert_eq!(fmt_cps(12.34), "12.3");
+        assert_eq!(fmt_cps(9.996), "10.0");
+        assert_eq!(fmt_cps(99.96), "100");
+        // Slow intervals are allowed to 3 600 000 ms, whose
+        // rate must not round to a false "0.00".
+        assert_eq!(fmt_cps(0.05), "0.0500");
+        assert_eq!(fmt_cps(1000.0 / 3_600_000.0), "0.000278");
+        assert_eq!(fmt_cps(0.09996), "0.100");
+        // A rate readout never shows inf/NaN/negative raw.
+        assert_eq!(fmt_cps(f64::INFINITY), "0.000000");
+        assert_eq!(fmt_cps(f64::NAN), "0.000000");
+        assert_eq!(fmt_cps(-5.0), "0.000000");
+        // Duration readouts follow the same rule: a negative
+        // or non-finite span floors to zero, never "-5.00 ms",
+        // "0 h 0 min" for NaN, or a saturated hour count.
+        assert_eq!(fmt_ms(-5.0), "0.00 ms");
+        assert_eq!(fmt_ms(f64::NAN), "0.00 ms");
+        assert_eq!(fmt_ms(f64::INFINITY), "0.00 ms");
+        assert_eq!(clock(f64::INFINITY), "00:00");
+        assert_eq!(clock(f64::NAN), "00:00");
+        // Hero readout: one decimal normally, the fmt_cps
+        // ladder below it, plain "0.0" for a true zero.
+        assert_eq!(hero_cps_text(12.34), "12.3");
+        assert_eq!(hero_cps_text(0.0), "0.0");
+        assert_eq!(hero_cps_text(1000.0 / 3_600_000.0), "0.000278");
+        assert_eq!(hero_cps_text(0.04), "0.0400");
+        assert_eq!(hero_cps_text(f64::INFINITY), "0.0");
+        assert_eq!(hero_cps_text(f64::NAN), "0.0");
+        assert_eq!(hero_cps_text(-5.0), "0.0");
+        // The editable CPS field follows the same ladder
+        // (floored at two decimals), never a false "0.00".
+        assert_eq!(cps_field_decimals(12.34), 2);
+        assert_eq!(cps_field_decimals(0.5), 3);
+        assert_eq!(cps_field_decimals(0.05), 4);
+        assert_eq!(cps_field_decimals(1000.0 / 3_600_000.0), 6);
     }
 
     #[test]
@@ -5635,7 +5839,73 @@ mod tests {
         profile.random.jitter_percent = 3.0;
         assert!(!preset_matches(&profile, &PRESETS[0]));
         profile.random.jitter_percent = 0.0;
-        profile.position.jitter_px = 5.0; // scatter breaks Exact
+        // Scatter is dead in Cursor mode (the engine returns
+        // before applying it), so a leftover value there is
+        // no variation; in Spot mode it really scatters.
+        profile.position.jitter_px = 5.0;
+        assert_eq!(profile.position.mode, PositionMode::Cursor);
+        assert!(preset_matches(&profile, &PRESETS[0]));
+        profile.position.mode = PositionMode::Fixed;
+        profile.position.fixed = Some(Point { x: 10, y: 20 });
         assert!(!preset_matches(&profile, &PRESETS[0]));
+        profile.position.jitter_px = 0.0;
+        profile.position.mode = PositionMode::Cursor;
+        // A warm-up starting at 100% never slows anything:
+        // the engine's ramp factor is 1.0 from the first
+        // click, so it is no variation either.
+        profile.random.ramp_secs = 10.0;
+        profile.random.ramp_start_pct = 100.0;
+        assert!(preset_matches(&profile, &PRESETS[0]));
+        profile.random.ramp_start_pct = 99.0; // a real warm-up
+        assert!(!preset_matches(&profile, &PRESETS[0]));
+        profile.random.ramp_secs = 0.0;
+        // Area/Route vary the landing spot by themselves,
+        // even with scatter at 0: a multi-pixel area picks a
+        // random point in it, a route walks its points.
+        profile.position.mode = PositionMode::Area;
+        profile.position.area_w = 400;
+        profile.position.area_h = 300;
+        assert!(!preset_matches(&profile, &PRESETS[0]));
+        profile.position.area_w = 1;
+        profile.position.area_h = 1; // one pixel: no variation
+        assert!(preset_matches(&profile, &PRESETS[0]));
+        profile.position.mode = PositionMode::Points;
+        profile.position.points = vec![Point { x: 10, y: 20 }, Point { x: 30, y: 40 }];
+        assert!(!preset_matches(&profile, &PRESETS[0]));
+        profile.position.points = vec![Point { x: 10, y: 20 }, Point { x: 10, y: 20 }];
+        assert!(preset_matches(&profile, &PRESETS[0]));
+        // Scatter is dead with no spot picked / an empty
+        // route too: the engine returns "click at the
+        // cursor" before applying it, exactly like Cursor
+        // mode — a leftover value there flipped the chip to
+        // Custom over a field that does nothing.
+        profile.position.jitter_px = 5.0;
+        profile.position.mode = PositionMode::Fixed;
+        profile.position.fixed = None;
+        assert!(preset_matches(&profile, &PRESETS[0]));
+        profile.position.mode = PositionMode::Points;
+        profile.position.points = Vec::new();
+        assert!(preset_matches(&profile, &PRESETS[0]));
+        // Picking a point makes the scatter effective again.
+        profile.position.points = vec![Point { x: 10, y: 20 }];
+        assert!(!preset_matches(&profile, &PRESETS[0]));
+    }
+
+    #[test]
+    fn preset_match_ignores_ineffective_fields() {
+        // Subtle has no warm-up and no burst rest, so the
+        // ramp-start and rest-length values cannot change
+        // anything while those breaks are off — editing them
+        // must not flip the chip to Custom (Exact already
+        // ignores ineffective variation the same way).
+        let mut profile = Profile::default();
+        apply_preset(&mut profile, &PRESETS[1]); // Subtle
+        assert!(preset_matches(&profile, &PRESETS[1]));
+        profile.random.burst_pause_ms = 250.0; // burst clicks still 0
+        profile.random.ramp_start_pct = 80.0; // warm-up still 0 s
+        assert!(preset_matches(&profile, &PRESETS[1]));
+        // Turning the break on makes the value effective again.
+        profile.random.burst_clicks = 10;
+        assert!(!preset_matches(&profile, &PRESETS[1]));
     }
 }

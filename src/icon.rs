@@ -34,8 +34,16 @@ pub fn tray_rgba(size: u32, active: bool) -> Vec<u8> {
     render(size, active, Variant::Tray)
 }
 
+/// Icon edge clamp: 16 px floor (below that the mark is mush)
+/// and a 1024 px ceiling — the largest caller asks for 256, and
+/// an unbounded size overflowed the buffer capacity instead of
+/// rendering.
+fn clamp_size(size: u32) -> u32 {
+    size.clamp(16, 1024)
+}
+
 fn render(size: u32, active: bool, variant: Variant) -> Vec<u8> {
-    let size = size.max(16) as usize;
+    let size = clamp_size(size) as usize;
     let mut out = Vec::with_capacity(size * size * 4);
     // 4x4 supersampling keeps the rounded tile, cursor and dot smooth
     // at 32 px without pulling in an image resizer.
@@ -64,11 +72,14 @@ fn render(size: u32, active: bool, variant: Variant) -> Vec<u8> {
             } else {
                 (0.0, 0.0, 0.0)
             };
+            // Round, never truncate: truncation biased every
+            // anti-aliased edge pixel dark and low-alpha
+            // (1/16 coverage read 15, half coverage 127).
             out.extend_from_slice(&[
-                r.clamp(0.0, 255.0) as u8,
-                g.clamp(0.0, 255.0) as u8,
-                b.clamp(0.0, 255.0) as u8,
-                (alpha * 255.0) as u8,
+                r.round().clamp(0.0, 255.0) as u8,
+                g.round().clamp(0.0, 255.0) as u8,
+                b.round().clamp(0.0, 255.0) as u8,
+                (alpha * 255.0).round() as u8,
             ]);
         }
     }
@@ -77,9 +88,9 @@ fn render(size: u32, active: bool, variant: Variant) -> Vec<u8> {
 
 /// Icon ready for `ViewportBuilder::with_icon`.
 pub fn egui_icon(size: u32) -> egui::IconData {
-    // rgba() clamps the size to its 16 px floor; the reported
-    // dimensions must be the clamped size, not the argument.
-    let size = size.max(16);
+    // tray_rgba() clamps the size; the reported dimensions
+    // must be the clamped size, not the argument.
+    let size = clamp_size(size);
     egui::IconData {
         // The window icon is shown small (titlebar, taskbar), so
         // it uses the full-frame variant like the tray.
@@ -278,7 +289,7 @@ pub enum Brand {
 /// is pure white and its shape lives in the alpha channel, so the
 /// caller tints it to whatever colour the button needs.
 pub fn brand_rgba(brand: Brand, size: u32) -> Vec<u8> {
-    let size = size.max(16) as usize;
+    let size = clamp_size(size) as usize;
     let (view, polys): ((f64, f64), PolySet) = match brand {
         Brand::Telegram => (TELEGRAM_VIEW, TELEGRAM_POLYS),
         Brand::GitHub => (GITHUB_VIEW, GITHUB_POLYS),
@@ -301,7 +312,7 @@ pub fn brand_rgba(brand: Brand, size: u32) -> Vec<u8> {
                     }
                 }
             }
-            let a = (covered as f64 / (SS * SS) as f64 * 255.0) as u8;
+            let a = (covered as f64 / (SS * SS) as f64 * 255.0).round() as u8;
             out.extend_from_slice(&[255, 255, 255, a]);
         }
     }
@@ -338,6 +349,47 @@ mod tests {
         // Centre is the cursor / tile, fully opaque.
         let centre = ((16 * 32) + 16) * 4;
         assert_eq!(px[centre + 3], 255);
+    }
+
+    #[test]
+    fn oversized_icon_requests_are_clamped() {
+        // The 16 px floor had no ceiling: a huge size overflowed
+        // the buffer capacity (panic) instead of rendering.
+        // Assert the clamp itself — rendering three 1024 px
+        // icons in a debug test took over a minute.
+        assert_eq!(clamp_size(u32::MAX), 1024);
+        assert_eq!(clamp_size(0), 16);
+        assert_eq!(clamp_size(256), 256);
+    }
+
+    #[test]
+    fn partial_coverage_alpha_rounds_not_truncates() {
+        // 4x4 supersampling gives coverage in sixteenths.
+        // Truncating k/16 * 255 biased low-coverage edge
+        // pixels low (1/16 read 15, half coverage 127);
+        // rounding gives 16, 32, …, 128 for k = 1..=8, so
+        // none of the truncated values may appear. (Above
+        // half coverage both agree: 14/16 is 223 either way.)
+        for px in [
+            rgba(32, false),
+            tray_rgba(32, true),
+            brand_rgba(Brand::GitHub, 96),
+        ] {
+            let alphas: Vec<u8> = px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert!(
+                alphas.iter().any(|a| (1..255).contains(a)),
+                "test needs partial-coverage pixels"
+            );
+            assert!(
+                alphas
+                    .iter()
+                    .all(|a| ![15, 31, 47, 63, 79, 95, 111, 127].contains(a)),
+                "truncated alpha present: {:?}",
+                alphas
+                    .iter()
+                    .find(|a| [15, 31, 47, 63, 79, 95, 111, 127].contains(a))
+            );
+        }
     }
 
     #[test]

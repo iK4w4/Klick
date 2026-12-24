@@ -54,7 +54,7 @@ mod imp {
     use super::TrayCommand;
     use crate::icon;
     use crate::state::SharedState;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, OnceLock};
     use tray_icon::{
@@ -122,9 +122,9 @@ mod imp {
         shown_running: Cell<Option<bool>>,
         shown_visible: Cell<Option<bool>>,
         /// Running state last successfully painted into the
-        /// tooltip, and the whole CPS painted with it.
+        /// tooltip, and the CPS label painted with it.
         shown_tip_running: Cell<Option<bool>>,
-        shown_cps: Cell<Option<u32>>,
+        shown_cps: RefCell<Option<String>>,
         /// When the tooltip was last pushed to the OS
         /// (the ~2/sec throttle in `refresh`), and the last
         /// icon/tooltip attempts for the failure-retry
@@ -201,7 +201,7 @@ mod imp {
                 shown_running: Cell::new(None),
                 shown_visible: Cell::new(None),
                 shown_tip_running: Cell::new(None),
-                shown_cps: Cell::new(None),
+                shown_cps: RefCell::new(None),
                 last_tip_push: Cell::new(None),
                 last_icon_attempt: Cell::new(None),
                 icon_attempted_running: Cell::new(None),
@@ -213,7 +213,10 @@ mod imp {
         /// Push only the values that changed into the OS menu/icon.
         /// A hidden, idle app normally does nothing here every frame.
         fn refresh(&self, running: bool, window_visible: bool, cps: f64) {
-            let cps_whole = cps.round() as u32;
+            // Same three-significant-figure ladder as the
+            // window: rounding to a whole number read every
+            // running rate under 0.5 CPS as a false "0/s".
+            let cps_label = running.then(|| crate::stats::fmt_cps(cps));
             let now = std::time::Instant::now();
 
             if self.shown_running.get() != Some(running)
@@ -247,10 +250,10 @@ mod imp {
             }
 
             let tooltip_dirty = self.shown_tip_running.get() != Some(running)
-                || (running && self.shown_cps.get() != Some(cps_whole));
+                || (running && self.shown_cps.borrow().as_deref() != cps_label.as_deref());
             if tooltip_dirty {
                 // Throttle the OS tooltip call to ~2/sec while
-                // running: at high CPS the whole-number value
+                // running: at high CPS the painted value
                 // changes several times a second, and every push
                 // is a Shell_NotifyIcon call from the UI thread.
                 // State changes (start/stop) push at once; a
@@ -270,7 +273,10 @@ mod imp {
                 );
                 if !cps_throttled && !retry_throttled {
                     let status = if running {
-                        format!("Klick — Clicking · {cps_whole}/s")
+                        format!(
+                            "Klick — Clicking · {}/s",
+                            cps_label.as_deref().unwrap_or("0")
+                        )
                     } else {
                         "Klick — Stopped".to_string()
                     };
@@ -284,8 +290,7 @@ mod imp {
                         // freeze the tooltip on a stale state
                         // for the rest of a steady run.
                         self.shown_tip_running.set(Some(running));
-                        self.shown_cps
-                            .set(if running { Some(cps_whole) } else { None });
+                        *self.shown_cps.borrow_mut() = cps_label;
                     }
                 }
             }
@@ -386,6 +391,7 @@ pub use imp::Tray;
 #[cfg(test)]
 mod tests {
     use super::tray_retry_due;
+    use crate::stats::fmt_cps as tray_cps_label;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -408,5 +414,15 @@ mod tests {
             true,
             t0 + Duration::from_millis(500)
         ));
+    }
+
+    #[test]
+    fn tooltip_cps_never_rounds_a_running_rate_to_zero() {
+        // Whole-number rounding read these as "0/s" / "1/s".
+        assert_eq!(tray_cps_label(0.4), "0.400");
+        assert_eq!(tray_cps_label(1000.0 / 3_600_000.0), "0.000278");
+        assert_eq!(tray_cps_label(0.6), "0.600");
+        assert_eq!(tray_cps_label(12.34), "12.3");
+        assert_eq!(tray_cps_label(100.0), "100");
     }
 }

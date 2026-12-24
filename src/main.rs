@@ -23,6 +23,27 @@ mod ui;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// Is `flag` among the command-line arguments? Scans
+/// `args_os`, never `args`: the latter panics on a
+/// non-Unicode argument (an unpaired surrogate from a
+/// shortcut), killing startup before any window. A lossy
+/// conversion can never equal an ASCII flag, so such an
+/// argument is simply not the flag.
+fn has_flag(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    flag: &str,
+    ignore_case: bool,
+) -> bool {
+    args.into_iter().any(|a| {
+        let a = a.to_string_lossy();
+        if ignore_case {
+            a.eq_ignore_ascii_case(flag)
+        } else {
+            a == flag
+        }
+    })
+}
+
 fn main() -> eframe::Result<()> {
     // A show-request listener that could not start is routed
     // to the startup warning once the shared state exists
@@ -40,7 +61,7 @@ fn main() -> eframe::Result<()> {
     {
         use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
-        let restarted = std::env::args().skip(1).any(|a| a == "--restarted");
+        let restarted = has_flag(std::env::args_os().skip(1), "--restarted", false);
         let mut attempts = if restarted { 300 } else { 1 };
         loop {
             // SAFETY: CreateMutexW with a static wide name; the handle is
@@ -95,9 +116,7 @@ fn main() -> eframe::Result<()> {
 
     let cfg = config::load_config();
     // `--tray` is passed by the Start-with-Windows entry.
-    let launched_to_tray = std::env::args()
-        .skip(1)
-        .any(|a| a.eq_ignore_ascii_case("--tray"));
+    let launched_to_tray = has_flag(std::env::args_os().skip(1), "--tray", true);
     ui::LAUNCH_TO_TRAY.store(launched_to_tray, Ordering::SeqCst);
     let start_minimized = cfg.app.start_minimized || launched_to_tray;
     // Fixed frame: exactly 960x660, not resizable, no maximize or
@@ -162,4 +181,44 @@ fn main() -> eframe::Result<()> {
         diag::log(&format!("Klick: window failed to start: {e}"));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_flag;
+    use std::ffi::OsString;
+
+    fn invalid_unicode_arg() -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xFF])
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800])
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            OsString::from("\u{fffd}")
+        }
+    }
+
+    #[test]
+    fn flag_scan_survives_non_unicode_args() {
+        // `std::env::args` panics on a non-Unicode argument,
+        // so a shortcut carrying one killed startup before
+        // any window. The scan must skip it and still find
+        // a real flag after it.
+        let args = vec![invalid_unicode_arg(), OsString::from("--tray")];
+        assert!(has_flag(args, "--tray", true));
+        assert!(has_flag(vec![OsString::from("--TRAY")], "--tray", true));
+        assert!(!has_flag(vec![invalid_unicode_arg()], "--restarted", false));
+        assert!(!has_flag(
+            vec![OsString::from("--RESTARTED")],
+            "--restarted",
+            false
+        ));
+    }
 }

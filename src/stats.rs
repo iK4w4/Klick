@@ -13,6 +13,37 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// CPS with three significant figures, half-step thresholds
+/// below each boundary so rounding never crosses it: 99.96
+/// reads "100", not "100.0", and 9.996 reads "10.0", not
+/// "10.00". The ladder runs below 1 because intervals are
+/// allowed to 3 600 000 ms (0.000278 CPS): stopping at two
+/// decimals read that rate as a false "0.00". Shared by the
+/// window and the tray tooltip, which used to round to a
+/// whole number and read a running slow rate as "0/s".
+pub(crate) fn fmt_cps(cps: f64) -> String {
+    // A rate readout must never show inf/NaN/negative raw:
+    // an unclamped interval or a near-zero measured span can
+    // hand this a non-finite rate, and "inf CPS" in the
+    // window or tray reads as a broken app, not a rate.
+    let cps = if cps.is_finite() { cps.max(0.0) } else { 0.0 };
+    if cps >= 99.95 {
+        format!("{cps:.0}")
+    } else if cps >= 9.995 {
+        format!("{cps:.1}")
+    } else if cps >= 0.9995 {
+        format!("{cps:.2}")
+    } else if cps >= 0.09995 {
+        format!("{cps:.3}")
+    } else if cps >= 0.009995 {
+        format!("{cps:.4}")
+    } else if cps >= 0.0009995 {
+        format!("{cps:.5}")
+    } else {
+        format!("{cps:.6}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RunSummary {
     pub clicks: u64,
@@ -104,13 +135,31 @@ impl Stats {
     }
 
     fn cps_at(&self, now: Instant) -> f64 {
-        let recent: Vec<&(Instant, u32)> = self
-            .times
-            .iter()
-            .filter(|(t, _)| now.duration_since(*t).as_secs_f64() <= 1.0)
-            .collect();
+        // One pass, no allocation: this runs on every UI frame
+        // and tray refresh, and at high rates the window holds
+        // ~1000 cycles — collecting them into a Vec each read
+        // was pure waste. Only the count, first/last cycle and
+        // the presses before the last cycle are ever used.
+        let mut count = 0usize;
+        let mut first: Option<Instant> = None;
+        let mut last: Option<Instant> = None;
+        let mut presses_before_last: u32 = 0;
+        let mut last_delivered: u32 = 0;
+        for (t, delivered) in &self.times {
+            if now.duration_since(*t).as_secs_f64() <= 1.0 {
+                if first.is_none() {
+                    first = Some(*t);
+                }
+                if count > 0 {
+                    presses_before_last += last_delivered;
+                }
+                last = Some(*t);
+                last_delivered = *delivered;
+                count += 1;
+            }
+        }
         let per = self.per_cycle.max(1) as f64;
-        match recent.len() {
+        match count {
             0 => {
                 // Slow rates (< 1 CPS): fall back to the last full gap,
                 // as long as the next click is not overdue.
@@ -121,14 +170,47 @@ impl Stats {
                 }
                 0.0
             }
-            1 => self.timing.mean().map(|m| per * 1000.0 / m).unwrap_or(0.0),
-            n => {
-                let span = recent[n - 1].0.duration_since(recent[0].0).as_secs_f64();
+            1 => {
+                // Same overdue guard as the 0 case: one click
+                // left in the window at a fast mean means a
+                // pause/rest already ate the rate — showing
+                // the old mean would report clicks that are
+                // not happening. Slow rates (mean > ~667 ms)
+                // are never overdue inside the 1 s window.
+                match self.timing.mean() {
+                    Some(m)
+                        if now.duration_since(first.unwrap()).as_secs_f64() * 1000.0 <= m * 1.5 =>
+                    {
+                        per * 1000.0 / m
+                    }
+                    _ => 0.0,
+                }
+            }
+            _ => {
+                let span = last.unwrap().duration_since(first.unwrap()).as_secs_f64();
+                // Same stale-rate guard as the 0/1 cases, for a
+                // pause that starts with clicks still in the
+                // window: silence longer than the whole span
+                // being measured (and overdue against the mean
+                // interval, so one long jitter gap keeps its
+                // rate) means those clicks are history, not a
+                // live rate.
+                let age_ms = now.duration_since(last.unwrap()).as_secs_f64() * 1000.0;
+                // No timing mean yet (ramp/rest cycles are
+                // non-contiguous): the window's own mean cycle
+                // gap stands in, or the guard never fires and
+                // a fast burst shows through a whole pause.
+                let mean_ms = self
+                    .timing
+                    .mean()
+                    .unwrap_or_else(|| span * 1000.0 / (count - 1) as f64);
+                if age_ms > mean_ms * 1.5 && age_ms > span * 1000.0 {
+                    return 0.0;
+                }
                 if span > 0.0 {
                     // Presses delivered between the first and
                     // last cycle starts in the window.
-                    let presses: u32 = recent[..n - 1].iter().map(|(_, d)| *d).sum();
-                    presses as f64 / span
+                    presses_before_last as f64 / span
                 } else {
                     0.0
                 }
@@ -167,11 +249,17 @@ impl Stats {
         self.run_clicks
     }
 
-    /// Record the start of a click cycle at `at`. `contiguous` is false
-    /// for the first cycle after a rest, a pause or a ramp step, so a
-    /// deliberate break never pollutes the accuracy numbers.
-    pub fn record_cycle(&mut self, at: Instant, per_cycle: u32, contiguous: bool) {
-        self.per_cycle = per_cycle.max(1);
+    /// Record the start of a click cycle at `at`, with the
+    /// presses it actually delivered (a double cycle cut
+    /// short by a limit delivers one). `contiguous` is false
+    /// for the first cycle after a rest, a pause or a ramp
+    /// step, so a deliberate break never pollutes the
+    /// accuracy numbers. The configured presses-per-cycle is
+    /// snapshotted in `begin_run`, never overwritten here: a
+    /// cut-short cycle would make the slow-rate CPS fallback
+    /// read a double setup as single.
+    pub fn record_cycle(&mut self, at: Instant, delivered: u32, contiguous: bool) {
+        let delivered = delivered.max(1);
         if let Some(prev) = self.last_cycle {
             if contiguous {
                 self.timing
@@ -181,9 +269,9 @@ impl Stats {
         self.last_cycle = Some(at);
         self.first_cycle.get_or_insert(at);
         self.cycles += 1;
-        self.cycle_presses += per_cycle.max(1) as u64;
-        self.last_delivered = per_cycle.max(1);
-        self.times.push_back((at, per_cycle.max(1)));
+        self.cycle_presses += delivered as u64;
+        self.last_delivered = delivered;
+        self.times.push_back((at, delivered));
         while let Some((front, _)) = self.times.front() {
             if at.duration_since(*front).as_secs_f64() > 2.0 {
                 self.times.pop_front();
@@ -195,7 +283,7 @@ impl Stats {
 
     /// Begin a run, snapshotting the settings the accuracy
     /// summary will be judged against.
-    pub fn begin_run(&mut self, target_interval_ms: f64, jitter_on: bool) {
+    pub fn begin_run(&mut self, target_interval_ms: f64, jitter_on: bool, per_cycle: u32) {
         self.run_target_interval_ms = target_interval_ms;
         self.run_jitter_on = jitter_on;
         self.run_clicks = 0;
@@ -208,7 +296,7 @@ impl Stats {
         self.cycle_presses = 0;
         self.last_delivered = 0;
         self.timing = Timing::default();
-        self.per_cycle = 1;
+        self.per_cycle = per_cycle.max(1);
     }
 
     pub fn end_run(&mut self) {
@@ -254,7 +342,7 @@ mod tests {
     #[test]
     fn stopped_run_has_no_live_cps() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         s.record_cycle(Instant::now(), 1, true);
         s.record_click();
         s.end_run();
@@ -265,7 +353,7 @@ mod tests {
     #[test]
     fn elapsed_is_frozen_at_stop() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         std::thread::sleep(Duration::from_millis(10));
         s.end_run();
         let stopped = s.elapsed();
@@ -276,7 +364,7 @@ mod tests {
     #[test]
     fn summary_is_recorded() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         let t0 = Instant::now();
         for i in 0..10 {
             s.record_cycle(t0 + Duration::from_millis(10 * i), 1, true);
@@ -297,7 +385,7 @@ mod tests {
         // a real sample count and the settings the run actually
         // used, not today's settings or an invented n.
         let mut s = Stats::default();
-        s.begin_run(250.0, true);
+        s.begin_run(250.0, true, 1);
         let t0 = Instant::now();
         for i in 0..5 {
             s.record_cycle(t0 + Duration::from_millis(250 * i), 1, i > 0);
@@ -311,7 +399,7 @@ mod tests {
         assert!(run.jitter_on);
         // A later run with different settings replaces the
         // snapshot wholesale.
-        s.begin_run(50.0, false);
+        s.begin_run(50.0, false, 1);
         s.record_cycle(Instant::now(), 1, false);
         s.record_click();
         std::thread::sleep(Duration::from_millis(60));
@@ -326,7 +414,7 @@ mod tests {
     fn live_cps_is_exact_at_fractional_rates() {
         // 2.5 CPS: a count-in-window readout would flicker 2 / 3.
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         let t0 = Instant::now();
         for i in 0..6 {
             s.record_cycle(t0 + Duration::from_millis(400 * i), 1, true);
@@ -337,9 +425,53 @@ mod tests {
     }
 
     #[test]
+    fn live_cps_drops_when_the_last_click_is_overdue() {
+        // 10 CPS run, then a pause: 900 ms after the last
+        // click only it remains in the 1 s window, and the
+        // readout must fall to 0, not keep showing the old
+        // 10 CPS mean. A slow 0.5 CPS run is never overdue
+        // inside the window and keeps its rate.
+        let mut s = Stats::default();
+        s.begin_run(100.0, false, 1);
+        let t0 = Instant::now();
+        for i in 0..11 {
+            s.record_cycle(t0 + Duration::from_millis(100 * i), 1, i > 0);
+        }
+        assert_eq!(s.cps_at(t0 + Duration::from_millis(1_950)), 0.0);
+        // Two fast clicks still inside the window: 980 ms of
+        // silence after them must not keep showing 100 CPS.
+        // A merely long gap (15 ms at a 10 ms mean) still does.
+        let mut burst = Stats::default();
+        burst.begin_run(10.0, false, 1);
+        burst.record_cycle(t0, 1, false);
+        burst.record_cycle(t0 + Duration::from_millis(10), 1, true);
+        assert_eq!(burst.cps_at(t0 + Duration::from_millis(990)), 0.0);
+        assert!((burst.cps_at(t0 + Duration::from_millis(25)) - 100.0).abs() < 1e-6);
+        // Same, but with no timing samples at all: cycles
+        // during a ramp (or right after rests) are recorded
+        // non-contiguous, so the timing mean the guard keys
+        // on does not exist yet — the window's own span must
+        // stand in for it, or 100 CPS shows through a pause.
+        let mut ramp = Stats::default();
+        ramp.begin_run(10.0, false, 1);
+        ramp.record_cycle(t0, 1, false);
+        ramp.record_cycle(t0 + Duration::from_millis(10), 1, false);
+        assert_eq!(ramp.timing.n, 0);
+        assert_eq!(ramp.cps_at(t0 + Duration::from_millis(990)), 0.0);
+        assert!((ramp.cps_at(t0 + Duration::from_millis(25)) - 100.0).abs() < 1e-6);
+        let mut slow = Stats::default();
+        slow.begin_run(2_000.0, false, 1);
+        for i in 0..3 {
+            slow.record_cycle(t0 + Duration::from_millis(2_000 * i), 1, i > 0);
+        }
+        let cps = slow.cps_at(t0 + Duration::from_millis(4_900));
+        assert!((cps - 0.5).abs() < 1e-6, "cps {cps}");
+    }
+
+    #[test]
     fn double_clicks_count_twice_in_cps() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 2);
         let t0 = Instant::now();
         for i in 0..11 {
             s.record_cycle(t0 + Duration::from_millis(100 * i), 2, true);
@@ -349,9 +481,24 @@ mod tests {
     }
 
     #[test]
+    fn cut_short_double_cycle_keeps_the_double_rate() {
+        // A double cycle cut short by a limit delivers one
+        // press; the slow-rate fallback must still use the
+        // configured two presses per cycle, not the delivered
+        // one, or it reads the rate at half.
+        let mut s = Stats::default();
+        s.begin_run(2_000.0, false, 2);
+        let t0 = Instant::now();
+        s.record_cycle(t0, 1, false);
+        s.record_cycle(t0 + Duration::from_millis(2_000), 1, true);
+        let cps = s.cps_at(t0 + Duration::from_millis(2_100));
+        assert!((cps - 1.0).abs() < 1e-6, "cps {cps}");
+    }
+
+    #[test]
     fn run_average_is_measured_click_to_click() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         std::thread::sleep(Duration::from_millis(80)); // a start delay
         let t0 = Instant::now();
         for i in 0..11 {
@@ -366,7 +513,7 @@ mod tests {
     #[test]
     fn rests_do_not_pollute_timing() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         let t0 = Instant::now();
         s.record_cycle(t0, 1, true);
         s.record_cycle(t0 + Duration::from_millis(50), 1, true);
@@ -391,14 +538,14 @@ mod tests {
     #[test]
     fn short_run_replaces_last_run() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         for _ in 0..50 {
             s.record_click();
         }
         s.end_run();
         assert_eq!(s.last_run.unwrap().clicks, 50);
         // A zero-click run must not leave the old summary up.
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         s.end_run();
         assert_eq!(s.last_run.unwrap().clicks, 0);
     }
@@ -406,7 +553,7 @@ mod tests {
     #[test]
     fn repeat_progress_math() {
         let mut s = Stats::default();
-        s.begin_run(100.0, false);
+        s.begin_run(100.0, false, 1);
         for _ in 0..25 {
             s.record_click();
         }

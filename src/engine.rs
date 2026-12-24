@@ -101,6 +101,11 @@ pub(crate) fn latch_is_outstanding(latch: u8) -> bool {
     latch <= 4
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn latch_is_arming(latch: u8) -> bool {
+    (5..=9).contains(&latch)
+}
+
 /// Injected-key latch encoding: the VK itself (<= 0xFF) =
 /// outstanding, VK | 0x100 = arming, 0 = none.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -118,6 +123,29 @@ pub(crate) fn key_latch_vk(latch: u32) -> Option<u32> {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn key_latch_is_outstanding(latch: u32) -> bool {
     latch != 0 && latch & 0x100 == 0
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_latch_is_arming(latch: u32) -> bool {
+    latch != 0 && latch & 0x100 != 0
+}
+
+/// Split a `MAPVK_VK_TO_VSC_EX` result into the scan code to
+/// send and whether `KEYEVENTF_EXTENDEDKEY` must ride along.
+/// The EX mapping reports an extended scan code with 0xE0 in
+/// the high byte (media/browser/sleep/launch keys, Win/Menu,
+/// Break): sending the low byte alone presses whatever plain
+/// key shares it (Volume Up's 0x30 is B). The navigation
+/// cluster and friends return NO prefix from the mapping yet
+/// still need the flag — their scan codes are the numpad's —
+/// so the known list stays as the second source. An 0xE1
+/// prefix (Pause's multi-byte sequence) is not the E0 flag
+/// the API defines, so it keeps the old no-flag behaviour.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn scan_code_parts(vk: u32, mapped: u32) -> (u16, bool) {
+    let extended = mapped >> 8 == 0xE0
+        || matches!(vk, 0x03 | 0x21..=0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5);
+    ((mapped & 0xFF) as u16, extended)
 }
 
 #[cfg(windows)]
@@ -146,7 +174,7 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
         MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
@@ -486,65 +514,92 @@ mod imp {
     /// Release exactly the button/key this engine injected
     /// (safe-release). Only an OUTSTANDING press is claimed:
     /// an arming press has not landed yet, and sending its
-    /// up first would leave the down that follows stuck —
-    /// the engine thread releases that one itself when its
-    /// hold wait aborts. The grace suppression is armed
-    /// before the claim so poll fallbacks never see a gap.
+    /// up first would leave the down that follows stuck.
+    /// But an exit that merely skips an arming press strands
+    /// it the same way — the down lands, the process dies
+    /// before the engine's up — so wait for the press to
+    /// land (the arming window is one SendInput) and claim
+    /// it then, up to ~100 ms. A failed up is not retried
+    /// here: the latch stays outstanding for the next call.
+    /// The grace suppression is armed before each claim so
+    /// poll fallbacks never see a gap.
     pub fn release_all_buttons(shared: &SharedState) {
-        let latch = INJECTED_BUTTON.load(Ordering::SeqCst);
-        if super::latch_is_outstanding(latch) {
-            arm_button_suppression();
-        }
-        if super::latch_is_outstanding(latch)
-            && INJECTED_BUTTON
-                .compare_exchange(latch, super::LATCH_NONE, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            if let Some(button) = button_from_index(latch) {
-                let (flag, data) = button_up_flag(button);
-                let inputs = [mouse_input(0, 0, data, flag)];
-                if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
-                    shared.send_failures.fetch_add(1, Ordering::SeqCst);
-                    // Restore only if nobody claimed/replaced
-                    // the latch meanwhile.
-                    let _ = INJECTED_BUTTON.compare_exchange(
-                        super::LATCH_NONE,
-                        latch,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
+        let mut button_tried = false;
+        let mut key_tried = false;
+        for _ in 0..=100 {
+            let latch = INJECTED_BUTTON.load(Ordering::SeqCst);
+            if super::latch_is_outstanding(latch) && !button_tried {
+                button_tried = true;
+                arm_button_suppression();
+                if INJECTED_BUTTON
+                    .compare_exchange(latch, super::LATCH_NONE, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    if let Some(button) = button_from_index(latch) {
+                        let (flag, data) = button_up_flag(button);
+                        let inputs = [mouse_input(0, 0, data, flag)];
+                        if send_input(&inputs) != inputs.len()
+                            && send_input(&inputs) != inputs.len()
+                        {
+                            shared.send_failures.fetch_add(1, Ordering::SeqCst);
+                            // Restore only if nobody claimed or
+                            // replaced the latch meanwhile.
+                            let _ = INJECTED_BUTTON.compare_exchange(
+                                super::LATCH_NONE,
+                                latch,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
+                    }
                 }
             }
-        }
-        let latch = INJECTED_KEY.load(Ordering::SeqCst);
-        if super::key_latch_is_outstanding(latch) {
-            arm_key_suppression();
-        }
-        if super::key_latch_is_outstanding(latch)
-            && INJECTED_KEY
-                .compare_exchange(latch, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            let inputs = [key_input(latch, true)];
-            if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
-                shared.send_failures.fetch_add(1, Ordering::SeqCst);
-                let _ = INJECTED_KEY.compare_exchange(0, latch, Ordering::SeqCst, Ordering::SeqCst);
+            let latch = INJECTED_KEY.load(Ordering::SeqCst);
+            if super::key_latch_is_outstanding(latch) && !key_tried {
+                key_tried = true;
+                arm_key_suppression();
+                if INJECTED_KEY
+                    .compare_exchange(latch, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let inputs = [key_input(latch, true)];
+                    if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
+                        shared.send_failures.fetch_add(1, Ordering::SeqCst);
+                        let _ = INJECTED_KEY.compare_exchange(
+                            0,
+                            latch,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
+                }
             }
+            if !super::latch_is_arming(INJECTED_BUTTON.load(Ordering::SeqCst))
+                && !super::key_latch_is_arming(INJECTED_KEY.load(Ordering::SeqCst))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
     fn key_input(vk: u32, up: bool) -> INPUT {
         // SAFETY: Win32 FFI with valid arguments; no references are held across the call.
-        let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16;
+        let mapped = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+        let (scan, extended) = super::scan_code_parts(vk, mapped);
         let mut flags = KEYEVENTF_SCANCODE;
-        if is_extended_key(vk) {
+        if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         if up {
             flags |= KEYEVENTF_KEYUP;
         }
         let (w_vk, w_scan, flags) = if scan == 0 {
-            (VIRTUAL_KEY(vk as u16), 0, flags & !KEYEVENTF_SCANCODE)
+            (
+                VIRTUAL_KEY(vk as u16),
+                0,
+                flags & !(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY),
+            )
         } else {
             (VIRTUAL_KEY(0), scan, flags)
         };
@@ -560,10 +615,6 @@ mod imp {
                 },
             },
         }
-    }
-
-    fn is_extended_key(vk: u32) -> bool {
-        matches!(vk, 0x21..=0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5)
     }
 
     fn get_cursor_pos() -> Option<(i32, i32)> {
@@ -1246,6 +1297,28 @@ mod imp {
         abort: &dyn Fn() -> bool,
     ) -> Option<(Instant, i64)> {
         let freq = env.freq;
+        // A previous press whose up failed (blocked input)
+        // left its latch outstanding for safe-release.
+        // Arming over it would forget the stuck button/key
+        // for good, so release first — and if the up still
+        // fails, skip this press with the latch intact
+        // instead of pressing over a stuck input.
+        if super::latch_is_outstanding(INJECTED_BUTTON.load(Ordering::SeqCst))
+            || super::key_latch_is_outstanding(INJECTED_KEY.load(Ordering::SeqCst))
+        {
+            release_all_buttons(shared);
+            let still_stuck = match profile.click.target {
+                PressTarget::Key { .. } => {
+                    super::key_latch_is_outstanding(INJECTED_KEY.load(Ordering::SeqCst))
+                }
+                PressTarget::Mouse(_) => {
+                    super::latch_is_outstanding(INJECTED_BUTTON.load(Ordering::SeqCst))
+                }
+            };
+            if still_stuck {
+                return None;
+            }
+        }
         if let PressTarget::Key { key } = profile.click.target {
             LAST_KEY.store(key, Ordering::SeqCst);
             INJECTED_KEY.store(super::key_latch_arming(key), Ordering::SeqCst);
@@ -1402,6 +1475,17 @@ mod tests {
         }
         assert_eq!(key_latch_vk(0), None);
         assert!(!key_latch_is_outstanding(0));
+        // Arming is its own state, neither outstanding (a
+        // safe-release must not claim it yet) nor none (an
+        // exit must wait it out, not skip it).
+        for idx in 0..=4u8 {
+            assert!(latch_is_arming(latch_arming(idx)));
+            assert!(!latch_is_arming(idx));
+        }
+        assert!(!latch_is_arming(LATCH_NONE));
+        assert!(key_latch_is_arming(key_latch_arming(0x41)));
+        assert!(!key_latch_is_arming(0x41));
+        assert!(!key_latch_is_arming(0));
     }
 
     #[test]
@@ -1422,5 +1506,23 @@ mod tests {
         assert!(s.contains(&PressTarget::Key { key: 0x41 }));
         assert!(!s.contains(&PressTarget::Key { key: 0x42 }));
         assert!(!InjectedSuppression::default().contains(&PressTarget::Mouse(ClickButton::Left)));
+    }
+
+    #[test]
+    fn extended_scan_codes_keep_their_flag() {
+        // Volume Up maps to E0 30; the low byte alone is B.
+        assert_eq!(scan_code_parts(0xAF, 0xE030), (0x30, true));
+        // Browser Back / Sleep / LaunchApp1: same E0 shape.
+        assert_eq!(scan_code_parts(0xA6, 0xE06A), (0x6A, true));
+        assert_eq!(scan_code_parts(0x5F, 0xE05F), (0x5F, true));
+        // Down maps to a bare 0x50 (the numpad's scan code)
+        // yet still needs the flag, as does Break (0x03).
+        assert_eq!(scan_code_parts(0x28, 0x50), (0x50, true));
+        assert_eq!(scan_code_parts(0x03, 0x46), (0x46, true));
+        // Plain keys stay plain; no mapping stays zero.
+        assert_eq!(scan_code_parts(0x41, 0x1E), (0x1E, false));
+        assert_eq!(scan_code_parts(0x41, 0), (0, false));
+        // Pause's E1 sequence is not the E0 flag.
+        assert_eq!(scan_code_parts(0x13, 0xE145), (0x45, false));
     }
 }

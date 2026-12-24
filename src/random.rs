@@ -28,7 +28,22 @@ pub fn sample_interval<R: Rng + ?Sized>(
     jitter_pct: f64,
     rng: &mut R,
 ) -> f64 {
-    let mean = mean_ms.max(1.0);
+    // Non-finite inputs stay inside the stated bounds: NaN
+    // mean floors to 1 ms, infinite mean caps, and non-finite
+    // or over-range jitter is treated as the config's range
+    // (infinite LogNormal jitter panicked in clamp on a NaN
+    // bound). Config sanitizes today; the sampler's own
+    // contract must not depend on that.
+    let mean = if mean_ms.is_nan() {
+        1.0
+    } else {
+        mean_ms.clamp(1.0, 3_600_000.0)
+    };
+    let jitter_pct = if jitter_pct.is_finite() {
+        jitter_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     // 0% means "no spread" for EVERY distribution, so it returns
     // early here: any sigma floor in the samplers below would
     // leak jitter into a 0% setting. The number the user asked
@@ -40,7 +55,14 @@ pub fn sample_interval<R: Rng + ?Sized>(
         JitterDist::Off => mean,
         JitterDist::Uniform => {
             let half = mean * (jitter_pct / 100.0);
-            Uniform::new(mean - half, mean + half)
+            // Truncate the band at the interval bounds: at the
+            // 1 ms floor (or the 3 600 000 ms cap) with wide
+            // jitter the raw band crosses the bound, and the
+            // final clamp would pile every out-of-range draw
+            // onto exactly the bound — the spike the Gaussian
+            // path resamples to avoid. Jitter > 0 here, so the
+            // truncated band is never empty.
+            Uniform::new((mean - half).max(1.0), (mean + half).min(3_600_000.0))
                 .map(|d| d.sample(rng))
                 .unwrap_or(mean)
         }
@@ -68,10 +90,14 @@ pub fn sample_interval<R: Rng + ?Sized>(
             // RESAMPLED instead, like the hold sampler — a floor
             // with no spike on it.
             let lo = (mean * (1.0 - band)).max(1.0);
-            let hi = mean * (1.0 + band);
+            // The cap truncates the band the same way: at a
+            // 3 600 000 ms mean half the draws sit above it,
+            // and the final clamp would pile them onto exactly
+            // the cap. Resample above the truncated edge too.
+            let hi = (mean * (1.0 + band)).min(3_600_000.0);
             let mut v = d.map(|d| d.sample(rng)).unwrap_or(mean);
             let mut tries = 0;
-            while v < lo && tries < 16 {
+            while (v < lo || v > hi) && tries < 64 {
                 v = d.map(|d| d.sample(rng)).unwrap_or(mean);
                 tries += 1;
             }
@@ -85,17 +111,25 @@ pub fn sample_interval<R: Rng + ?Sized>(
             // spread.
             let sigma = (jitter_pct / 100.0).max(1e-6);
             let mu = mean.ln() - sigma * sigma / 2.0;
-            let v = LogNormal::new(mu, sigma)
-                .map(|d| d.sample(rng))
-                .unwrap_or(mean);
+            let d = LogNormal::new(mu, sigma).ok();
             // Keep the right-skewed tail, bounded by the
             // +/-3-sigma quantiles of the log space instead of
             // a fixed [mean/2, mean*2]: at 100% jitter a fixed
             // band would pile ~42% of samples onto exactly
             // mean/2 — a stronger fingerprint than the Uniform
-            // this module criticizes.
-            let lo = (mu - 3.0 * sigma).exp();
-            let hi = (mu + 3.0 * sigma).exp();
+            // this module criticizes. The interval bounds
+            // truncate that band too, by resampling: at the
+            // 1 ms floor / 100% jitter ~69% of draws fall below
+            // 1 ms, and the final clamp piled them all onto
+            // exactly 1 ms (same at the cap).
+            let lo = (mu - 3.0 * sigma).exp().max(1.0);
+            let hi = (mu + 3.0 * sigma).exp().min(3_600_000.0);
+            let mut v = d.map(|d| d.sample(rng)).unwrap_or(mean);
+            let mut tries = 0;
+            while (v < lo || v > hi) && tries < 64 {
+                v = d.map(|d| d.sample(rng)).unwrap_or(mean);
+                tries += 1;
+            }
             v.clamp(lo, hi)
         }
     };
@@ -116,8 +150,21 @@ pub fn sample_interval<R: Rng + ?Sized>(
 /// realizes ~9.2) — accepted: the presses still vary
 /// plausibly and no spike forms.
 pub fn sample_hold_ms<R: Rng + ?Sized>(mean_ms: f64, jitter_ms: f64, rng: &mut R) -> f64 {
+    // clamp passes NaN through, so a NaN mean returned NaN
+    // despite the stated [1, 500] bound; floor it explicitly.
+    // Non-finite jitter means no spread, like 0.
+    let mean_ms = if mean_ms.is_nan() {
+        1.0
+    } else {
+        mean_ms.clamp(1.0, 500.0)
+    };
+    let jitter_ms = if jitter_ms.is_finite() {
+        jitter_ms.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     if jitter_ms <= 0.0 {
-        return mean_ms.clamp(1.0, 500.0);
+        return mean_ms;
     }
     let sigma2 = (1.0 + (jitter_ms / mean_ms).powi(2)).ln();
     let mu = mean_ms.ln() - sigma2 / 2.0;
@@ -144,10 +191,14 @@ pub fn sample_hold_ms<R: Rng + ?Sized>(mean_ms: f64, jitter_ms: f64, rng: &mut R
 }
 
 /// Sample a random pause length (ms) around `base_ms`, ±25% uniform.
+/// The base is capped at the config's 60 s maximum, so the
+/// result never exceeds 75 s — a huge finite base used to
+/// return a pause of ~1e308 ms.
 pub fn sample_pause_ms<R: Rng + ?Sized>(base_ms: f64, rng: &mut R) -> f64 {
-    if base_ms <= 0.0 {
+    if !base_ms.is_finite() || base_ms <= 0.0 {
         return 0.0;
     }
+    let base_ms = base_ms.min(60_000.0);
     Uniform::new(base_ms * 0.75, base_ms * 1.25)
         .map(|d| d.sample(rng))
         .unwrap_or(base_ms)
@@ -209,6 +260,27 @@ mod tests {
             let v = sample_interval(100.0, JitterDist::Uniform, 10.0, &mut r);
             assert!((90.0..=110.0).contains(&v), "{v}");
         }
+    }
+
+    #[test]
+    fn uniform_band_truncates_at_the_interval_bounds() {
+        // At the 1 ms floor with 100% jitter the raw band is
+        // 0..2 ms, so half the draws fell below the floor and
+        // the final clamp piled them onto exactly 1 ms; at the
+        // 3 600 000 ms cap the same pile formed on the cap.
+        // The band itself must truncate, like the Gaussian
+        // path's resampling, leaving no spike on either bound.
+        let mut r = rng();
+        let at_floor = (0..1000)
+            .filter(|_| sample_interval(1.0, JitterDist::Uniform, 100.0, &mut r) == 1.0)
+            .count();
+        assert!(at_floor < 10, "{at_floor} of 1000 piled on the floor");
+        let at_cap = (0..1000)
+            .filter(|_| {
+                sample_interval(3_600_000.0, JitterDist::Uniform, 100.0, &mut r) == 3_600_000.0
+            })
+            .count();
+        assert!(at_cap < 10, "{at_cap} of 1000 piled on the cap");
     }
 
     #[test]
@@ -365,6 +437,36 @@ mod tests {
     }
 
     #[test]
+    fn interval_bounds_do_not_pile_up_gaussian_or_lognormal() {
+        // The Uniform band truncates at the interval bounds;
+        // Gaussian/LogNormal must not fall to the final clamp
+        // there. LogNormal at the 1 ms floor / 100%
+        // jitter puts ~69% of draws below 1 ms, Gaussian at
+        // the cap puts ~50% above it — all landing on exactly
+        // the bound, the spike every other path resamples away.
+        for (mean, dist, bound) in [
+            (1.0, JitterDist::LogNormal, 1.0),
+            (3_600_000.0, JitterDist::LogNormal, 3_600_000.0),
+            (3_600_000.0, JitterDist::Gaussian, 3_600_000.0),
+        ] {
+            let mut rng = StdRng::seed_from_u64(13);
+            let n = 20_000;
+            let mut at_bound = 0usize;
+            for _ in 0..n {
+                let v = sample_interval(mean, dist, 100.0, &mut rng);
+                assert!((1.0..=3_600_000.0).contains(&v), "{dist:?} gave {v}");
+                if v == bound {
+                    at_bound += 1;
+                }
+            }
+            assert!(
+                at_bound * 20 < n,
+                "{dist:?} at mean {mean}: {at_bound}/{n} on exactly {bound}"
+            );
+        }
+    }
+
+    #[test]
     fn hold_jitter_bounds() {
         let mut r = rng();
         for _ in 0..1000 {
@@ -381,5 +483,52 @@ mod tests {
             assert!((1500.0..=2500.0).contains(&v), "{v}");
         }
         assert_eq!(sample_pause_ms(0.0, &mut r), 0.0);
+        // The config caps a pause base at 60 s, so the sampler's
+        // own bound is 75 s; a huge finite base must not escape
+        // it (non-finite already returns 0).
+        for _ in 0..100 {
+            let v = sample_pause_ms(1e308, &mut r);
+            assert!((45_000.0..=75_000.0).contains(&v), "{v}");
+        }
+    }
+
+    #[test]
+    fn non_finite_inputs_stay_in_bounds() {
+        // Config sanitizes these today, but the samplers state
+        // hard output bounds — a NaN hold mean used to return
+        // NaN (clamp passes it through), an infinite pause base
+        // returned infinity, and infinite LogNormal jitter
+        // panicked in clamp on a NaN bound.
+        let mut r = rng();
+        for dist in [
+            JitterDist::Off,
+            JitterDist::Uniform,
+            JitterDist::Gaussian,
+            JitterDist::LogNormal,
+        ] {
+            for (mean, jitter) in [
+                (f64::NAN, 10.0),
+                (f64::INFINITY, 10.0),
+                (100.0, f64::NAN),
+                (100.0, f64::INFINITY),
+            ] {
+                let v = sample_interval(mean, dist, jitter, &mut r);
+                assert!(
+                    (1.0..=3_600_000.0).contains(&v),
+                    "{dist:?} {mean} {jitter} -> {v}"
+                );
+            }
+        }
+        for (mean, jitter) in [
+            (f64::NAN, 2.0),
+            (f64::INFINITY, 2.0),
+            (8.0, f64::NAN),
+            (8.0, f64::INFINITY),
+        ] {
+            let h = sample_hold_ms(mean, jitter, &mut r);
+            assert!((1.0..=500.0).contains(&h), "{mean} {jitter} -> {h}");
+        }
+        assert_eq!(sample_pause_ms(f64::NAN, &mut r), 0.0);
+        assert_eq!(sample_pause_ms(f64::INFINITY, &mut r), 0.0);
     }
 }

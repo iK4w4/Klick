@@ -19,10 +19,13 @@
 /// `interval` is clamped to >= 1 tick; callers pass QPC ticks.
 pub fn advance_deadline(now_ticks: i64, deadline_ticks: i64, interval_ticks: i64) -> i64 {
     let interval = interval_ticks.max(1);
-    if now_ticks > deadline_ticks + 4 * interval {
-        now_ticks + interval
+    // Saturating throughout: edge tick values must pin the
+    // deadline at i64::MAX, never panic (debug) or wrap to
+    // a deadline in the distant past (release).
+    if now_ticks > deadline_ticks.saturating_add(4i64.saturating_mul(interval)) {
+        now_ticks.saturating_add(interval)
     } else {
-        deadline_ticks + interval
+        deadline_ticks.saturating_add(interval)
     }
 }
 
@@ -32,7 +35,7 @@ pub fn advance_deadline(now_ticks: i64, deadline_ticks: i64, interval_ticks: i64
 /// scheduled deadline shaved the press hold (and any lateness)
 /// off the silence the user asked for.
 pub fn burst_rest_until(last_completion_ticks: i64, pause_ticks: i64) -> i64 {
-    last_completion_ticks + pause_ticks.max(0)
+    last_completion_ticks.saturating_add(pause_ticks.max(0))
 }
 
 /// How many burst rests a delivered-click count has earned,
@@ -59,7 +62,7 @@ pub fn burst_resume_deadline(
     last_cycle_start_ticks: i64,
     interval_ticks: i64,
 ) -> i64 {
-    now_ticks.max(last_cycle_start_ticks + interval_ticks.max(1))
+    now_ticks.max(last_cycle_start_ticks.saturating_add(interval_ticks.max(1)))
 }
 
 /// Fit the press timing inside one click cycle.
@@ -235,6 +238,18 @@ mod tests {
         // the interval is honoured at the same tick.
         let rest_end = burst_rest_until(0, 1_000);
         assert_eq!(burst_resume_deadline(rest_end, 0, 1_000), 1_000);
+    }
+
+    #[test]
+    fn deadline_arithmetic_saturates_at_the_i64_edge() {
+        // QPC ticks never get near i64::MAX in practice, but
+        // the pure helpers must not panic (debug) or wrap to
+        // a deadline in the distant past (release) if a
+        // caller hands them edge values.
+        assert_eq!(advance_deadline(i64::MAX, i64::MAX, 1_000), i64::MAX);
+        assert_eq!(advance_deadline(0, i64::MAX - 10, 1_000), i64::MAX);
+        assert_eq!(burst_rest_until(i64::MAX - 10, 1_000), i64::MAX);
+        assert_eq!(burst_resume_deadline(0, i64::MAX - 10, 1_000), i64::MAX);
     }
 
     #[test]

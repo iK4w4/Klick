@@ -5,6 +5,29 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-24
+
+### Added
+
+- **Readable names:** profile and window names with non-English letters (accents, Persian, Greek, Cyrillic) now draw with Windows' own fonts instead of missing-glyph boxes; the names themselves were already kept and matched correctly.
+
+### Changed
+
+- **Settings file:** hand-edited values still load in plain spellings (any case, quoted numbers, yes/no), but exotic spellings no longer silently change a value — a fractional count like `100.9` now fails visibly instead of quietly becoming 100.
+- **Key names:** media, browser and menu keys show their names when captured instead of raw codes, and common key spellings (`NumPad5`, `ArrowUp`, `Spacebar`) load from a hand-edited settings file.
+
+### Fixed
+
+- **Extended keys:** volume, media, browser and navigation keys now press the right key; some sent the scan code of an unrelated letter key before.
+- **Stuck press:** if Windows blocks a release (for example the app in front runs as administrator), the next press releases the stuck button or key first instead of forgetting it, and quitting mid-press no longer strands it.
+- **Counts:** a click that lands just as a run stops is counted in the totals and the run summary instead of vanishing between them.
+- **Slow rates:** the live CPS readout and tray tooltip no longer read `0/s` at slow rates, and the readout drops to zero through a pause instead of showing the old rate.
+- **Start with Windows:** the checkbox now reads correctly for very long install paths and for entries stored in expanded form, and never reads on for a command that would launch a different exe.
+- **Auto-switch:** long window titles match in full instead of being cut off, and a reserved name like `CON` now explains itself instead of telling you to save a profile with that name.
+- **Reserved names:** profile names Windows reserves (`COM0`, `LPT0` and the superscript forms) are refused up front with a clear message instead of failing on save.
+- **Settings file:** a file saved by Notepad as Unicode (UTF-16 or with a byte-order mark) still loads instead of dropping every setting to defaults.
+- **Emergency stop:** while another app owns `Ctrl + Shift + F12`, Klick no longer wakes its window every two seconds; the warning still appears and clears on its own.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

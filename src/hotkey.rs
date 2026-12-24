@@ -32,8 +32,7 @@ use std::sync::Arc;
 /// filter drops values with bit 0x80 set (such as 0xBEA3) and the
 /// 0xFF5157xx pen/touch signature is classified as pen/touch.
 /// Zero is what physical events and mainstream clickers carry,
-/// and it passes every known filter. Pinned by tests in
-/// `crate::inject`.
+/// and it passes every known filter.
 pub const INJECT_STAMP: usize = 0;
 
 /// Windows modifier bits, matching MOD_* in Win32.
@@ -73,33 +72,24 @@ impl HotkeyBinding {
             let p: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             let lower = p.to_ascii_lowercase();
             match lower.as_str() {
-                "ctrl" | "control" => {
+                "ctrl" | "control" | "shift" | "alt" | "win" | "windows" | "super" | "meta" => {
+                    let bit = match lower.as_str() {
+                        "ctrl" | "control" => MOD_CONTROL,
+                        "shift" => MOD_SHIFT,
+                        "alt" => MOD_ALT,
+                        _ => MOD_WIN,
+                    };
                     // A modifier AFTER the trigger ("F9+Ctrl") is a
                     // malformed binding, not a valid one — accepting
                     // it silently reorders the user's config on the
                     // next save (format() writes modifiers first).
-                    if trigger.is_some() {
+                    // A repeated modifier ("Ctrl+Control+F9") is
+                    // malformed the same way: deduplicating it
+                    // silently rewrites the config on the next save.
+                    if trigger.is_some() || modifiers & bit != 0 {
                         return None;
                     }
-                    modifiers |= MOD_CONTROL;
-                }
-                "shift" => {
-                    if trigger.is_some() {
-                        return None;
-                    }
-                    modifiers |= MOD_SHIFT;
-                }
-                "alt" => {
-                    if trigger.is_some() {
-                        return None;
-                    }
-                    modifiers |= MOD_ALT;
-                }
-                "win" | "windows" | "super" => {
-                    if trigger.is_some() {
-                        return None;
-                    }
-                    modifiers |= MOD_WIN;
+                    modifiers |= bit;
                 }
                 // An empty segment ("F9+", "++F9", "Ctrl++F9", "")
                 // is malformed — ignoring it would let a typo in a
@@ -110,7 +100,13 @@ impl HotkeyBinding {
                     if trigger.is_some() {
                         return None; // two triggers
                     }
-                    trigger = parse_trigger(&lower);
+                    // An unknown segment ("NotAKey+F9") is
+                    // malformed, not skippable: leaving
+                    // `trigger` as None here let a later valid
+                    // segment silently become the binding and
+                    // dropped the typo, the same silent-reorder
+                    // the empty-segment rejection above prevents.
+                    trigger = Some(parse_trigger(&lower)?);
                 }
             }
         }
@@ -314,8 +310,38 @@ pub fn auto_switch_action(
 /// Case-insensitive substring match of a window title against
 /// a configured profile trigger name.
 pub fn title_matches(title: &str, configured: &str) -> bool {
-    let name = configured.trim();
-    !name.is_empty() && title.to_lowercase().contains(&name.to_lowercase())
+    // Whitespace spelling must not matter: titles carry NBSP /
+    // tabs / double spaces, the name is typed with single
+    // spaces, and exact contains never matched. Collapse every
+    // whitespace run to one space on both sides. Invisible
+    // format chars must not matter either: the configured name
+    // is stripped of them at load, so a title carrying one
+    // (copied / web-set titles do) would never match. Same set
+    // the config strips; ZWNJ/ZWJ and variation selectors stay
+    // — real titles (Persian, emoji) need them.
+    fn fold(s: &str) -> String {
+        s.chars()
+            .filter(|c| {
+                !matches!(
+                    c,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                        | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
+                        | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+                        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'
+                        | '\u{e0020}'..='\u{e007f}'
+                )
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    let name = fold(configured);
+    !name.is_empty() && fold(title).contains(&name)
 }
 
 pub fn set_capture_active(active: bool) {
@@ -354,12 +380,27 @@ static PAD_RECT: [std::sync::atomic::AtomicI32; 4] = [
     std::sync::atomic::AtomicI32::new(0),
 ];
 
+/// The pad rect as integer screen bounds (x0, y0, x1, y1),
+/// x1/y1 exclusive — the form `point_in_pad` tests against.
+/// At non-100% scaling the rect is fractional, and an integer
+/// cursor point is inside iff left <= x < right, so BOTH
+/// bounds are the ceiling of their edge. Truncating expanded
+/// the pad 1 px left/up (a Left Hold press could start over
+/// the control beside it) and shrank it 1 px right/down.
+fn pad_bounds_px(rect: egui::Rect) -> [i32; 4] {
+    [
+        rect.left().ceil() as i32,
+        rect.top().ceil() as i32,
+        rect.right().ceil() as i32,
+        rect.bottom().ceil() as i32,
+    ]
+}
+
 pub fn set_pad_rect(rect: egui::Rect) {
     use std::sync::atomic::Ordering::Relaxed;
-    PAD_RECT[0].store(rect.left() as i32, Relaxed);
-    PAD_RECT[1].store(rect.top() as i32, Relaxed);
-    PAD_RECT[2].store(rect.right() as i32, Relaxed);
-    PAD_RECT[3].store(rect.bottom() as i32, Relaxed);
+    for (slot, bound) in PAD_RECT.iter().zip(pad_bounds_px(rect)) {
+        slot.store(bound, Relaxed);
+    }
 }
 
 /// Forget the pad rect (other tab showing, window hidden): a
@@ -615,6 +656,56 @@ static KEY_NAMES: &[(&str, &str, u32)] = &[
     ("subtract", "Subtract", 0x6D),
     ("decimal", "Decimal", 0x6E),
     ("divide", "Divide", 0x6F),
+    // Capturable keys on real keyboards: without names the
+    // UI showed raw codes ("VK0xAD") for a captured volume /
+    // media / browser / Menu key.
+    ("help", "Help", 0x2F),
+    ("menu", "Menu", 0x5D),
+    ("sleep", "Sleep", 0x5F),
+    ("browserback", "BrowserBack", 0xA6),
+    ("browserforward", "BrowserForward", 0xA7),
+    ("browserrefresh", "BrowserRefresh", 0xA8),
+    ("browserstop", "BrowserStop", 0xA9),
+    ("browsersearch", "BrowserSearch", 0xAA),
+    ("browserfavorites", "BrowserFavorites", 0xAB),
+    ("browserhome", "BrowserHome", 0xAC),
+    ("volumemute", "VolumeMute", 0xAD),
+    ("volumedown", "VolumeDown", 0xAE),
+    ("volumeup", "VolumeUp", 0xAF),
+    ("medianext", "MediaNext", 0xB0),
+    ("mediaprev", "MediaPrev", 0xB1),
+    ("mediastop", "MediaStop", 0xB2),
+    ("mediaplaypause", "MediaPlayPause", 0xB3),
+    ("launchmail", "LaunchMail", 0xB4),
+    ("launchmedia", "LaunchMedia", 0xB5),
+    ("launchapp1", "LaunchApp1", 0xB6),
+    ("launchapp2", "LaunchApp2", 0xB7),
+    // Numpad Clear (5 with NumLock off) / Separator and the
+    // ISO extra key beside left Shift (OEM102).
+    ("clear", "Clear", 0x0C),
+    ("separator", "Separator", 0x6C),
+    ("oem102", "OEM102", 0xE2),
+    // IME keys (JP/KR keyboards; Kana == Hangul, Kanji ==
+    // Hanja, the aliases below) and Select/Print/Execute.
+    ("kana", "Kana", 0x15),
+    ("imeon", "IMEOn", 0x16),
+    ("junja", "Junja", 0x17),
+    ("final", "Final", 0x18),
+    ("kanji", "Kanji", 0x19),
+    ("imeoff", "IMEOff", 0x1A),
+    ("convert", "Convert", 0x1C),
+    ("nonconvert", "NonConvert", 0x1D),
+    ("accept", "Accept", 0x1E),
+    ("modechange", "ModeChange", 0x1F),
+    ("select", "Select", 0x29),
+    ("print", "Print", 0x2A),
+    ("execute", "Execute", 0x2B),
+    // Cancel (Ctrl+Break), the ABNT keys on Brazilian
+    // keyboards, and OEM8.
+    ("cancel", "Cancel", 0x03),
+    ("abntc1", "ABNTC1", 0xC1),
+    ("abntc2", "ABNTC2", 0xC2),
+    ("oem8", "OEM8", 0xDF),
     ("`", "`", 0xC0),
     ("-", "-", 0xBD),
     ("=", "=", 0xBB),
@@ -631,6 +722,40 @@ static KEY_NAMES: &[(&str, &str, u32)] = &[
 /// Extra spellings the parser accepts (never display names).
 static KEY_ALIASES: &[(&str, u32)] = &[
     ("return", 0x0D),
+    // Keycap labels: "Spacebar" for Space, "SysRq" for
+    // PrintScreen (the other legend on that key).
+    ("spacebar", 0x20),
+    ("sysrq", 0x2C),
+    // Arrow keys: display Up/Down/Left/Right, spelled
+    // ArrowUp etc. in every key list people copy from.
+    ("arrowup", 0x26),
+    ("arrowdown", 0x28),
+    ("arrowleft", 0x25),
+    ("arrowright", 0x27),
+    // Menu key: VK_APPS in every VK table, ContextMenu in
+    // DOM key lists; display stays Menu.
+    ("apps", 0x5D),
+    ("contextmenu", 0x5D),
+    // VK-table names whose display differs: VK_BACK,
+    // VK_PRIOR/VK_NEXT, VK_CAPITAL, VK_SCROLL, VK_SNAPSHOT.
+    ("back", 0x08),
+    ("prior", 0x21),
+    ("next", 0x22),
+    ("capital", 0x14),
+    ("scroll", 0x91),
+    ("snapshot", 0x2C),
+    // DOM names for the volume/media keys; display stays
+    // Volume*/MediaNext/MediaPrev.
+    ("audiovolumemute", 0xAD),
+    ("audiovolumedown", 0xAE),
+    ("audiovolumeup", 0xAF),
+    ("mediatracknext", 0xB0),
+    ("mediatrackprevious", 0xB1),
+    // DOM spells the launch keys out in full; display
+    // stays LaunchApp1/2, LaunchMedia.
+    ("launchapplication1", 0xB6),
+    ("launchapplication2", 0xB7),
+    ("launchmediaplayer", 0xB5),
     ("esc", 0x1B),
     ("ins", 0x2D),
     ("del", 0x2E),
@@ -640,17 +765,36 @@ static KEY_ALIASES: &[(&str, u32)] = &[
     ("tilde", 0xC0),
     ("minus", 0xBD),
     ("equals", 0xBB),
+    ("hangul", 0x15),
+    ("hanja", 0x19),
+    // The OEM punctuation keys by their VK names, like
+    // OEM8/OEM102 above; display stays the glyph itself.
+    ("oem1", 0xBA),
+    ("oem2", 0xBF),
+    ("oem3", 0xC0),
+    ("oem4", 0xDB),
+    ("oem5", 0xDC),
+    ("oem6", 0xDD),
+    ("oem7", 0xDE),
+    ("oemplus", 0xBB),
+    ("oemcomma", 0xBC),
+    ("oemminus", 0xBD),
+    ("oemperiod", 0xBE),
 ];
 
 /// Virtual-key code for a single key name (lowercase, no spaces).
 pub fn name_to_vk(name: &str) -> Option<u32> {
     let n = name.trim();
     // Round-trip for any VK that has no friendly name: `vk_to_name`
-    // stores it as "VK0x5D" and this parses it back, so a captured
+    // stores it as "VK0xE8" and this parses it back, so a captured
     // key outside the name table still works after a restart.
     if let Some(hex) = n.strip_prefix("VK").or_else(|| n.strip_prefix("vk")) {
         let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?;
-        return u32::from_str_radix(hex, 16).ok().filter(|&vk| vk <= 0xFF);
+        // 0 is not a key (config clamp resets it to the
+        // default); only real VK codes round-trip.
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|&vk| (1..=0xFF).contains(&vk));
     }
     // F1..F24
     if n.len() > 1 && n.starts_with('f') {
@@ -669,7 +813,11 @@ pub fn name_to_vk(name: &str) -> Option<u32> {
             return Some(c as u32);
         }
     }
-    if let Some(rest) = n.strip_prefix("num") {
+    // Numpad digits: display Num0..Num9, but VK_NUMPAD0..9
+    // is the name every VK table gives them, so "NumPad5"
+    // typed in config is the same hand edit. NumLock falls
+    // through to the name table below.
+    if let Some(rest) = n.strip_prefix("numpad").or_else(|| n.strip_prefix("num")) {
         if let Ok(d) = rest.parse::<u32>() {
             if d <= 9 {
                 return Some(0x60 + d);
@@ -852,6 +1000,27 @@ impl PressOutcome {
     }
 }
 
+/// May an ignored press be written to the diag log now?
+/// `last_logged` is the outcome of the last line actually
+/// written (`None` before the first). A changed outcome gets
+/// a shorter wait than a repeat, but never zero: alternating
+/// outcomes (typing in a field, clicking the window, typing…)
+/// used to count as "changed" every time and bypass the
+/// rate limit entirely, one file write per press.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn press_log_due(
+    now_ms: u64,
+    last_log_ms: u64,
+    last_logged: PressOutcome,
+    outcome: PressOutcome,
+) -> bool {
+    if last_logged == PressOutcome::None {
+        return true;
+    }
+    let elapsed = now_ms.saturating_sub(last_log_ms);
+    elapsed >= 5_000 || (outcome != last_logged && elapsed >= 1_000)
+}
+
 pub fn note_press(outcome: PressOutcome) {
     LAST_PRESS_MS.store(monotonic_ms().max(1), std::sync::atomic::Ordering::Relaxed);
     LAST_PRESS_OUTCOME.store(outcome as u8, std::sync::atomic::Ordering::Relaxed);
@@ -872,9 +1041,13 @@ pub fn note_press(outcome: PressOutcome) {
         static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
         static LAST_LOG_OUTCOME: AtomicU8 = AtomicU8::new(0);
         let now = monotonic_ms();
-        let changed = LAST_LOG_OUTCOME.swap(outcome as u8, Relaxed) != outcome as u8;
-        if changed || now.saturating_sub(LAST_LOG_MS.load(Relaxed)) >= 5_000 {
+        // Only a line actually written updates the gate state:
+        // recording a suppressed outcome would make its next
+        // press look like a repeat and bury it for the full 5 s.
+        let last_logged = PressOutcome::from_u8(LAST_LOG_OUTCOME.load(Relaxed));
+        if press_log_due(now, LAST_LOG_MS.load(Relaxed), last_logged, outcome) {
             LAST_LOG_MS.store(now, Relaxed);
+            LAST_LOG_OUTCOME.store(outcome as u8, Relaxed);
             crate::diag::log(&format!("Klick: hotkey press {}", outcome.describe()));
         }
     }
@@ -940,7 +1113,7 @@ mod imp {
         // The trigger thread tracks it (hook + key table, every 2 ms).
         // Right after a change it may still be on the previous hotkey
         // for up to 50 ms; the hook latch covers that moment.
-        if TRACKED_TRIGGER.load(Ordering::Relaxed) == target_code(trigger) {
+        if TRACKED_TRIGGER.load(Ordering::Relaxed) == super::press_target_code(trigger) {
             super::TRIGGER_DOWN.load(Ordering::Relaxed)
         } else {
             super::target_down(trigger)
@@ -952,10 +1125,6 @@ mod imp {
     /// The click target as a small code the hooks can read without a
     /// lock: 1..=5 for a mouse button, 0x100 + vk for a key, 0 = none.
     static TARGET_CODE: AtomicU32 = AtomicU32::new(0);
-
-    fn target_code(t: &crate::config::PressTarget) -> u32 {
-        super::press_target_code(t)
-    }
 
     /// Stamp a swallowed press at press time, so the trigger
     /// thread (which owns trigger != target and would otherwise
@@ -974,7 +1143,7 @@ mod imp {
     /// input; dropping only the target's events keeps those remapped
     /// buttons visible as a hotkey.
     pub fn set_click_target(t: &crate::config::PressTarget) {
-        TARGET_CODE.store(target_code(t), Ordering::Relaxed);
+        TARGET_CODE.store(super::press_target_code(t), Ordering::Relaxed);
     }
 
     fn is_our_injection(injected: bool, t: crate::config::PressTarget) -> bool {
@@ -984,7 +1153,7 @@ mod imp {
         // injected flag keeps physical presses — and other
         // apps' remapped buttons — visible either way.
         injected
-            && (TARGET_CODE.load(Ordering::Relaxed) == target_code(&t)
+            && (TARGET_CODE.load(Ordering::Relaxed) == super::press_target_code(&t)
                 || crate::engine::injected_suppression().contains(&t))
     }
 
@@ -1035,18 +1204,27 @@ mod imp {
         // re-registering. Only a real WM_QUIT (0) ends the thread.
         'outer: loop {
             loop {
+                // Write + wake only when the value changes: a
+                // conflict that lasts all day must not wake the
+                // UI every retry. The Settings warning may need
+                // to appear or clear while the window sits idle,
+                // which the change wake covers.
+                let set_conflict = |value: Option<String>| {
+                    let mut slot = crate::state::lock_write(&shared.hotkey_conflict);
+                    if *slot != value {
+                        *slot = value;
+                        drop(slot);
+                        crate::state::wake_ui();
+                    }
+                };
                 if register(ID_EMERGENCY, &emergency) {
-                    *crate::state::lock_write(&shared.hotkey_conflict) = None;
-                    // The Settings warning may need to appear
-                    // or clear while the window sits idle.
-                    crate::state::wake_ui();
+                    set_conflict(None);
                     break;
                 }
-                *crate::state::lock_write(&shared.hotkey_conflict) = Some(format!(
+                set_conflict(Some(format!(
                     "{} is used by another app — the emergency stop is off until it closes.",
                     emergency.display()
-                ));
-                crate::state::wake_ui();
+                )));
                 // SAFETY: Win32 FFI call; the arguments are valid for this call.
                 unsafe {
                     Sleep(2000);
@@ -1246,16 +1424,15 @@ mod imp {
         let swallowed = super::input_gate_active() || is_emergency_chord(pressed);
         note_swallowed(pressed, swallowed);
         let tx = trigger_queue();
-        if tx.send((pressed, swallowed, pt)).is_err() {
-            // The worker is gone (its receiver dropped).
-            // Deciding INLINE here would run on the low-level
-            // hook thread — the very work the queue exists to
-            // keep off it — and that decision takes the
-            // transition mutex, so a stalled callback could get
-            // the system hooks removed by Windows. One dropped
-            // press is the safe direction; the loss is logged.
-            crate::diag::log("Klick: trigger worker unavailable - press dropped");
-        }
+        // A failed send means the worker is gone (its receiver
+        // dropped). Deciding INLINE here would run on the
+        // low-level hook thread — the very work the queue
+        // exists to keep off it — and that decision takes the
+        // transition mutex, so a stalled callback could get
+        // the system hooks removed by Windows. One dropped
+        // press is the safe direction. No log line either:
+        // file I/O on this thread is the same hazard.
+        let _ = tx.send((pressed, swallowed, pt));
     }
 
     fn on_trigger_press(
@@ -1379,8 +1556,12 @@ mod imp {
         std::sync::OnceLock::new();
 
     fn record_button_press(button: ClickButton) {
+        // try_lock: this runs on the low-level hook thread,
+        // which must never wait. The UI poll holds the lock
+        // only for a take(), so a contended press is rare —
+        // and dropping it beats stalling the hook.
         let slot = BUTTON_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(mut guard) = slot.lock() {
+        if let Ok(mut guard) = slot.try_lock() {
             *guard = Some(button);
         }
     }
@@ -1728,8 +1909,9 @@ mod imp {
             vk,
             emergency_chord: is_emergency_chord(crate::config::PressTarget::Key { key: vk }),
         };
+        // try_lock, as in record_button_press: hook thread.
         let slot = KEY_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(mut guard) = slot.lock() {
+        if let Ok(mut guard) = slot.try_lock() {
             *guard = Some(press);
         }
     }
@@ -2104,7 +2286,7 @@ mod imp {
                     if trigger == target {
                         0
                     } else {
-                        target_code(&trigger)
+                        super::press_target_code(&trigger)
                     },
                     Ordering::Relaxed,
                 );
@@ -2223,6 +2405,9 @@ mod imp {
     pub fn clear_key_capture() {}
 }
 
+// `set_click_target` / `trigger_held` are only called from the
+// Windows engine, so on other hosts the re-export reads as unused.
+#[cfg_attr(not(windows), allow(unused_imports))]
 pub use imp::{
     clear_button_capture, clear_key_capture, poll_async_key_edge, poll_button_capture,
     poll_key_capture, seed_key_scan, set_click_target, spawn_hotkeys, trigger_held,
@@ -2361,6 +2546,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pad_bounds_round_the_fractional_edges_correctly() {
+        // At non-100% scaling the pad's screen rect is
+        // fractional. An integer cursor point is inside iff
+        // left <= x < right, so both stored bounds are the
+        // ceiling of the fractional edge: truncating let a
+        // press 1 px left of / above the pad count as on it
+        // (where a Left Hold press may start) and refused a
+        // press on its last inside column/row.
+        let rect = egui::Rect::from_min_max(egui::pos2(100.9, 50.2), egui::pos2(200.9, 80.0));
+        assert_eq!(pad_bounds_px(rect), [101, 51, 201, 80]);
+        // Negative coordinates (monitor left of primary):
+        // ceiling is still the inside bound on both edges.
+        let rect = egui::Rect::from_min_max(egui::pos2(-100.9, -50.2), egui::pos2(-10.9, -5.0));
+        assert_eq!(pad_bounds_px(rect), [-100, -50, -10, -5]);
+    }
+
+    #[test]
     fn key_names_round_trip_both_directions() {
         // The unified table's whole point: every named key
         // parses back from its parse name AND displays back
@@ -2372,6 +2574,117 @@ mod tests {
         for (alias, vk) in KEY_ALIASES {
             assert_eq!(name_to_vk(alias), Some(*vk), "alias {alias}");
         }
+        // OEM8/OEM102 parse by their VK names, but the other
+        // OEM punctuation keys only parsed as the glyph
+        // itself: typing "OEM1" (the name every VK table
+        // gives the ; key) in config failed the whole parse.
+        for (alias, vk) in [
+            ("oem1", 0xBA),
+            ("oem2", 0xBF),
+            ("oem3", 0xC0),
+            ("oem4", 0xDB),
+            ("oem5", 0xDC),
+            ("oem6", 0xDD),
+            ("oem7", 0xDE),
+            ("oemplus", 0xBB),
+            ("oemcomma", 0xBC),
+            ("oemminus", 0xBD),
+            ("oemperiod", 0xBE),
+        ] {
+            assert_eq!(name_to_vk(alias), Some(vk), "alias {alias}");
+        }
+        // Capturable keys on real keyboards (Menu, media,
+        // volume, browser) must show their names, not raw
+        // VK codes, and parse back from those names.
+        for (display, vk) in [
+            ("Menu", 0x5D),
+            ("VolumeMute", 0xAD),
+            ("VolumeUp", 0xAF),
+            ("MediaPlayPause", 0xB3),
+            ("BrowserBack", 0xA6),
+            ("Clear", 0x0C),
+            ("Separator", 0x6C),
+            ("OEM102", 0xE2),
+            // IME keys on JP/KR keyboards, plus Select/Print/
+            // Execute: capturable, so they need names too.
+            ("Kana", 0x15),
+            ("IMEOn", 0x16),
+            ("Junja", 0x17),
+            ("Final", 0x18),
+            ("Kanji", 0x19),
+            ("IMEOff", 0x1A),
+            ("Convert", 0x1C),
+            ("NonConvert", 0x1D),
+            ("Accept", 0x1E),
+            ("ModeChange", 0x1F),
+            ("Select", 0x29),
+            ("Print", 0x2A),
+            ("Execute", 0x2B),
+            // Cancel (Ctrl+Break), the ABNT keys on Brazilian
+            // keyboards, and OEM8: capturable, so they need
+            // names too.
+            ("Cancel", 0x03),
+            ("ABNTC1", 0xC1),
+            ("ABNTC2", 0xC2),
+            ("OEM8", 0xDF),
+        ] {
+            assert_eq!(vk_to_name(vk), display, "display {display}");
+            assert_eq!(
+                name_to_vk(&display.to_ascii_lowercase()),
+                Some(vk),
+                "parse {display}"
+            );
+        }
+        // Numpad digits display as Num0..Num9 and parse from
+        // that, but the name every VK table gives them
+        // (VK_NUMPAD0..9, typed "NumPad5") failed the parse.
+        for d in 0..=9u32 {
+            assert_eq!(name_to_vk(&format!("numpad{d}")), Some(0x60 + d));
+            assert_eq!(name_to_vk(&format!("num{d}")), Some(0x60 + d));
+        }
+        assert_eq!(name_to_vk("numpad10"), None);
+        assert_eq!(name_to_vk("numlock"), Some(0x90));
+        // The keycap names people actually type: the space
+        // bar is labelled Space here but "Spacebar" in most
+        // key lists, and PrintScreen's other label is SysRq.
+        assert_eq!(name_to_vk("spacebar"), Some(0x20));
+        assert_eq!(name_to_vk("sysrq"), Some(0x2C));
+        // Arrow keys display as Up/Down/Left/Right, but
+        // ArrowUp/ArrowDown/ArrowLeft/ArrowRight is the
+        // spelling every key list (DOM, egui) gives them.
+        assert_eq!(name_to_vk("arrowup"), Some(0x26));
+        assert_eq!(name_to_vk("arrowdown"), Some(0x28));
+        assert_eq!(name_to_vk("arrowleft"), Some(0x25));
+        assert_eq!(name_to_vk("arrowright"), Some(0x27));
+        // The Menu key's VK name is VK_APPS and DOM lists call
+        // it ContextMenu; either spelling typed in config
+        // failed the whole parse.
+        assert_eq!(name_to_vk("apps"), Some(0x5D));
+        assert_eq!(name_to_vk("contextmenu"), Some(0x5D));
+        // Remaining VK-table names whose display differs:
+        // VK_BACK/Prior/Next/Capital/Scroll/Snapshot typed
+        // in config failed the whole parse.
+        assert_eq!(name_to_vk("back"), Some(0x08));
+        assert_eq!(name_to_vk("prior"), Some(0x21));
+        assert_eq!(name_to_vk("next"), Some(0x22));
+        assert_eq!(name_to_vk("capital"), Some(0x14));
+        assert_eq!(name_to_vk("scroll"), Some(0x91));
+        assert_eq!(name_to_vk("snapshot"), Some(0x2C));
+        // DOM key lists name the volume/media keys
+        // AudioVolume*/MediaTrack*; display here is
+        // Volume*/MediaNext/MediaPrev, so the DOM spelling
+        // typed in config failed the whole parse.
+        assert_eq!(name_to_vk("audiovolumemute"), Some(0xAD));
+        assert_eq!(name_to_vk("audiovolumedown"), Some(0xAE));
+        assert_eq!(name_to_vk("audiovolumeup"), Some(0xAF));
+        assert_eq!(name_to_vk("mediatracknext"), Some(0xB0));
+        assert_eq!(name_to_vk("mediatrackprevious"), Some(0xB1));
+        // DOM lists spell the launch keys out in full
+        // (LaunchApplication1/2, LaunchMediaPlayer); display
+        // here is LaunchApp1/2, LaunchMedia.
+        assert_eq!(name_to_vk("launchapplication1"), Some(0xB6));
+        assert_eq!(name_to_vk("launchapplication2"), Some(0xB7));
+        assert_eq!(name_to_vk("launchmediaplayer"), Some(0xB5));
     }
 
     #[test]
@@ -2425,6 +2738,11 @@ mod tests {
             HotkeyBinding::parse("Ctrl+Shift+F12").unwrap().display(),
             "Ctrl + Shift + F12"
         );
+        // The Win modifier is "Meta" in DOM key lists; typing
+        // "Meta+F9" in config failed the whole parse, unlike
+        // Win/Windows/Super which already parse.
+        assert_eq!(HotkeyBinding::parse("Meta+F9").unwrap().format(), "Win+F9");
+        assert!(HotkeyBinding::parse("Meta+Win+F9").is_none());
     }
 
     #[test]
@@ -2441,6 +2759,17 @@ mod tests {
         assert!(HotkeyBinding::parse("++F9").is_none());
         assert!(HotkeyBinding::parse("Ctrl++F9").is_none());
         assert!(HotkeyBinding::parse("F9+Ctrl").is_none());
+        // An unknown segment before a valid trigger is not
+        // dropped: "NotAKey+F9" must not silently become F9.
+        assert!(HotkeyBinding::parse("NotAKey+F9").is_none());
+        assert!(HotkeyBinding::parse("Ctrl+Mouse6+F9").is_none());
+        assert!(HotkeyBinding::parse("Foo+Ctrl+F9").is_none());
+        // A repeated modifier (either spelling) is malformed
+        // too: silently deduplicating it rewrites the user's
+        // config on the next save, same as F9+Ctrl would.
+        assert!(HotkeyBinding::parse("Ctrl+Ctrl+F9").is_none());
+        assert!(HotkeyBinding::parse("Ctrl+Control+F9").is_none());
+        assert!(HotkeyBinding::parse("Shift+Shift+Mouse5").is_none());
     }
 
     #[test]
@@ -2454,13 +2783,17 @@ mod tests {
     #[test]
     fn unnamed_vk_round_trips_through_storage_form() {
         // A captured key outside the friendly-name table must survive
-        // a restart: format() stores it as "VK0x5D" and parse() must
+        // a restart: format() stores it as "VK0xE8" and parse() must
         // read that back instead of dropping the binding.
-        let b = HotkeyBinding::key(0, 0x5D);
-        assert_eq!(b.format(), "VK0x5D");
+        let b = HotkeyBinding::key(0, 0xE8);
+        assert_eq!(b.format(), "VK0xE8");
         assert_eq!(HotkeyBinding::parse(&b.format()), Some(b));
         // Out-of-range values are still rejected (no silent garbage).
         assert_eq!(name_to_vk("VK0x100"), None);
+        // VK 0 is not a key: config clamp resets a 0 key to the
+        // default, so the parser must not mint a binding on it.
+        assert_eq!(name_to_vk("VK0x00"), None);
+        assert!(HotkeyBinding::parse("VK0x00").is_none());
     }
 
     #[test]
@@ -2697,6 +3030,22 @@ mod tests {
         assert!(!title_matches("Notepad", "minecraft"));
         assert!(!title_matches("Anything", ""));
         assert!(title_matches("\u{c9}clair", "\u{e9}CLAIR"));
+        // Whitespace spelling must not matter: titles carry
+        // NBSP / tabs / double spaces (browser and document
+        // titles do), while the name is typed with single
+        // spaces — exact contains never matched those.
+        assert!(title_matches("My\u{a0}Game", "my game"));
+        assert!(title_matches("My  Game", "My Game"));
+        assert!(title_matches("My\tGame", "my  game"));
+        assert!(!title_matches("MyGame", "my game"));
+        // Invisible format chars must not matter either: a
+        // title carrying a zero-width space / BOM / bidi mark
+        // (copied or web-set titles do) never matched the
+        // plain typed name.
+        assert!(title_matches("Ga\u{200b}me", "game"));
+        assert!(title_matches("\u{feff}Game", "game"));
+        assert!(title_matches("Ga\u{202e}me\u{2060}", "game"));
+        assert!(!title_matches("Ga\u{200b}me", "other"));
     }
 
     #[test]
@@ -2713,6 +3062,22 @@ mod tests {
         assert_eq!(action, FromNamed);
         let (action, _) = auto_switch_action(true, "Game", false, true);
         assert_eq!(action, FromNamed, "unapplied falling edge retries");
+    }
+
+    #[test]
+    fn press_log_gate_cannot_be_bypassed_by_alternating_outcomes() {
+        use PressOutcome::*;
+        // First ignored press always logs, even in the first
+        // second after launch.
+        assert!(press_log_due(10, 0, None, InTextField));
+        // Alternating outcomes inside 1 s: suppressed (the old
+        // "changed" check logged every flip).
+        assert!(!press_log_due(1_100, 1_000, OverOwnWindow, InTextField));
+        assert!(!press_log_due(1_200, 1_000, OverOwnWindow, OverOwnWindow));
+        // A changed outcome logs after 1 s; a repeat waits 5 s.
+        assert!(press_log_due(2_000, 1_000, OverOwnWindow, InTextField));
+        assert!(!press_log_due(5_999, 1_000, OverOwnWindow, OverOwnWindow));
+        assert!(press_log_due(6_000, 1_000, OverOwnWindow, OverOwnWindow));
     }
 
     #[test]

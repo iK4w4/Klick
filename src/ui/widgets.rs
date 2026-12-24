@@ -1,7 +1,7 @@
-//! Hand-built widgets in Folio's language: glass panels,
-//! pill segmented control (gradient for primary switches, quiet tint
-//! for secondary ones), choice chips, Folio switch, accent-gradient
-//! hero button, live stats, sparkline. Paint + interact only.
+//! Hand-built widgets: glass panels, pill segmented control
+//! (gradient for primary switches, quiet tint for secondary
+//! ones), choice chips, switch, accent-gradient hero button,
+//! live stats, sparkline. Paint + interact only.
 
 use egui::{Color32, CornerRadius, FontId, Id, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
@@ -130,7 +130,7 @@ pub fn paint_centered(
 ) -> f32 {
     let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
     let ink_w = galley.mesh_bounds.width();
-    paint_optical(painter, centre, &galley, &font, color, true);
+    paint_optical(painter, centre, &galley, &font, color);
     ink_w
 }
 
@@ -147,7 +147,7 @@ pub fn paint_left_centered(
     let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
     let ink_w = galley.mesh_bounds.width();
     let centre = Pos2::new(left + ink_w / 2.0, centre_y);
-    paint_optical(painter, centre, &galley, &font, color, true);
+    paint_optical(painter, centre, &galley, &font, color);
     ink_w
 }
 
@@ -165,7 +165,6 @@ fn paint_optical(
     galley: &std::sync::Arc<egui::Galley>,
     font: &FontId,
     color: Color32,
-    _centre_x: bool,
 ) {
     let baseline = galley
         .rows
@@ -201,7 +200,7 @@ fn fit_bold(ui: &Ui, label: &str, size: f32, max_w: f32) -> FontId {
     FontId::new(size, family)
 }
 
-/// Rounded rect filled with Folio's 135° accent gradient
+/// Rounded rect filled with the 135° accent gradient
 /// (top-left `from` → bottom-right `to`), as a triangle fan mesh.
 pub fn gradient_rect(ui: &Ui, rect: Rect, radius: f32, from: Color32, to: Color32) {
     let r = radius
@@ -281,7 +280,7 @@ pub fn gradient_rect(ui: &Ui, rect: Rect, radius: f32, from: Color32, to: Color3
     ui.painter().add(egui::Shape::Mesh(mesh.into()));
 }
 
-/// Folio panel: solid glass, radius 20, glass border, highlight line
+/// Panel: solid glass, radius 20, glass border, highlight line
 /// inside the top edge, neutral shadow. Inner pad 20x18.
 pub fn card<R>(ui: &mut Ui, dark: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
     panel(ui, dark, None, add)
@@ -345,7 +344,7 @@ pub fn hint(ui: &mut Ui, dark: bool, text: &str) {
     );
 }
 
-/// Folio switch: 40×22 track, 16 knob, 3 inset.
+/// Switch: 40×22 track, 16 knob, 3 inset.
 pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool) -> Response {
     // Hit area taller than the 40x22 track it paints.
     let size = Vec2::new(40.0, 34.0);
@@ -368,9 +367,9 @@ pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool) -> Response {
     resp
 }
 
-/// Label + help left, switch right; pads match (14 in Folio's
-/// setting row; here the panel pad is the left pad and the switch
-/// sits on the content's right edge). Whole row toggles.
+/// Label + help left, switch right; the panel pad is the left
+/// pad and the switch sits on the content's right edge.
+/// Whole row toggles.
 pub fn switch_row(ui: &mut Ui, dark: bool, title: &str, help: &str, on: &mut bool) -> bool {
     switch_row_h(ui, dark, title, help, on, 40.0)
 }
@@ -511,7 +510,7 @@ fn paint_switch(ui: &Ui, dark: bool, rect: Rect, on: bool, hovered: bool, id: Id
     );
 }
 
-/// Folio view pill: glass track, segments inset 3, one accent
+/// View pill: glass track, segments inset 3, one accent
 /// gradient highlight that slides between segments. Height 32.
 pub fn segmented<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -767,7 +766,7 @@ fn animated_slide(ui: &Ui, id: Id, target: f32) -> f32 {
     slide.value
 }
 
-/// Folio choice button as a chip: chosen = accent tint + accent
+/// Choice button as a chip: chosen = accent tint + accent
 /// border + accent text; unchosen = ghost. Radius 11, height 34.
 pub fn chip_w(
     ui: &mut Ui,
@@ -874,7 +873,7 @@ fn chip_inner(
     resp
 }
 
-/// Hero action: Folio accent button scaled up — mint gradient,
+/// Hero action: accent button scaled up — mint gradient,
 /// radius 14, white top line, restrained shadow. Height 60.
 pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: &str) -> Response {
     let height = 60.0;

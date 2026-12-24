@@ -1,4 +1,4 @@
-//! Klick in Folio's design language.
+//! Klick's theme: palette derivation and metrics.
 //!
 //! The palette derivation deepens and desaturates the base slots,
 //! so the hierarchy reads by lightness — darkest bg, panel a step
@@ -7,9 +7,9 @@
 //! the whole window green: bg, panels and fields become one hue
 //! at one volume.
 //!
-//! Folio is a derivation, not a fixed scheme: six palette slots turn
-//! into every token. Klick keeps its mint in the accent slots and runs the
-//! same formulas: deep tinted bg, glass panels a step up, cream-mint
+//! The theme is a derivation, not a fixed scheme: six palette slots
+//! turn into every token. Mint sits in the accent slots: deep tinted
+//! bg, glass panels a step up, cream-mint
 //! text, muted/faint as mixes toward bg, and accent as a 135°
 //! gradient. The backdrop is deliberately flat: decorative glows
 //! behind opaque panels only showed in the margins and read as a
@@ -25,7 +25,7 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t)
 }
 
-// Palette slots, Folio stack order. Slot 4 is Klick's shipped mint,
+// Palette slots. Slot 4 is Klick's shipped mint,
 // slot 3 its deeper gradient end, slot 5 the cream-mint text colour.
 const S1: Color32 = Color32::from_rgb(0x0E, 0x14, 0x11);
 const S2: Color32 = Color32::from_rgb(0x2A, 0x4A, 0x3A);
@@ -44,7 +44,7 @@ pub fn body_fill(dark: bool) -> Color32 {
     }
 }
 
-/// Folio `glass_solid`: the panel fill.
+/// The panel fill.
 pub fn panel_fill(dark: bool) -> Color32 {
     if dark {
         mix(S1, S2, 0.34)
@@ -53,7 +53,7 @@ pub fn panel_fill(dark: bool) -> Color32 {
     }
 }
 
-/// Folio `raised`.
+/// Raised fill, one step above the panel.
 pub fn raised_fill(dark: bool) -> Color32 {
     if dark {
         mix(S1, S2, 0.52)
@@ -62,7 +62,7 @@ pub fn raised_fill(dark: bool) -> Color32 {
     }
 }
 
-/// Folio `glass_border`: text colour at 16% (dark) / slot1 at 12%.
+/// Panel border: text colour at 16% (dark) / slot1 at 12%.
 pub fn glass_border(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgba_unmultiplied(S5.r(), S5.g(), S5.b(), 48)
@@ -74,7 +74,7 @@ pub fn glass_border(dark: bool) -> Color32 {
     }
 }
 
-/// Folio `glass_highlight`: 1 px line inside the top edge.
+/// 1 px highlight line inside the top edge.
 pub fn highlight(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgba_unmultiplied(S5.r(), S5.g(), S5.b(), 26)
@@ -169,7 +169,7 @@ pub fn faint_text(dark: bool) -> Color32 {
     }
 }
 
-/// Gradient start (Folio dark accent = slot4; light seeds from slot3
+/// Gradient start (dark accent = slot4; light seeds from slot3
 /// stepped darker so on-accent text clears contrast).
 pub fn accent(dark: bool) -> Color32 {
     if dark {
@@ -261,7 +261,7 @@ pub fn switch_off(dark: bool) -> Color32 {
 }
 
 // ---------------------------------------------------------------------------
-// Metrics (Folio spacing scale 4/8/12/16/24, target 32)
+// Metrics (spacing scale 4/8/12/16/24, target 32)
 // ---------------------------------------------------------------------------
 
 pub fn card_r() -> f32 {
@@ -389,7 +389,7 @@ fn visuals(dark: bool) -> Visuals {
     v.handle_shape = egui::style::HandleShape::Circle;
 
     // Stock controls (fields, combo boxes): recessed fill, quiet
-    // border, radius 12 — Folio's text field.
+    // border, radius 12 — the text field.
     let field_r = CornerRadius::same(10);
     v.widgets.noninteractive.bg_fill = panel_fill(dark);
     v.widgets.noninteractive.weak_bg_fill = panel_fill(dark);
@@ -432,7 +432,7 @@ fn visuals(dark: bool) -> Visuals {
     v
 }
 
-/// Section caption: 11 semibold muted (Folio section label).
+/// Section caption: 11 semibold muted.
 pub fn caption(text: &str, dark: bool) -> egui::RichText {
     egui::RichText::new(text.to_uppercase())
         .font(egui::FontId::new(

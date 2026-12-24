@@ -29,12 +29,18 @@ pub type PxRect = (i32, i32, i32, i32);
 /// placement). Pure math, unit-tested on any host.
 pub fn clamp_origin_into_work(rect: PxRect, work: PxRect) -> Option<(i32, i32)> {
     let axis = |start: i32, end: i32, work_start: i32, work_end: i32| {
-        let size = end - start;
-        let span = work_end - work_start;
+        // Saturating throughout: edge coordinates must pin
+        // to the work start, never panic (debug) or wrap to
+        // a bogus size (release).
+        // An inverted rect/work area has zero size, never
+        // negative: a negative size would widen the clamp
+        // range past the work end.
+        let size = end.saturating_sub(start).max(0);
+        let span = work_end.saturating_sub(work_start).max(0);
         if size >= span {
             work_start
         } else {
-            start.clamp(work_start, work_end - size)
+            start.clamp(work_start, work_end.saturating_sub(size))
         }
     };
     let x = axis(rect.0, rect.2, work.0, work.2);
@@ -43,6 +49,21 @@ pub fn clamp_origin_into_work(rect: PxRect, work: PxRect) -> Option<(i32, i32)> 
         None
     } else {
         Some((x, y))
+    }
+}
+
+/// Buffer capacity (UTF-16 units, incl. the NUL) for a
+/// foreground title of `reported_len` units, or `None` for
+/// an empty/failed length query. Capped at 4096 units: the
+/// auto-switch name is at most 128 chars, so a longer title
+/// only needs its first 4096 units searched, and a hostile
+/// length cannot force a huge allocation. Pure math,
+/// unit-tested on any host.
+pub fn title_capacity(reported_len: i32) -> Option<usize> {
+    if reported_len <= 0 {
+        None
+    } else {
+        Some((reported_len as usize).min(4096) + 1)
     }
 }
 
@@ -69,9 +90,9 @@ mod imp {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, SetWindowPos,
-        SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYCAPTION, SM_CYSIZEFRAME, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        SetWindowPos, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYCAPTION, SM_CYSIZEFRAME,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
     };
 
     /// Set when another launch asked this copy to show its window.
@@ -472,7 +493,12 @@ mod imp {
             if hwnd.0.is_null() {
                 return None;
             }
-            let mut title = [0u16; 256];
+            // Size the buffer from the reported length: a
+            // fixed 256-unit buffer truncated long titles
+            // (browser/document windows), so an auto-switch
+            // name past char 255 never matched.
+            let capacity = super::title_capacity(GetWindowTextLengthW(hwnd))?;
+            let mut title = vec![0u16; capacity];
             let len = GetWindowTextW(hwnd, &mut title);
             if len <= 0 {
                 return None;
@@ -522,7 +548,22 @@ pub use imp::*;
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_origin_into_work;
+    use super::{clamp_origin_into_work, title_capacity};
+
+    #[test]
+    fn title_buffer_fits_long_titles() {
+        // The auto-switch match reads the foreground title:
+        // a fixed 256-unit buffer truncated long titles
+        // (browser/document windows), so a configured name
+        // past char 255 never matched. Capacity follows the
+        // reported length (+1 for the NUL), capped so a
+        // hostile length cannot force a huge allocation.
+        assert_eq!(title_capacity(0), None);
+        assert_eq!(title_capacity(-1), None);
+        assert_eq!(title_capacity(10), Some(11));
+        assert_eq!(title_capacity(300), Some(301));
+        assert_eq!(title_capacity(i32::MAX), Some(4097));
+    }
 
     #[test]
     fn origin_inside_work_area_is_left_alone() {
@@ -575,6 +616,31 @@ mod tests {
         assert_eq!(
             clamp_origin_into_work((50, 900, 2050, 1200), (0, 0, 1920, 1040)),
             Some((0, 740))
+        );
+    }
+
+    #[test]
+    fn extreme_rects_do_not_overflow() {
+        // Plain i32 subtraction panics (debug) / wraps
+        // (release) on edge coordinates; the pure helper
+        // must pin to the work start instead.
+        assert_eq!(
+            clamp_origin_into_work((i32::MIN, i32::MIN, i32::MAX, i32::MAX), (0, 0, 1920, 1040)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            clamp_origin_into_work(
+                (100, 80, 1060, 740),
+                (i32::MIN, i32::MIN, i32::MAX, i32::MAX)
+            ),
+            None
+        );
+        // An inverted rect (end before start) has no size;
+        // treating it as negative widened the clamp range
+        // past the work area and placed the origin outside.
+        assert_eq!(
+            clamp_origin_into_work((5000, 5000, 4000, 4000), (0, 0, 1920, 1040)),
+            Some((1920, 1040))
         );
     }
 }

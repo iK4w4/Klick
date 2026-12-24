@@ -18,8 +18,257 @@ pub const PAUSE_EVERY_MAX: f64 = 86_400.0;
 // ---------------------------------------------------------------------------
 // Enums
 // ---------------------------------------------------------------------------
+//
+// Saved values are snake_case; on load any case (and stray
+// spaces) is accepted, so a hand edit that differs only in
+// case ("Right", "LOGNORMAL", " left ") cannot fail the
+// whole parse and drop every setting back to defaults.
+// Saving still writes snake_case.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Invisible format/tag chars, bidi marks, blank fillers:
+/// render as nothing. Used to clean the auto-switch window
+/// name, where one left in renders the status line reordered
+/// or blank and can never match its profile. ZWNJ/ZWJ and
+/// variation selectors are NOT here — real names need them.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{2028}' | '\u{2029}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
+            | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+            | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Deserialize a string enum case-insensitively, ignoring
+/// whitespace/hyphen/underscore separators (patterns below
+/// are written separator-free), so "Right", "LOGNORMAL",
+/// "log normal" and "ping-pong" all load instead of failing
+/// the whole parse and dropping every setting to defaults.
+/// Saving still writes snake_case.
+macro_rules! de_enum {
+    ($name:ident, $variants:expr, $( $pat:pat => $val:expr ),+ $(,)?) => {
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                let norm: String = s
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_'))
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                match norm.as_str() {
+                    $( $pat => Ok($val), )+
+                    other => Err(serde::de::Error::unknown_variant(other, $variants)),
+                }
+            }
+        }
+    };
+}
+
+/// Deserialize an unsigned count leniently: a hand edit can
+/// write it negative, as a whole float, or quoted
+/// (`count = -5`, `100.0`, `"100"`), and a strict u32/u64
+/// field failed the whole parse before `Profile::clamp` —
+/// which bounds every numeric field — ever saw it.
+/// Negatives floor at 0 here; clamp does the rest. A
+/// fractional value (`100.9`) still fails visibly instead
+/// of silently truncating to a different count.
+/// App-written values are plain integers, unchanged.
+macro_rules! de_count {
+    ($name:ident, $t:ty) => {
+        pub(crate) fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<$t, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Repr {
+                Unsigned(u64),
+                Signed(i64),
+                Float(f64),
+                Text(String),
+            }
+            // Saturate, never truncate: a past-u32 value cast
+            // straight to u32 wraps before clamp sees it.
+            let from_i64 = |v: i64| (v.max(0) as u64).min(<$t>::MAX as u64) as $t;
+            let from_f64 = |v: f64| -> Option<$t> {
+                if !v.is_finite() {
+                    Some(0)
+                } else if v.fract() == 0.0 {
+                    Some(if v > 0.0 { v as $t } else { 0 })
+                } else {
+                    None
+                }
+            };
+            match Repr::deserialize(d)? {
+                Repr::Unsigned(v) => Ok(v.min(<$t>::MAX as u64) as $t),
+                Repr::Signed(v) => Ok(from_i64(v)),
+                Repr::Float(v) => from_f64(v)
+                    .ok_or_else(|| serde::de::Error::custom(format!("unknown numeric value: {v}"))),
+                Repr::Text(s) => {
+                    let t = s.trim();
+                    if let Ok(v) = t.parse::<u64>() {
+                        Ok(v.min(<$t>::MAX as u64) as $t)
+                    } else if let Ok(v) = t.parse::<i64>() {
+                        Ok(from_i64(v))
+                    } else if let Some(v) = t.parse::<f64>().ok().and_then(from_f64) {
+                        Ok(v)
+                    } else {
+                        Err(serde::de::Error::custom(format!(
+                            "unknown numeric value: {s}"
+                        )))
+                    }
+                }
+            }
+        }
+    };
+}
+de_count!(de_u32_count, u32);
+de_count!(de_u64_count, u64);
+
+/// Deserialize a screen coordinate leniently, for the same
+/// reason as the counts above: a whole float
+/// (`area_x = 100.0`), quoted (`area_x = "100"`), or
+/// past-i32 hand edit failed the whole parse before
+/// `Profile::clamp` — which bounds coordinates to
+/// ±20 000 — ever saw it. Values saturate at the i32 edge
+/// here; clamp does the rest. A fractional value still
+/// fails visibly instead of silently truncating.
+/// App-written values are plain integers.
+fn de_i32_coord<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Unsigned(u64),
+        Signed(i64),
+        Float(f64),
+        Text(String),
+    }
+    let from_f64 = |v: f64| -> Option<i32> {
+        if !v.is_finite() {
+            Some(0)
+        } else if v.fract() == 0.0 {
+            Some(v as i32)
+        } else {
+            None
+        }
+    };
+    match Repr::deserialize(d)? {
+        Repr::Unsigned(v) => Ok(v.min(i32::MAX as u64) as i32),
+        Repr::Signed(v) => Ok(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        Repr::Float(v) => from_f64(v)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown numeric value: {v}"))),
+        Repr::Text(s) => {
+            let t = s.trim();
+            if let Ok(v) = t.parse::<i64>() {
+                Ok(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+            } else if let Some(v) = t.parse::<f64>().ok().and_then(from_f64) {
+                Ok(v)
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "unknown numeric value: {s}"
+                )))
+            }
+        }
+    }
+}
+
+/// Deserialize a boolean leniently, for the same reason as
+/// the counts above: a hand edit writing `dark_theme =
+/// "false"` or `play_sounds = 1` failed the whole parse
+/// and dropped every setting to defaults. Quoted
+/// true/false/yes/no/on/off (any case, stray spaces) and
+/// 1/0, bare or quoted, parse; anything else still fails
+/// visibly instead of guessing. App-written values are
+/// plain booleans, unchanged.
+fn de_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Bool(bool),
+        Int(i64),
+        Text(String),
+    }
+    match Repr::deserialize(d)? {
+        Repr::Bool(v) => Ok(v),
+        Repr::Int(0) => Ok(false),
+        Repr::Int(1) => Ok(true),
+        Repr::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(true),
+            "false" | "no" | "off" | "0" => Ok(false),
+            _ => Err(serde::de::Error::custom(format!(
+                "unknown boolean value: {s}"
+            ))),
+        },
+        Repr::Int(v) => Err(serde::de::Error::custom(format!(
+            "unknown boolean value: {v}"
+        ))),
+    }
+}
+
+/// Deserialize a float leniently, for the same reason as
+/// the booleans above: a hand edit quoting one
+/// (`interval_ms = "250"`) failed the whole parse and
+/// dropped every setting to defaults. A quoted plain
+/// number (stray spaces allowed) parses; anything else
+/// still fails visibly instead of guessing. Non-finite
+/// values reach the existing clamp / window sanitize,
+/// which already bound them. App-written values are plain
+/// numbers, unchanged.
+macro_rules! de_float {
+    ($name:ident, $t:ty) => {
+        fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<$t, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Repr {
+                Num($t),
+                Text(String),
+            }
+            match Repr::deserialize(d)? {
+                Repr::Num(v) => Ok(v),
+                Repr::Text(s) => s
+                    .trim()
+                    .parse::<$t>()
+                    .map_err(|_| serde::de::Error::custom(format!("unknown numeric value: {s}"))),
+            }
+        }
+    };
+}
+de_float!(de_f64, f64);
+de_float!(de_f32, f32);
+
+/// Deserialize a string leniently, for the same reason as
+/// the fields above: an unquoted hand edit
+/// (`auto_switch_window = 123`) failed the whole parse and
+/// dropped every setting to defaults. Numbers/booleans/
+/// dates read as their written form; app-written values
+/// are plain strings, unchanged.
+fn de_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    // toml::Value, not an untagged enum: a date-shaped name
+    // (`2026-12-24`) is TOML's datetime type, which no
+    // String/number/bool variant matches. Arrays/tables
+    // still fail visibly — they are not a name in any form.
+    match toml::Value::deserialize(d)? {
+        toml::Value::String(s) => Ok(s),
+        toml::Value::Integer(v) => Ok(v.to_string()),
+        toml::Value::Float(v) => Ok(v.to_string()),
+        toml::Value::Boolean(v) => Ok(v.to_string()),
+        toml::Value::Datetime(v) => Ok(v.to_string()),
+        other => Err(serde::de::Error::invalid_type(
+            match other {
+                toml::Value::Array(_) => serde::de::Unexpected::Seq,
+                _ => serde::de::Unexpected::Map,
+            },
+            &"a window name",
+        )),
+    }
+}
+
+/// Serialize only: nothing deserializes a bare button —
+/// `PressTarget` parses button names itself, beside the key
+/// names it also accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClickButton {
     Left,
@@ -29,12 +278,14 @@ pub enum ClickButton {
     X2,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClickType {
     Single,
     Double,
 }
+
+de_enum!(ClickType, &["single", "double"], "single" => ClickType::Single, "double" => ClickType::Double);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,21 +294,9 @@ pub enum ClickMode {
     Hold,
 }
 
-impl<'de> serde::Deserialize<'de> for ClickMode {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        match s.as_str() {
-            "toggle" => Ok(ClickMode::Toggle),
-            "hold" => Ok(ClickMode::Hold),
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &["toggle", "hold"],
-            )),
-        }
-    }
-}
+de_enum!(ClickMode, &["toggle", "hold"], "toggle" => ClickMode::Toggle, "hold" => ClickMode::Hold);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JitterDist {
     Off,
@@ -66,8 +305,13 @@ pub enum JitterDist {
     LogNormal,
 }
 
+// Display labels too ("None"/"Even"/"Bell curve"/"Long
+// tail" are what the Variation picker shows): a hand edit
+// reaching for the shown name failed the whole parse.
+de_enum!(JitterDist, &["off", "uniform", "gaussian", "log_normal"], "off" | "none" => JitterDist::Off, "uniform" | "even" => JitterDist::Uniform, "gaussian" | "bellcurve" => JitterDist::Gaussian, "lognormal" | "longtail" => JitterDist::LogNormal);
+
 /// Where the click lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionMode {
     /// Click wherever the cursor is (never move it).
@@ -80,13 +324,19 @@ pub enum PositionMode {
     Points,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// "Spot"/"Route" are the labels the position picker shows.
+de_enum!(PositionMode, &["cursor", "fixed", "area", "points"], "cursor" => PositionMode::Cursor, "fixed" | "spot" => PositionMode::Fixed, "area" => PositionMode::Area, "points" | "route" => PositionMode::Points);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointOrder {
     Cycle,
     PingPong,
     Random,
 }
+
+// "Loop"/"Back and forth" are the labels the order picker shows.
+de_enum!(PointOrder, &["cycle", "ping_pong", "random"], "cycle" | "loop" => PointOrder::Cycle, "pingpong" | "backandforth" => PointOrder::PingPong, "random" => PointOrder::Random);
 
 /// What the app presses: a mouse button or a keyboard key.
 ///
@@ -107,22 +357,50 @@ impl<'de> serde::Deserialize<'de> for PressTarget {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Repr {
-            Key { key: u32 },
+            Key {
+                // Lenient like the other counts: a float or
+                // negative hand edit reaches the clamp, which
+                // resets an out-of-range key to the default,
+                // instead of failing the whole parse.
+                #[serde(deserialize_with = "de_u32_count")]
+                key: u32,
+            },
             Name(String),
         }
         match Repr::deserialize(d)? {
             Repr::Key { key } => Ok(PressTarget::Key { key }),
             Repr::Name(name) => {
-                let button = match name.trim() {
-                    "left" => Some(ClickButton::Left),
-                    "right" => Some(ClickButton::Right),
-                    "middle" => Some(ClickButton::Middle),
-                    "x1" => Some(ClickButton::X1),
-                    "x2" => Some(ClickButton::X2),
+                // Accept the spellings the app itself shows
+                // ("Mouse 5", "F9", "Space") beside the storage
+                // forms ("x2"): a hand edit reaching for the
+                // display name failed the whole parse and
+                // dropped every setting to defaults. Whitespace
+                // is dropped like the hotkey parser drops it,
+                // so "Mouse 5" and "Page Up" read as written.
+                // A chord ("Ctrl+F9") still fails: a press
+                // target carries no modifiers, and silently
+                // dropping one would press a different key.
+                let norm: String = name
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && !matches!(c, '(' | ')'))
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let button = match norm.as_str() {
+                    "left" | "mouse1" | "leftclick" | "mouse1left" => Some(ClickButton::Left),
+                    "right" | "mouse2" | "rightclick" | "mouse2right" => Some(ClickButton::Right),
+                    "middle" | "mouse3" | "middleclick" | "mouse3middle" => {
+                        Some(ClickButton::Middle)
+                    }
+                    "x1" | "mouse4" => Some(ClickButton::X1),
+                    "x2" | "mouse5" => Some(ClickButton::X2),
                     _ => None,
                 };
-                match button {
-                    Some(button) => Ok(PressTarget::Mouse(button)),
+                let target = match button {
+                    Some(button) => Some(PressTarget::Mouse(button)),
+                    None => crate::hotkey::name_to_vk(&norm).map(|key| PressTarget::Key { key }),
+                };
+                match target {
+                    Some(target) => Ok(target),
                     None => Err(serde::de::Error::custom(format!(
                         "unknown press target: {name}"
                     ))),
@@ -160,10 +438,75 @@ impl Default for PressTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Point {
+    #[serde(deserialize_with = "de_i32_coord")]
     pub x: i32,
+    #[serde(deserialize_with = "de_i32_coord")]
     pub y: i32,
+}
+
+/// A point is a table (`{ x = 1, y = 2 }`, what the app
+/// writes) or an exact `[x, y]` pair. Plain serde struct
+/// parsing also accepted a one-element `[100]` — and, via
+/// the struct-level default, a table missing a coordinate
+/// (`{ x = 100 }`) — silently defaulting y to 0 and parking
+/// the spot on the top edge; any other shape now fails
+/// visibly instead of guessing. Pair coordinates get the
+/// same lenient parse as table ones.
+fn point_from_value<E: serde::de::Error>(value: toml::Value) -> Result<Point, E> {
+    #[derive(Deserialize)]
+    struct Coord(#[serde(deserialize_with = "de_i32_coord")] i32);
+    match value {
+        toml::Value::Table(_) => value.try_into().map_err(E::custom),
+        toml::Value::Array(pair) if pair.len() == 2 => {
+            let mut pair = pair.into_iter();
+            let x = pair
+                .next()
+                .expect("pair has two elements")
+                .try_into::<Coord>()
+                .map_err(E::custom)?
+                .0;
+            let y = pair
+                .next()
+                .expect("pair has two elements")
+                .try_into::<Coord>()
+                .map_err(E::custom)?
+                .0;
+            Ok(Point { x, y })
+        }
+        _ => Err(E::custom("point must be { x, y } or [x, y]")),
+    }
+}
+
+fn de_points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Point>, D::Error> {
+    // A lone point — one table (`points = { x = 7, y = 8 }`)
+    // or one flat pair (`points = [7, 8]`) instead of a list
+    // of them — is the same hand edit `fixed` already
+    // accepts; it failed the whole parse and dropped every
+    // setting to defaults. A flat list that is not one exact
+    // pair still fails visibly via `point_from_value`.
+    let is_coord = |v: &toml::Value| {
+        matches!(
+            v,
+            toml::Value::Integer(_) | toml::Value::Float(_) | toml::Value::String(_)
+        )
+    };
+    match toml::Value::deserialize(d)? {
+        value @ toml::Value::Table(_) => Ok(vec![point_from_value(value)?]),
+        toml::Value::Array(items) if items.iter().any(is_coord) => {
+            Ok(vec![point_from_value(toml::Value::Array(items))?])
+        }
+        toml::Value::Array(items) => items.into_iter().map(point_from_value).collect(),
+        _ => Err(serde::de::Error::custom(
+            "points must be a list of { x, y } or [x, y]",
+        )),
+    }
+}
+
+fn de_fixed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Point>, D::Error> {
+    Option::<toml::Value>::deserialize(d)?
+        .map(point_from_value)
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------
@@ -182,12 +525,16 @@ pub struct ClickSettings {
     pub click_type: ClickType,
     pub mode: ClickMode,
     /// Base interval between clicks, milliseconds.
+    #[serde(deserialize_with = "de_f64")]
     pub interval_ms: f64,
     /// Gap between the two halves of a double click.
+    #[serde(deserialize_with = "de_f64")]
     pub double_gap_ms: f64,
     /// Press (down -> up) duration.
+    #[serde(deserialize_with = "de_f64")]
     pub hold_ms: f64,
     /// Random variation applied to hold_ms.
+    #[serde(deserialize_with = "de_f64")]
     pub hold_jitter_ms: f64,
 }
 
@@ -215,18 +562,25 @@ impl Default for ClickSettings {
 pub struct RandomSettings {
     pub distribution: JitterDist,
     /// Jitter size as % of the interval (std-dev for Gaussian/LogNormal).
+    #[serde(deserialize_with = "de_f64")]
     pub jitter_percent: f64,
     /// Random pause every N seconds of clicking (0 = off).
+    #[serde(deserialize_with = "de_f64")]
     pub pause_every_secs: f64,
     /// Base pause length, milliseconds.
+    #[serde(deserialize_with = "de_f64")]
     pub pause_for_ms: f64,
     /// Ease-in: seconds spent ramping from `ramp_start_pct` to full speed.
+    #[serde(deserialize_with = "de_f64")]
     pub ramp_secs: f64,
     /// Speed at the very start of a run, percent of target.
+    #[serde(deserialize_with = "de_f64")]
     pub ramp_start_pct: f64,
     /// Burst: clicks per burst before a short rest (0 = off).
+    #[serde(deserialize_with = "de_u32_count")]
     pub burst_clicks: u32,
     /// Rest between bursts, milliseconds.
+    #[serde(deserialize_with = "de_f64")]
     pub burst_pause_ms: f64,
 }
 
@@ -249,9 +603,13 @@ impl Default for RandomSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepeatSettings {
+    #[serde(deserialize_with = "de_bool")]
     pub limit_clicks: bool,
+    #[serde(deserialize_with = "de_u64_count")]
     pub count: u64,
+    #[serde(deserialize_with = "de_bool")]
     pub limit_time: bool,
+    #[serde(deserialize_with = "de_f64")]
     pub duration_secs: f64,
 }
 
@@ -271,21 +629,30 @@ impl Default for RepeatSettings {
 pub struct PositionSettings {
     pub mode: PositionMode,
     /// Saved route points, in screen pixels (Points mode).
+    #[serde(default, deserialize_with = "de_points")]
     pub points: Vec<Point>,
     /// The Fixed-mode spot. Kept apart from the route so picking a
     /// fixed spot can never overwrite route point 1.
+    #[serde(default, deserialize_with = "de_fixed")]
     pub fixed: Option<Point>,
     pub order: PointOrder,
     /// Random offset radius around a chosen point, pixels.
+    #[serde(deserialize_with = "de_f64")]
     pub jitter_px: f64,
     /// Area mode rectangle, screen pixels.
+    #[serde(deserialize_with = "de_i32_coord")]
     pub area_x: i32,
+    #[serde(deserialize_with = "de_i32_coord")]
     pub area_y: i32,
+    #[serde(deserialize_with = "de_i32_coord")]
     pub area_w: i32,
+    #[serde(deserialize_with = "de_i32_coord")]
     pub area_h: i32,
     /// Put the cursor back where it was after each click.
+    #[serde(deserialize_with = "de_bool")]
     pub return_cursor: bool,
     /// Spot / Area / Route: stop the run when the user moves the mouse.
+    #[serde(deserialize_with = "de_bool")]
     pub stop_on_move: bool,
 }
 
@@ -327,8 +694,17 @@ impl Profile {
 
     /// Set the base interval from a clicks-per-second value.
     pub fn set_cps(&mut self, cps: f64) {
-        let cps = cps.clamp(0.05, 1000.0);
-        self.click.interval_ms = (1000.0 / cps).clamp(1.0, 20_000.0);
+        // `f64::clamp` passes NaN through, so a non-finite
+        // entry would poison the interval until the next
+        // clamp(); keep the previous rate instead.
+        if !cps.is_finite() {
+            return;
+        }
+        // Floor is the slowest allowed interval (one hour),
+        // not 0.05 CPS: interval mode can set 3 600 000 ms,
+        // and a per-second edit must not snap that 180x faster.
+        let cps = cps.clamp(1000.0 / 3_600_000.0, 1000.0);
+        self.click.interval_ms = (1000.0 / cps).clamp(1.0, 3_600_000.0);
     }
 
     fn sanitize(v: &mut f64, default: f64) {
@@ -397,13 +773,31 @@ impl Profile {
             p.y = p.y.clamp(-20_000, 20_000);
         }
 
+        // Modifier VKs reset too: capture filters them out,
+        // so the app never injects a modifier and the
+        // emergency-chord check can trust the OS modifier
+        // table — a hand-edited `{ key = 160 }` (LShift)
+        // would break that by injecting Shift every click.
+        // Mouse-button VKs likewise: capture stores those as
+        // the Mouse variant, so Key{1} only comes from a hand
+        // edit and would inject a mouse VK as a keyboard
+        // event whose trigger code never matches the hooks.
+        let bad_key = |key: u32| {
+            key == 0
+                || key > 0xFF
+                || matches!(
+                    key,
+                    0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0
+                        ..=0xA5
+                )
+        };
         if let PressTarget::Key { key } = self.click.target {
-            if key == 0 || key > 0xFF {
+            if bad_key(key) {
                 self.click.target = d.target;
             }
         }
         if let PressTarget::Key { key } = self.click.trigger {
-            if key == 0 || key > 0xFF {
+            if bad_key(key) {
                 self.click.trigger = d.trigger;
             }
         }
@@ -419,17 +813,21 @@ impl Profile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(deserialize_with = "de_bool")]
     pub minimize_to_tray_on_close: bool,
     /// All-time totals (clicks, whole seconds) banked at the
     /// end of every run and kept in the config file across
     /// restarts. Written by Klick, never read by 0.3.x (extra
     /// keys are ignored there), and defaults to zero so an old
     /// file reads as 0.
+    #[serde(deserialize_with = "de_u64_count")]
     pub session_clicks: u64,
+    #[serde(deserialize_with = "de_u64_count")]
     pub session_seconds: u64,
     /// Sub-second remainder (0..1000 ms) carried between runs
     /// so short runs are not undercounted by flooring each
     /// run's seconds on its own.
+    #[serde(deserialize_with = "de_u32_count")]
     pub session_fraction_ms: u32,
     /// Named profile auto-switch: when the foreground window's
     /// title contains this name, the profile saved under the
@@ -437,10 +835,12 @@ pub struct AppSettings {
     /// effect before the switch is restored. Empty (default)
     /// disables the feature entirely, so nothing happens for
     /// an untouched install.
+    #[serde(deserialize_with = "de_string")]
     pub auto_switch_window: String,
     /// Whether auto-switching is armed. Kept separate from the
     /// name so a name can be prepared before arming, and so a
     /// disabled watcher stays disabled even if a name remains.
+    #[serde(deserialize_with = "de_bool")]
     pub auto_switch_enabled: bool,
     /// The setup in effect before an auto-switch loaded the
     /// named profile, persisted while the named profile is
@@ -450,19 +850,28 @@ pub struct AppSettings {
     /// the named setup permanent. Absent in normal use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_restore_profile: Option<Profile>,
+    #[serde(deserialize_with = "de_bool")]
     pub minimize_button_to_tray: bool,
+    #[serde(deserialize_with = "de_bool")]
     pub start_minimized: bool,
+    #[serde(deserialize_with = "de_bool")]
     pub play_sounds: bool,
+    #[serde(deserialize_with = "de_bool")]
     pub safety_corner_stop: bool,
+    #[serde(deserialize_with = "de_bool")]
     pub always_on_top: bool,
+    #[serde(deserialize_with = "de_bool")]
     pub dark_theme: bool,
     /// Speed is edited as an interval (ms) instead of clicks per second.
+    #[serde(deserialize_with = "de_bool")]
     pub speed_as_interval: bool,
     /// Compatibility fields only: the frame is fixed (960x660,
     /// work-area-clamped on small displays) and saved sizes are
     /// ignored on load. The UI keeps these truthful with the
     /// current fixed size when saving.
+    #[serde(deserialize_with = "de_f32")]
     pub window_w: f32,
+    #[serde(deserialize_with = "de_f32")]
     pub window_h: f32,
 }
 
@@ -492,7 +901,7 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigFile {
-    #[serde(default = "default_version")]
+    #[serde(default = "default_version", deserialize_with = "de_u32_count")]
     pub version: u32,
     #[serde(flatten)]
     pub setup: Profile,
@@ -539,10 +948,16 @@ pub fn config_path() -> PathBuf {
 /// name must never be the save temp's name ("toml.tmp"):
 /// this resolution also runs in a second instance (its first
 /// log call), and truncating/deleting the temp here would
-/// break a save the running copy has in flight.
+/// break a save the running copy has in flight. The probe
+/// name carries this process's id for the same reason: a
+/// fixed probe name truncated and deleted any pre-existing
+/// file sitting at that path, and two instances probing at
+/// once shared (and deleted) each other's probe.
 fn dir_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(config_file_name()).with_extension("toml.probe");
-    if std::fs::write(&probe, b"").is_ok() {
+    let probe = dir
+        .join(config_file_name())
+        .with_extension(format!("toml.probe.{}", std::process::id()));
+    if create_fresh(&probe).is_ok() {
         let _ = std::fs::remove_file(&probe);
         true
     } else {
@@ -599,22 +1014,47 @@ pub fn truncate_chars(text: &mut String, max: usize) {
     }
 }
 
+/// Clean an auto-switch window name the same way wherever it
+/// enters: typed/pasted in the UI field, hand-edited in the
+/// file, or written back on save. One function, so the live
+/// name can never differ from the saved/loaded one — before,
+/// the UI field only truncated, so a pasted invisible char
+/// matched the window title (matching strips them) yet the
+/// profile lookup mapped it to '_' and found nothing until
+/// a restart re-sanitized the name. Control characters out;
+/// bidi overrides/isolates, invisible format/tag chars,
+/// line/paragraph separators and blank filler letters are
+/// not controls, so they need naming too: left in, the
+/// status line renders reordered or blank. Space-like
+/// whitespace (tab, NBSP, ideographic space) becomes a
+/// plain space, the form title matching collapses to and
+/// profile names keep. ZWNJ/ZWJ and variation selectors
+/// stay — real titles (Persian, emoji) need them. Bounded
+/// to 128 characters, never bytes (a multibyte name cut
+/// mid-character would panic the whole app).
+pub fn sanitize_auto_switch_name(name: &mut String) {
+    *name = name
+        .chars()
+        .filter_map(|c| {
+            if c.is_whitespace() && !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                Some(' ')
+            } else if c.is_control() || is_invisible_format(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    truncate_chars(name, 128);
+}
+
 fn sanitize_window(app: &mut AppSettings) {
     for v in [&mut app.window_w, &mut app.window_h] {
         if !v.is_finite() {
             *v = 0.0;
         }
     }
-    // Hand-edited files can carry an unbounded name; keep it
-    // to a displayable length with control characters out.
-    // Character-bounded, never byte-truncated (a multibyte
-    // name cut mid-character would panic the whole app).
-    app.auto_switch_window = app
-        .auto_switch_window
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    truncate_chars(&mut app.auto_switch_window, 128);
+    sanitize_auto_switch_name(&mut app.auto_switch_window);
     app.session_fraction_ms = app.session_fraction_ms.min(999);
     if let Some(profile) = &mut app.auto_restore_profile {
         profile.clamp();
@@ -642,16 +1082,85 @@ fn parse_config(text: &str) -> Option<ConfigFile> {
     }
 }
 
+/// Largest config/profile file ever read. A real file is a
+/// few KB (64 points at most); 1 MiB leaves generous room for
+/// hand-written comments while a copied-in huge or corrupt
+/// file can never be slurped whole into memory at startup,
+/// on profile load, or on every save's backup check.
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1_048_576;
+
+/// Read at most `max` bytes from `path`; `None` when the file
+/// is missing, unreadable, or larger than `max`. Reads one
+/// byte past the cap instead of trusting metadata, so a file
+/// growing between a size check and the read is still caught.
+pub(crate) fn read_capped(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
+    Some(bytes)
+}
+
+pub(crate) fn read_text_capped(path: &std::path::Path, max: u64) -> Option<String> {
+    decode_text(&read_capped(path, max)?)
+}
+
+/// Decode config/profile bytes to text. Shared by the load
+/// path and the backup-rotation check, so a main file the
+/// loader accepts can never read as corrupt at save time.
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    // A hand edit saved as UTF-16 (Notepad's "Unicode", with
+    // its BOM) is still this app's config: strict UTF-8
+    // rejected the whole file and dropped every setting to
+    // defaults, then the next save overwrote it. Decode by
+    // the BOM; a truncated or unpaired-surrogate file still
+    // fails whole, never half-parses.
+    let utf16 = match bytes.get(..2) {
+        Some([0xFF, 0xFE]) => Some(true),
+        Some([0xFE, 0xFF]) => Some(false),
+        _ => None,
+    };
+    if let Some(le) = utf16 {
+        let body = &bytes[2..];
+        if !body.len().is_multiple_of(2) {
+            return None;
+        }
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    // Same for a UTF-8 BOM (Notepad/PowerShell): valid
+    // UTF-8, but the leading U+FEFF fails the TOML parse.
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
 pub fn load_config() -> ConfigFile {
     let path = config_path();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Some(text) = read_text_capped(&path, MAX_CONFIG_BYTES) {
         if let Some(cfg) = parse_config(&text) {
             return cfg;
         }
     }
     // The main file is missing or unreadable: the .bak copy is
     // the next best thing before falling back to defaults.
-    if let Ok(text) = std::fs::read_to_string(path.with_extension("toml.bak")) {
+    if let Some(text) = read_text_capped(&path.with_extension("toml.bak"), MAX_CONFIG_BYTES) {
         if let Some(cfg) = parse_config(&text) {
             crate::diag::log("Klick: recovered settings from the .bak file");
             return cfg;
@@ -668,19 +1177,48 @@ fn should_rotate_backup(main: Option<&[u8]>) -> bool {
     let Some(bytes) = main else {
         return false;
     };
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    // Same decode as the loader: a UTF-16 main it accepted
+    // is a good main, and strict UTF-8 here left the .bak a
+    // generation stale while logging it as unparseable.
+    let Some(text) = decode_text(bytes) else {
         return false;
     };
-    toml::from_str::<ConfigFile>(text).is_ok_and(|cfg| cfg.version == CONFIG_VERSION)
+    toml::from_str::<ConfigFile>(&text).is_ok_and(|cfg| cfg.version == CONFIG_VERSION)
 }
 
 /// Write `bytes` to `path` and flush them to disk before
 /// returning, so a rename that follows can never publish a
 /// name whose contents a power cut then rolls back to empty
 /// or stale.
+/// Create `path` as a brand-new file, never truncating
+/// whatever already sits there. The per-process temp/probe
+/// names are predictable, so a pre-existing file — or a
+/// symlink to an unrelated file — at that path was truncated
+/// by `File::create` before the rename/delete removed the
+/// name. `create_new` refuses an existing path; one unlink
+/// (which removes a link itself, never its target) plus a
+/// retry clears a stale temp from a crashed run, and a path
+/// re-planted between the two fails the save loudly instead
+/// of destroying its target.
+fn create_fresh(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let open = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    };
+    match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            open()
+        }
+        other => other,
+    }
+}
+
 fn write_synced(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::File::create(path)?;
+    let mut f = create_fresh(path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -691,20 +1229,40 @@ pub fn write_synced_pub(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
     write_synced(path, bytes)
 }
 
-pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
-    // Serialize a sanitized clone: whatever a caller hands in,
-    // the file never carries an unclamped profile or a
-    // non-finite window size.
+/// Temp path for an atomic save beside `path`, carrying this
+/// process's id like the writability probe: a fixed temp name
+/// truncates and renames away any pre-existing file sitting
+/// there, and two instances saving at once (the single-instance
+/// guard can fail and run unguarded) would share, truncate and
+/// move each other's temp mid-save.
+pub fn save_tmp_path(path: &std::path::Path, kind: &str) -> std::path::PathBuf {
+    path.with_extension(format!("{kind}.{}", std::process::id()))
+}
+
+/// The config as it will be written: a sanitized clone, so
+/// whatever a caller hands in, the file never carries an
+/// unclamped profile, a non-finite window size, or a foreign
+/// version the next launch's gate would reject.
+fn prepare_for_save(cfg: &ConfigFile) -> ConfigFile {
     let mut cfg = cfg.clone();
+    cfg.version = CONFIG_VERSION;
     cfg.setup.clamp();
     sanitize_window(&mut cfg.app);
+    cfg
+}
+
+pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
+    let cfg = prepare_for_save(cfg);
     let path = config_path();
     let text = toml::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("toml.tmp");
+    let tmp = save_tmp_path(&path, "toml.tmp");
     write_synced(&tmp, text.as_bytes())?;
     let bak = path.with_extension("toml.bak");
-    let main_bytes = std::fs::read(&path).ok();
-    if main_bytes.is_some() && !should_rotate_backup(main_bytes.as_deref()) {
+    // Capped like the load path: an oversized main reads as
+    // `None` here but still exists, so it takes the corrupt
+    // branch below (keep the .bak) instead of rotating.
+    let main_bytes = read_capped(&path, MAX_CONFIG_BYTES);
+    if path.is_file() && !should_rotate_backup(main_bytes.as_deref()) {
         // The main file is corrupt (or another format): the
         // existing .bak may be the only good copy. Keep it;
         // the fresh save below still repairs the main file.
@@ -712,7 +1270,7 @@ pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
             "Klick: settings file did not parse; keeping the previous .bak instead of rotating over it",
         );
     } else if let Some(main_bytes) = &main_bytes {
-        let bak_tmp = path.with_extension("toml.bak.tmp");
+        let bak_tmp = save_tmp_path(&path, "toml.bak.tmp");
         if write_synced(&bak_tmp, main_bytes).is_err() || std::fs::rename(&bak_tmp, &bak).is_err() {
             // Rotation failed either way: never leave a partial
             // .bak.tmp behind. The save itself still counts as
@@ -791,6 +1349,398 @@ dark_theme = true
     }
 
     #[test]
+    fn hand_edited_enum_case_still_parses() {
+        // The module promises a hand-edited file still loads,
+        // but a value differing only in case ("Right", "X1",
+        // "LogNormal") failed the whole parse and every
+        // setting fell back to defaults.
+        let text = r#"
+version = 1
+[click]
+button = "Right"
+trigger = "X1"
+click_type = "Double"
+mode = "Hold"
+[random]
+distribution = "LogNormal"
+[position]
+mode = "Points"
+order = "PingPong"
+"#;
+        let cfg = parse_config(text).expect("config parses");
+        assert_eq!(
+            cfg.setup.click.target,
+            PressTarget::Mouse(ClickButton::Right)
+        );
+        assert_eq!(cfg.setup.click.trigger, PressTarget::Mouse(ClickButton::X1));
+        assert_eq!(cfg.setup.click.click_type, ClickType::Double);
+        assert_eq!(cfg.setup.click.mode, ClickMode::Hold);
+        assert_eq!(cfg.setup.random.distribution, JitterDist::LogNormal);
+        assert_eq!(cfg.setup.position.mode, PositionMode::Points);
+        assert_eq!(cfg.setup.position.order, PointOrder::PingPong);
+        // ALL-CAPS (and stray spaces) differ only in case too:
+        // the capitalized aliases alone still failed these.
+        let text = r#"
+version = 1
+[click]
+button = " LEFT "
+click_type = "DOUBLE"
+[random]
+distribution = "GAUSSIAN"
+[position]
+mode = "CURSOR"
+order = "RANDOM"
+"#;
+        let cfg = parse_config(text).expect("all-caps config parses");
+        assert_eq!(
+            cfg.setup.click.target,
+            PressTarget::Mouse(ClickButton::Left)
+        );
+        assert_eq!(cfg.setup.click.click_type, ClickType::Double);
+        assert_eq!(cfg.setup.random.distribution, JitterDist::Gaussian);
+        assert_eq!(cfg.setup.position.mode, PositionMode::Cursor);
+        assert_eq!(cfg.setup.position.order, PointOrder::Random);
+        // The labels the app itself shows ("Bell curve",
+        // "Spot", "Back and forth") are the spellings a hand
+        // edit reaches for, like the press-target names: only
+        // the storage forms parsed, so one shown label failed
+        // the whole file and dropped every setting to defaults.
+        for (dist, want) in [
+            ("None", JitterDist::Off),
+            ("Even", JitterDist::Uniform),
+            ("Bell curve", JitterDist::Gaussian),
+            ("Long tail", JitterDist::LogNormal),
+        ] {
+            let text = format!("version = 1\n[random]\ndistribution = \"{dist}\"\n");
+            let cfg = parse_config(&text).expect("display-label distribution parses");
+            assert_eq!(cfg.setup.random.distribution, want);
+        }
+        for (mode, want) in [
+            ("Spot", PositionMode::Fixed),
+            ("Route", PositionMode::Points),
+        ] {
+            let text = format!("version = 1\n[position]\nmode = \"{mode}\"\n");
+            let cfg = parse_config(&text).expect("display-label position mode parses");
+            assert_eq!(cfg.setup.position.mode, want);
+        }
+        for (order, want) in [
+            ("Loop", PointOrder::Cycle),
+            ("Back and forth", PointOrder::PingPong),
+        ] {
+            let text = format!("version = 1\n[position]\norder = \"{order}\"\n");
+            let cfg = parse_config(&text).expect("display-label order parses");
+            assert_eq!(cfg.setup.position.order, want);
+        }
+        // Separator spellings of the multi-word values read
+        // the same: a hand edit writes "log normal" /
+        // "ping-pong" / "bell-curve" as readily as the
+        // storage snake_case, and each failed the whole file.
+        for (dist, want) in [
+            ("log normal", JitterDist::LogNormal),
+            ("log-normal", JitterDist::LogNormal),
+            ("bell-curve", JitterDist::Gaussian),
+            ("long-tail", JitterDist::LogNormal),
+        ] {
+            let text = format!("version = 1\n[random]\ndistribution = \"{dist}\"\n");
+            let cfg = parse_config(&text).expect("separator distribution parses");
+            assert_eq!(cfg.setup.random.distribution, want);
+        }
+        // Whitespace separators beyond the plain space (a tab
+        // pasted from elsewhere, a non-breaking space) read
+        // the same, like the press-target parser already does.
+        for (dist, want) in [
+            ("log\tnormal", JitterDist::LogNormal),
+            ("bell\u{a0}curve", JitterDist::Gaussian),
+        ] {
+            let text = format!("version = 1\n[random]\ndistribution = \"{dist}\"\n");
+            let cfg = parse_config(&text).expect("whitespace distribution parses");
+            assert_eq!(cfg.setup.random.distribution, want);
+        }
+        for (order, want) in [
+            ("ping pong", PointOrder::PingPong),
+            ("ping-pong", PointOrder::PingPong),
+            ("back-and-forth", PointOrder::PingPong),
+        ] {
+            let text = format!("version = 1\n[position]\norder = \"{order}\"\n");
+            let cfg = parse_config(&text).expect("separator order parses");
+            assert_eq!(cfg.setup.position.order, want);
+        }
+        // An unknown label still fails visibly.
+        assert!(parse_config("version = 1\n[random]\ndistribution = \"banana\"\n").is_none());
+    }
+
+    #[test]
+    fn hand_edited_press_target_names_still_parse() {
+        // The names the app itself shows ("Mouse 5", "F9") are
+        // the spellings a hand edit reaches for, but only the
+        // storage forms ("x2", { key = 120 }) parsed — anything
+        // else failed the whole file and dropped every setting
+        // to defaults.
+        let text = "version = 1\n[click]\nbutton = \"Mouse 5\"\ntrigger = \"F9\"\n";
+        let cfg = parse_config(text).expect("display-name config parses");
+        assert_eq!(cfg.setup.click.target, PressTarget::Mouse(ClickButton::X2));
+        assert_eq!(cfg.setup.click.trigger, PressTarget::Key { key: 0x78 });
+        let text = "version = 1\n[click]\nbutton = \"mouse4\"\ntrigger = \"space\"\n";
+        let cfg = parse_config(text).expect("mouseN/key-name config parses");
+        assert_eq!(cfg.setup.click.target, PressTarget::Mouse(ClickButton::X1));
+        assert_eq!(cfg.setup.click.trigger, PressTarget::Key { key: 0x20 });
+        // A chord is not a press target (it has no modifiers to
+        // carry one), and an unknown name still fails visibly
+        // instead of silently becoming some other button.
+        assert!(parse_config("version = 1\n[click]\nbutton = \"Ctrl+F9\"\n").is_none());
+        // Row label ("Left click") and display form
+        // ("Mouse 1 (Left)") are also shown spellings.
+        let text = "version = 1\n[click]\nbutton = \"Left click\"\ntrigger = \"Mouse 2 (Right)\"\n";
+        let cfg = parse_config(text).expect("label/display config parses");
+        assert_eq!(
+            cfg.setup.click.target,
+            PressTarget::Mouse(ClickButton::Left)
+        );
+        assert_eq!(
+            cfg.setup.click.trigger,
+            PressTarget::Mouse(ClickButton::Right)
+        );
+        assert!(parse_config("version = 1\n[click]\nbutton = \"banana\"\n").is_none());
+        // The bare "-" is the minus key itself.
+        let text = "version = 1\n[click]\nbutton = \"-\"\n";
+        let cfg = parse_config(text).expect("minus-key config parses");
+        assert_eq!(cfg.setup.click.target, PressTarget::Key { key: 0xBD });
+    }
+
+    #[test]
+    fn hand_edited_whole_numbers_still_parse() {
+        // A hand edit naturally writes `interval_ms = 250`,
+        // not `250.0` — TOML reads that as an integer, and a
+        // strict f64 field failed the whole parse, dropping
+        // every setting to defaults.
+        let text = r#"
+version = 1
+[click]
+interval_ms = 250
+hold_ms = 8
+[random]
+jitter_percent = 25
+pause_every_secs = 120
+[repeat]
+duration_secs = 90
+[position]
+jitter_px = 12
+[app]
+window_w = 960
+"#;
+        let cfg = parse_config(text).expect("whole-number config parses");
+        assert_eq!(cfg.setup.click.interval_ms, 250.0);
+        assert_eq!(cfg.setup.click.hold_ms, 8.0);
+        assert_eq!(cfg.setup.random.jitter_percent, 25.0);
+        assert_eq!(cfg.setup.random.pause_every_secs, 120.0);
+        assert_eq!(cfg.setup.repeat.duration_secs, 90.0);
+        assert_eq!(cfg.setup.position.jitter_px, 12.0);
+        assert_eq!(cfg.app.window_w, 960.0);
+        // The unsigned counts clamp into range like every
+        // other numeric field, so a negative (or float) hand
+        // edit must reach the clamp instead of failing the
+        // whole parse before it.
+        let text = r#"
+version = 1
+[random]
+burst_clicks = -1
+[repeat]
+count = -5
+"#;
+        let cfg = parse_config(text).expect("negative-count config parses");
+        assert_eq!(cfg.setup.random.burst_clicks, 0);
+        assert_eq!(cfg.setup.repeat.count, 1);
+        let text = "version = 1\n[repeat]\ncount = 100.0\n";
+        let cfg = parse_config(text).expect("float-count config parses");
+        assert_eq!(cfg.setup.repeat.count, 100);
+        // The all-time totals in [app] are unsigned counts too:
+        // a negative or float hand edit there must not fail the
+        // whole parse and drop every setting either.
+        let text = "version = 1\n[app]\nsession_clicks = -3\nsession_seconds = 12.0\nsession_fraction_ms = -1\n";
+        let cfg = parse_config(text).expect("negative-total config parses");
+        assert_eq!(cfg.app.session_clicks, 0);
+        assert_eq!(cfg.app.session_seconds, 12);
+        assert_eq!(cfg.app.session_fraction_ms, 0);
+        // Screen coordinates are i32, clamped to ±20 000: a
+        // float or past-i32 hand edit must reach that clamp
+        // instead of failing the whole parse before it.
+        let text = "version = 1\n[position]\narea_x = 100.0\narea_y = -50.0\narea_w = 9999999999\narea_h = 300.0\nfixed = { x = 10.0, y = -9999999999 }\npoints = [{ x = 1.0, y = 2 }]\n";
+        let cfg = parse_config(text).expect("float-coordinate config parses");
+        assert_eq!(cfg.setup.position.area_x, 100);
+        assert_eq!(cfg.setup.position.area_y, -50);
+        assert_eq!(cfg.setup.position.area_w, 20_000);
+        assert_eq!(cfg.setup.position.area_h, 300);
+        let fixed = cfg.setup.position.fixed.expect("fixed point");
+        assert_eq!((fixed.x, fixed.y), (10, -20_000));
+        assert_eq!(
+            (
+                cfg.setup.position.points[0].x,
+                cfg.setup.position.points[0].y
+            ),
+            (1, 2)
+        );
+        // Booleans parse leniently too: a hand edit
+        // writing `dark_theme = "false"` or `play_sounds = 1`
+        // failed the whole parse and dropped every setting.
+        let text = "version = 1\n[repeat]\nlimit_clicks = \"yes\"\nlimit_time = 0\n[position]\nreturn_cursor = \"OFF\"\nstop_on_move = 1\n[app]\ndark_theme = \"false\"\nplay_sounds = \"True\"\nalways_on_top = \"on\"\n";
+        let cfg = parse_config(text).expect("lenient-bool config parses");
+        assert!(cfg.setup.repeat.limit_clicks);
+        assert!(!cfg.setup.repeat.limit_time);
+        assert!(!cfg.setup.position.return_cursor);
+        assert!(cfg.setup.position.stop_on_move);
+        assert!(!cfg.app.dark_theme);
+        assert!(cfg.app.play_sounds);
+        assert!(cfg.app.always_on_top);
+        // Quoted digits are the same hand edit combined:
+        // `dark_theme = "1"` failed the whole parse while
+        // both `dark_theme = 1` and `dark_theme = "true"`
+        // parsed.
+        let text = "version = 1\n[app]\ndark_theme = \"1\"\nplay_sounds = \" 0 \"\n";
+        let cfg = parse_config(text).expect("quoted-digit bool config parses");
+        assert!(cfg.app.dark_theme);
+        assert!(!cfg.app.play_sounds);
+        assert!(parse_config("version = 1\n[app]\ndark_theme = 2.0\n").is_none());
+        assert!(parse_config("version = 1\n[app]\ndark_theme = \"0.5\"\n").is_none());
+        // A value that is none of those still fails visibly
+        // instead of guessing.
+        assert!(parse_config("version = 1\n[app]\ndark_theme = \"maybe\"\n").is_none());
+        assert!(parse_config("version = 1\n[app]\ndark_theme = \"2\"\n").is_none());
+        // A key target's virtual-key code is a u32 count too:
+        // a float or negative hand edit there must reach the
+        // clamp (which resets an out-of-range key to the
+        // default) instead of failing the whole parse.
+        let text = "version = 1\n[click]\nbutton = { key = 65.0 }\ntrigger = { key = -1 }\n";
+        let cfg = parse_config(text).expect("float-key config parses");
+        assert_eq!(cfg.setup.click.target, PressTarget::Key { key: 65 });
+        assert_eq!(cfg.setup.click.trigger, PressTarget::Mouse(ClickButton::X2));
+        // Float fields parse leniently too: a hand
+        // edit quoting one (`interval_ms = "250"`) failed the
+        // whole parse and dropped every setting to defaults,
+        // like the quoted booleans above.
+        let text = "version = 1\n[click]\ninterval_ms = \"250\"\nhold_ms = \" 12.5 \"\n[random]\njitter_percent = \"25\"\n[app]\nwindow_w = \"960\"\n";
+        let cfg = parse_config(text).expect("quoted-float config parses");
+        assert_eq!(cfg.setup.click.interval_ms, 250.0);
+        assert_eq!(cfg.setup.click.hold_ms, 12.5);
+        assert_eq!(cfg.setup.random.jitter_percent, 25.0);
+        assert_eq!(cfg.app.window_w, 960.0);
+        // A quoted value that is not a number still fails
+        // visibly instead of guessing.
+        assert!(parse_config("version = 1\n[click]\ninterval_ms = \"fast\"\n").is_none());
+        // Counts parse quoted too, and the
+        // version gate itself was strict: `count = "100"` or
+        // `version = "1"` / `1.0` failed the whole parse and
+        // dropped every setting, like the quoted floats.
+        let text = "version = \"1\"\n[repeat]\ncount = \"100\"\n[random]\nburst_clicks = \" 5 \"\n[app]\nsession_clicks = \"12345\"\n";
+        let cfg = parse_config(text).expect("quoted-count config parses");
+        assert_eq!(cfg.setup.repeat.count, 100);
+        assert_eq!(cfg.setup.random.burst_clicks, 5);
+        assert_eq!(cfg.app.session_clicks, 12345);
+        assert!(parse_config("version = 1.0\n").is_some());
+        // A quoted count that is not a number, and a quoted
+        // mismatched version, still fail visibly.
+        assert!(parse_config("version = 1\n[repeat]\ncount = \"many\"\n").is_none());
+        assert!(parse_config("version = \"99\"\n").is_none());
+        // Coordinates parse quoted too, like the counts and
+        // floats above.
+        let text = "version = 1\n[position]\narea_x = \"100\"\narea_y = \" -50.0 \"\nfixed = { x = \"10\", y = \"-9999999999\" }\npoints = [{ x = \"1\", y = 2 }]\n";
+        let cfg = parse_config(text).expect("quoted-coordinate config parses");
+        assert_eq!(cfg.setup.position.area_x, 100);
+        assert_eq!(cfg.setup.position.area_y, -50);
+        let fixed = cfg.setup.position.fixed.expect("fixed point");
+        assert_eq!((fixed.x, fixed.y), (10, -20_000));
+        assert_eq!(cfg.setup.position.points[0].x, 1);
+        assert!(parse_config("version = 1\n[position]\narea_x = \"left\"\n").is_none());
+        // The window name parses unquoted too: a hand edit
+        // writing it bare failed the whole parse and dropped
+        // every setting to defaults.
+        let cfg = parse_config("version = 1\n[app]\nauto_switch_window = 123\n")
+            .expect("numeric window-name config parses");
+        assert_eq!(cfg.app.auto_switch_window, "123");
+        // A date-shaped name is TOML's datetime type, not a
+        // number; it reads as its written form.
+        let cfg = parse_config("version = 1\n[app]\nauto_switch_window = 2026-12-24\n")
+            .expect("datetime window-name config parses");
+        assert_eq!(cfg.app.auto_switch_window, "2026-12-24");
+        // Points written as an [x, y] pair parse (serde reads
+        // the struct from a sequence), but so did a one-element
+        // `fixed = [100]`: the missing y silently defaulted to
+        // 0, parking the fixed spot on the top edge with no
+        // sign anything was wrong. A point is a table or an
+        // exact pair; any other length fails visibly.
+        let text = "version = 1\n[position]\nfixed = [100, \"-50.0\"]\npoints = [[1, 2], { x = 3, y = 4 }]\n";
+        let cfg = parse_config(text).expect("pair-point config parses");
+        let fixed = cfg.setup.position.fixed.expect("fixed point");
+        assert_eq!((fixed.x, fixed.y), (100, -50));
+        assert_eq!(cfg.setup.position.points.len(), 2);
+        assert_eq!(
+            (
+                cfg.setup.position.points[0].x,
+                cfg.setup.position.points[0].y
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            (
+                cfg.setup.position.points[1].x,
+                cfg.setup.position.points[1].y
+            ),
+            (3, 4)
+        );
+        // A pair that is not two numbers still fails visibly.
+        assert!(parse_config("version = 1\n[position]\nfixed = [100]\n").is_none());
+        assert!(parse_config("version = 1\n[position]\npoints = [[\"left\", 2]]\n").is_none());
+        // A lone point for the list — one table or one flat
+        // pair instead of a list of them — is the same hand
+        // edit `fixed` already accepts; it failed the whole
+        // parse and dropped every setting to defaults.
+        let cfg = parse_config("version = 1\n[position]\npoints = { x = 7, y = 8 }\n")
+            .expect("lone-table points config parses");
+        assert_eq!(cfg.setup.position.points.len(), 1);
+        assert_eq!(
+            (
+                cfg.setup.position.points[0].x,
+                cfg.setup.position.points[0].y
+            ),
+            (7, 8)
+        );
+        let cfg = parse_config("version = 1\n[position]\npoints = [7, \"8\"]\n")
+            .expect("flat-pair points config parses");
+        assert_eq!(cfg.setup.position.points.len(), 1);
+        assert_eq!(
+            (
+                cfg.setup.position.points[0].x,
+                cfg.setup.position.points[0].y
+            ),
+            (7, 8)
+        );
+        // A flat list that is not one exact pair still fails.
+        assert!(parse_config("version = 1\n[position]\npoints = [7]\n").is_none());
+        assert!(parse_config("version = 1\n[position]\npoints = [7, 8, 9]\n").is_none());
+        // Same for a table missing a coordinate: `{ x = 100 }`
+        // silently defaulted y to 0 (the struct-level serde
+        // default), parking the spot on the top edge exactly
+        // like the one-element pair above. Both coordinates
+        // are required, in every point shape.
+        assert!(parse_config("version = 1\n[position]\nfixed = { x = 100 }\n").is_none());
+        assert!(parse_config("version = 1\n[position]\nfixed = { y = 100 }\n").is_none());
+        assert!(parse_config("version = 1\n[position]\nfixed = {}\n").is_none());
+        assert!(parse_config("version = 1\n[position]\npoints = [{ x = 1 }]\n").is_none());
+        assert!(parse_config("version = 1\n[position]\npoints = { x = 1 }\n").is_none());
+        // Spellings past plain decimal are not guessed at:
+        // a fractional count must not silently truncate to a
+        // different count, and quoted radix / digit-separator
+        // / float-digit forms fail visibly like any other
+        // unknown value.
+        assert!(parse_config("version = 1\n[repeat]\ncount = 100.9\n").is_none());
+        assert!(parse_config("version = 1\n[repeat]\ncount = \"100.9\"\n").is_none());
+        assert!(parse_config("version = 1\n[position]\narea_x = 100.9\n").is_none());
+        assert!(parse_config("version = 1\n[repeat]\ncount = \"0x64\"\n").is_none());
+        assert!(parse_config("version = 1\n[repeat]\ncount = \"1_000\"\n").is_none());
+        assert!(parse_config("version = 1\n[app]\ndark_theme = \"0x1\"\n").is_none());
+        assert!(parse_config("version = 1\n[app]\ndark_theme = \"1.00\"\n").is_none());
+    }
+
+    #[test]
     fn file_name_decodes_to_the_expected_name() {
         assert_eq!(config_file_name(), "klick.toml");
     }
@@ -810,6 +1760,22 @@ dark_theme = true
         assert!(cfg.setup.click.interval_ms.is_finite());
         assert!(cfg.setup.random.jitter_percent.is_finite());
         assert!((1.0..=3_600_000.0).contains(&cfg.setup.click.interval_ms));
+    }
+
+    #[test]
+    fn set_cps_ignores_non_finite() {
+        let mut p = Profile::default();
+        p.set_cps(10.0);
+        assert_eq!(p.click.interval_ms, 100.0);
+        p.set_cps(f64::NAN);
+        assert_eq!(p.click.interval_ms, 100.0);
+        p.set_cps(f64::INFINITY);
+        assert_eq!(p.click.interval_ms, 100.0);
+        // The slowest interval the app allows (one hour) must
+        // round-trip through CPS: flooring at 0.05 CPS snapped
+        // it to 20 s, 180x faster, on any per-second edit.
+        p.set_cps(1000.0 / 3_600_000.0);
+        assert!((p.click.interval_ms - 3_600_000.0).abs() < 1.0);
     }
 
     #[test]
@@ -837,6 +1803,37 @@ dark_theme = true
     }
 
     #[test]
+    fn clamp_resets_modifier_keys() {
+        // Capture filters modifiers out, so the app never
+        // injects one and the emergency-chord check can trust
+        // the OS modifier table — but a hand-edited
+        // `{ key = 160 }` (LShift) passed the 1..=0xFF clamp
+        // as target and trigger alike, injecting Shift on
+        // every click. Modifier VKs reset to the defaults
+        // like out-of-range keys; a plain key stays. Mouse-
+        // button VKs (0x01/02/04/05/06) reset too: capture
+        // stores those as the Mouse variant, never Key, so a
+        // hand-edited `{ key = 1 }` would inject a mouse VK
+        // as INPUT_KEYBOARD and its trigger code (0x100+vk)
+        // could never match the mouse hook's button code.
+        for vk in [
+            0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3,
+            0xA4, 0xA5,
+        ] {
+            let mut p = Profile::default();
+            p.click.target = PressTarget::Key { key: vk };
+            p.click.trigger = PressTarget::Key { key: vk };
+            p.clamp();
+            assert_eq!(p.click.target, PressTarget::default(), "target {vk:#X}");
+            assert_eq!(p.click.trigger, default_trigger_target(), "trigger {vk:#X}");
+        }
+        let mut p = Profile::default();
+        p.click.target = PressTarget::Key { key: 0x41 };
+        p.clamp();
+        assert_eq!(p.click.target, PressTarget::Key { key: 0x41 });
+    }
+
+    #[test]
     fn clamp_snaps_whole_number_fields() {
         // A typed 0.4 must not display as "0" (off) while on.
         let mut p = Profile::default();
@@ -859,6 +1856,28 @@ dark_theme = true
         assert!(!should_rotate_backup(Some(b"version = 99\n")));
         assert!(!should_rotate_backup(Some(&[0xFF, 0xFE, 0x00])));
         assert!(!should_rotate_backup(None));
+        // A main the loader accepts (UTF-16 / UTF-8 BOM hand
+        // edit) is a good main: it must rotate into .bak like
+        // any other, not be treated as corrupt and leave the
+        // backup a generation stale.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(good.as_bytes());
+        assert!(should_rotate_backup(Some(&bom)));
+        for le in [true, false] {
+            let mut utf16: Vec<u8> = if le {
+                vec![0xFF, 0xFE]
+            } else {
+                vec![0xFE, 0xFF]
+            };
+            for unit in good.encode_utf16() {
+                utf16.extend_from_slice(&if le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            assert!(should_rotate_backup(Some(&utf16)), "le={le}");
+        }
     }
 
     #[test]
@@ -872,15 +1891,125 @@ dark_theme = true
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&base).unwrap();
+        // A pre-existing file at the old fixed probe name is
+        // not ours to truncate or delete: the probe name is
+        // per-process, so this file survives the check (and a
+        // second instance's probe can never collide either).
+        std::fs::write(base.join("klick.toml.probe"), b"keep me").unwrap();
         assert!(dir_writable(&base), "a real temp dir is writable");
-        // The probe file must not be left behind.
-        assert!(!base.join("klick.toml.probe").exists());
+        assert_eq!(
+            std::fs::read(base.join("klick.toml.probe")).unwrap(),
+            b"keep me"
+        );
         // A missing dir and a file-as-dir both fail the probe,
         // so the fallback chain moves on to temp.
         assert!(!dir_writable(&base.join("missing")));
         let file = base.join("a-file");
         std::fs::write(&file, b"x").unwrap();
         assert!(!dir_writable(&file));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_temp_names_are_per_process() {
+        // The probe got a per-process name so a second
+        // instance (or a pre-existing file) never collides;
+        // the save temps match: a fixed
+        // "klick.toml.tmp" is truncated then renamed away on
+        // every save, and two unguarded instances saving at
+        // once share (and move) each other's temp.
+        let path = std::path::Path::new("klick.toml");
+        let pid = std::process::id();
+        assert_eq!(
+            save_tmp_path(path, "toml.tmp"),
+            std::path::PathBuf::from(format!("klick.toml.tmp.{pid}"))
+        );
+        assert_eq!(
+            save_tmp_path(path, "toml.bak.tmp"),
+            std::path::PathBuf::from(format!("klick.toml.bak.tmp.{pid}"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_temp_and_probe_never_truncate_through_a_symlink() {
+        // Per-process names are still predictable: a symlink
+        // planted (or left) at the temp/probe path made
+        // File::create / fs::write truncate the LINK TARGET,
+        // then the rename/delete removed the link — an
+        // unrelated file destroyed by a settings save.
+        let base = std::env::temp_dir().join(format!(
+            "klick-symlink-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let tmp = save_tmp_path(&base.join("klick.toml"), "toml.tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        write_synced(&tmp, b"settings").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"settings");
+        assert!(!tmp.symlink_metadata().unwrap().file_type().is_symlink());
+        // Same for the writability probe path.
+        let probe = base
+            .join(config_file_name())
+            .with_extension(format!("toml.probe.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &probe).unwrap();
+        assert!(dir_writable(&base));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn capped_read_rejects_oversized_files() {
+        let base = std::env::temp_dir().join(format!(
+            "klick-capped-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("big.toml");
+        std::fs::write(&file, vec![b'x'; 100]).unwrap();
+        // Exactly at the cap reads; one byte over is refused
+        // whole, never truncated into a half-parse.
+        assert_eq!(read_capped(&file, 100).map(|b| b.len()), Some(100));
+        assert_eq!(read_capped(&file, 99), None);
+        assert_eq!(read_text_capped(&file, 99), None);
+        assert_eq!(read_capped(&base.join("missing.toml"), 100), None);
+        // A hand edit saved as UTF-16 (Notepad's "Unicode")
+        // must still load: strict UTF-8 rejected the whole
+        // file and dropped every setting to defaults.
+        for (bom, le) in [([0xFF, 0xFE], true), ([0xFE, 0xFF], false)] {
+            let mut bytes = bom.to_vec();
+            for u in "version = 1\n".encode_utf16() {
+                bytes.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            std::fs::write(&file, &bytes).unwrap();
+            assert_eq!(
+                read_text_capped(&file, 100).as_deref(),
+                Some("version = 1\n"),
+                "UTF-16 le={le} config reads"
+            );
+        }
+        // A UTF-8 BOM (Notepad/PowerShell "UTF-8 with BOM")
+        // must not reach the TOML parser either: it rejects
+        // the leading U+FEFF and every setting drops.
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"version = 1\n");
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            read_text_capped(&file, 100).as_deref(),
+            Some("version = 1\n"),
+            "UTF-8 BOM config reads"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -937,6 +2066,31 @@ dark_theme = true
         sanitize_window(&mut cfg.app);
         assert!(cfg.app.auto_switch_window.chars().count() <= 128);
         assert!(!cfg.app.auto_switch_window.contains('\u{7}'));
+        // Bidi overrides, invisible format/tag chars, line
+        // separators and blank fillers are not controls, so
+        // they passed through: the status line then renders
+        // reordered/blank, and the name can never match the
+        // profile it claims to load. ZWNJ/ZWJ and variation
+        // selectors stay — real titles (Persian, emoji) need
+        // them.
+        cfg.app.auto_switch_window =
+            "Ga\u{202e}me\u{200b}\u{2028}\u{3164}\u{e0041}\u{feff}\u{200c}\u{fe0f}".to_string();
+        sanitize_window(&mut cfg.app);
+        assert_eq!(cfg.app.auto_switch_window, "Game\u{200c}\u{fe0f}");
+        // Space-like whitespace (tab, NBSP, ideographic space)
+        // becomes a plain space: title matching collapses it
+        // to a space, but the profile lookup mapped it to
+        // '_', so a pasted "Genshin\u{a0}Impact" matched the
+        // window yet never found the "Genshin Impact" profile
+        // until a restart re-sanitized the name.
+        cfg.app.auto_switch_window = "Genshin\t\u{a0}Impact\u{3000}II".to_string();
+        sanitize_window(&mut cfg.app);
+        assert_eq!(cfg.app.auto_switch_window, "Genshin  Impact II");
+        // The UI field sanitizes through the same function, so
+        // the live name never differs from the saved/loaded one.
+        let mut typed = "Ga\u{200b}me\u{a0}II".to_string();
+        sanitize_auto_switch_name(&mut typed);
+        assert_eq!(typed, "Game II");
     }
 
     #[test]
@@ -954,6 +2108,25 @@ dark_theme = true
             let back: ConfigFile = toml::from_str(&text).unwrap();
             assert_eq!(back.app.auto_switch_window, cfg.app.auto_switch_window);
         }
+    }
+
+    #[test]
+    fn save_always_writes_this_builds_version() {
+        // prepare_for_save sanitizes whatever a caller hands
+        // in; a config carrying a foreign version must not be
+        // written back as-is, or the next launch's version
+        // gate rejects the file this build just saved and
+        // every setting drops to defaults. Profile saving
+        // already forces the version the same way.
+        let cfg = ConfigFile {
+            version: 99,
+            ..Default::default()
+        };
+        let prepared = prepare_for_save(&cfg);
+        assert_eq!(prepared.version, CONFIG_VERSION);
+        // And the written form parses back through the gate.
+        let text = toml::to_string_pretty(&prepared).unwrap();
+        assert!(parse_config(&text).is_some());
     }
 
     #[test]
