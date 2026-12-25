@@ -833,6 +833,43 @@ fn snapshots() {
         lock_write(&a.shared.config).app.dark_theme = false;
     });
     shot("settings", w, h, |a| a.tab = Tab::Settings);
+    // Update surface states: banner over the Clicker tab and
+    // the notes dialog, with a release shaped like a real one.
+    let mock_release = || {
+        crate::update::Release {
+        version: "0.5.0".into(),
+        notes: "## What's different since 0.4.2\n\n### Added\n\n- **Faster start:** the window opens sooner.\n- **New preset:** one more rhythm.\n\n### Fixed\n\n- **Tray icon:** no longer doubles after sleep.".into(),
+        html_url: crate::update::RELEASES_PAGE.into(),
+        asset: Some(crate::update::ReleaseAsset {
+            name: "Klick.exe".into(),
+            url: "https://github.com/iK4w4/Klick/releases/download/v0.5.0/Klick.exe".into(),
+            size: 6_400_000,
+            sha256: Some("a".repeat(64)),
+        }),
+        draft: false,
+        prerelease: false,
+    }
+    };
+    shot("update_banner", w, h, |a| {
+        a.update.set_status_for_test(
+            crate::update::UpdateStatus::Available(mock_release()),
+            false,
+        );
+    });
+    shot("update_dialog", w, h, |a| {
+        a.update
+            .set_status_for_test(crate::update::UpdateStatus::Available(mock_release()), true);
+    });
+    shot("update_downloading", w, h, |a| {
+        a.update.set_status_for_test(
+            crate::update::UpdateStatus::Downloading {
+                release: mock_release(),
+                done: 3_200_000,
+                total: 6_400_000,
+            },
+            true,
+        );
+    });
     shot("capture", w, h, |a| {
         a.capture = Some((Instant::now(), true))
     });

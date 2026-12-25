@@ -865,6 +865,17 @@ pub struct AppSettings {
     /// Speed is edited as an interval (ms) instead of clicks per second.
     #[serde(deserialize_with = "de_bool")]
     pub speed_as_interval: bool,
+    /// Check GitHub for a newer Klick on start. Check-only:
+    /// nothing ever installs without the user's click in the
+    /// update dialog. On by default; an old settings file
+    /// without the key reads as on.
+    #[serde(deserialize_with = "de_bool")]
+    pub check_for_updates: bool,
+    /// The update version dismissed with Later: that version
+    /// stops banner-asking (Settings still shows it); a newer
+    /// one asks again. Empty when nothing was dismissed.
+    #[serde(deserialize_with = "de_string")]
+    pub update_dismissed: String,
     /// Compatibility fields only: the frame is fixed (960x660,
     /// work-area-clamped on small displays) and saved sizes are
     /// ignored on load. The UI keeps these truthful with the
@@ -892,6 +903,8 @@ impl Default for AppSettings {
             always_on_top: false,
             dark_theme: true,
             speed_as_interval: false,
+            check_for_updates: true,
+            update_dismissed: String::new(),
             window_w: 0.0,
             window_h: 0.0,
         }
@@ -1505,6 +1518,24 @@ order = "RANDOM"
         let text = "version = 1\n[click]\nbutton = \"-\"\n";
         let cfg = parse_config(text).expect("minus-key config parses");
         assert_eq!(cfg.setup.click.target, PressTarget::Key { key: 0xBD });
+    }
+
+    #[test]
+    fn old_config_without_update_keys_defaults_check_on() {
+        // A 0.4.1 settings file has no update keys: the check
+        // defaults on, nothing is dismissed, and the rest of
+        // the file still loads exactly as before.
+        let text = "version = 1\n[app]\ndark_theme = false\nstart_minimized = true\n";
+        let cfg = parse_config(text).expect("old config parses");
+        assert!(cfg.app.check_for_updates);
+        assert_eq!(cfg.app.update_dismissed, "");
+        assert!(!cfg.app.dark_theme);
+        assert!(cfg.app.start_minimized);
+        // Explicit off / dismissed round-trip through TOML.
+        let text = "version = 1\n[app]\ncheck_for_updates = false\nupdate_dismissed = \"0.5.0\"\n";
+        let cfg = parse_config(text).expect("update keys parse");
+        assert!(!cfg.app.check_for_updates);
+        assert_eq!(cfg.app.update_dismissed, "0.5.0");
     }
 
     #[test]

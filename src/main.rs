@@ -19,6 +19,7 @@ mod stats;
 mod system;
 mod tray;
 mod ui;
+mod update;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -62,7 +63,12 @@ fn main() -> eframe::Result<()> {
         use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
         let restarted = has_flag(std::env::args_os().skip(1), "--restarted", false);
-        let mut attempts = if restarted { 300 } else { 1 };
+        // The copy an update just installed (or a rollback just
+        // restored) spawns while the previous copy is still
+        // closing: same wait as an admin restart, so the
+        // handoff never ends with no Klick running.
+        let updated = has_flag(std::env::args_os().skip(1), update::UPDATED_ARG, false);
+        let mut attempts = if restarted || updated { 300 } else { 1 };
         loop {
             // SAFETY: CreateMutexW with a static wide name; the handle is
             // intentionally leaked so the mutex stays held for the process.
@@ -89,8 +95,8 @@ fn main() -> eframe::Result<()> {
                     attempts -= 1;
                     if attempts == 0 {
                         system::signal_running_copy();
-                        diag::log(if restarted {
-                            "Klick: the previous copy did not close in time; admin restart given up"
+                        diag::log(if restarted || updated {
+                            "Klick: the previous copy did not close in time; restart given up"
                         } else {
                             "Klick: already running; showed the running copy"
                         });
@@ -102,6 +108,30 @@ fn main() -> eframe::Result<()> {
         }
         show_listener_warning = system::listen_for_show_requests();
         system::disable_power_throttling();
+        // With the single-instance claim held, count this start
+        // against a pending update: a new exe that never
+        // reaches its first logic pass rolls back to the
+        // previous one after a few tries. A second launch
+        // beside a running copy never reaches here, so it can
+        // never trigger a rollback under it.
+        if let Ok(exe) = std::env::current_exe() {
+            if update::update_launch_attempt(&exe) {
+                diag::log("Klick: update did not start; rolled back to the previous version");
+                match update::relaunch_updated(&exe) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        // The exe on disk is the restored copy;
+                        // running this failed build instead would
+                        // also misreport the rollback. Exit: the
+                        // next manual open starts the old exe.
+                        diag::log(&format!(
+                            "Klick: rollback reopen failed ({e}); closing so the restored copy opens next"
+                        ));
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     // Per-monitor DPI awareness before any window exists, so fixed
@@ -114,7 +144,19 @@ fn main() -> eframe::Result<()> {
         );
     }
 
-    let cfg = config::load_config();
+    let mut cfg = config::load_config();
+    // A version that just rolled back is not offered again on
+    // this start: dismiss it (Settings can still check by hand).
+    #[cfg(windows)]
+    let rolled_back = std::env::current_exe()
+        .ok()
+        .and_then(|exe| update::take_rolled_back_notice(&exe));
+    #[cfg(not(windows))]
+    let rolled_back: Option<String> = None;
+    if let Some(failed) = &rolled_back {
+        cfg.app.update_dismissed = failed.clone();
+        let _ = config::save_config(&cfg);
+    }
     // `--tray` is passed by the Start-with-Windows entry.
     let launched_to_tray = has_flag(std::env::args_os().skip(1), "--tray", true);
     ui::LAUNCH_TO_TRAY.store(launched_to_tray, Ordering::SeqCst);
@@ -127,6 +169,16 @@ fn main() -> eframe::Result<()> {
     ui::set_initial_window(fixed_size);
 
     let shared = Arc::new(state::SharedState::new(cfg));
+    // A rollback just restored this copy: say so plainly, once.
+    // First warning wins, so this goes before the listener
+    // warning: the notice is consumed by reading it and must
+    // not be silently dropped.
+    if let Some(failed) = &rolled_back {
+        shared.set_startup_warning(format!(
+            "Update {failed} did not start, so Klick went back to {}. Your settings and profiles were not changed.",
+            update::CURRENT_VERSION
+        ));
+    }
     #[cfg(windows)]
     if let Some(warning) = show_listener_warning.take() {
         shared.set_startup_warning(warning);

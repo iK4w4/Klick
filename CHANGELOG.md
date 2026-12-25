@@ -5,6 +5,27 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-25
+
+### Added
+
+- **Auto-update:** Klick checks GitHub for a newer version on start (Settings can turn the check off, and About has a Check for updates button); a banner shows what changed, and nothing ever installs without your click in the update dialog.
+- **Verified installs:** the downloaded exe is checked against the SHA-256 checksum GitHub publishes for it before anything is replaced, a mismatch or a missing checksum refuses the install, and your settings and profiles beside the exe are never touched.
+- **Rollback:** if a new version fails to start three times in a row, Klick restores the previous exe by itself and tells you plainly; installing also waits until clicking has stopped, so the exe is never swapped under a run.
+
+### Fixed
+
+- **Cancelling a download:** cancelling no longer leaves a phantom download running forever with the dialog and checks blocked, and a failed install cannot flip back to installing on the next check.
+- **Installed but could not reopen:** if the new version cannot reopen itself, Klick now says so and can still be closed normally instead of refusing to quit.
+- **Rollback copy kept longer:** the previous exe is only deleted after the new version has run healthily for a few seconds and that is recorded, so a crash right after starting still rolls back.
+- **Update markers:** the small files that guard an install are written atomically, so a crash or power loss cannot tear one and silently drop rollback protection; a launch count that cannot be saved rolls back instead of retrying forever.
+- **Redirect safety:** if Windows cannot be told to stop following redirects itself, the update check refuses instead of letting a redirect leave the allowed GitHub addresses unchecked.
+- **Unusable releases refused early:** a release with no checksum or an implausible size is refused before downloading, not after.
+- **After a rollback:** the version that failed is not offered again on the same start, its notice is never silently dropped behind another warning, and if the restored copy cannot reopen, Klick closes so the next open starts it instead of running the failed build.
+- **Update checks answered:** pressing Check for updates during the automatic startup check now shows that check's answer, even when it fails.
+- **Restart as administrator:** restarting as administrator during the installing seconds now waits plainly instead of spawning a copy and silently losing the restart.
+- **Leftovers cleaned:** the staging folder and staged file are removed on cancel and failure paths too, and a dangling link at the rollback path no longer blocks every future update.
+
 ## [0.4.1] - 2026-12-24
 
 ### Added

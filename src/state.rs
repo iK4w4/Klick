@@ -126,6 +126,10 @@ pub struct SharedState {
     pub auto_stop_reason: RwLock<Option<String>>,
     /// A real quit was requested; no close path may be swallowed.
     pub exit_requested: AtomicBool,
+    /// An update swap has claimed the exe: no run may start
+    /// until it is released, so the exe is never swapped under
+    /// a run that began in the check-to-swap window.
+    update_installing: AtomicBool,
     /// Emergency-hotkey registration failure (another app owns it).
     pub hotkey_conflict: RwLock<Option<String>>,
     /// A background thread failed to spawn (engine, trigger
@@ -183,6 +187,7 @@ impl SharedState {
             start_mode: AtomicU8::new(0),
             emergency: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            update_installing: AtomicBool::new(false),
             auto_stop_reason: RwLock::new(None),
             hotkey_conflict: RwLock::new(None),
             startup_warning: RwLock::new(None),
@@ -204,7 +209,10 @@ impl SharedState {
     fn begin(&self, by_hold: bool) -> bool {
         let started = {
             let _transition = lock_mutex(&self.transition);
-            if self.exit_requested() || self.is_running() {
+            if self.exit_requested()
+                || self.is_running()
+                || self.update_installing.load(Ordering::SeqCst)
+            {
                 false
             } else {
                 self.hold_started.store(by_hold, Ordering::SeqCst);
@@ -512,6 +520,25 @@ impl SharedState {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Claim the exe for an update swap, under the same lock
+    /// that starts runs: either a run is already live (claim
+    /// refused) or no run can start until `release_update_install`.
+    pub fn claim_update_install(&self) -> bool {
+        let _transition = lock_mutex(&self.transition);
+        if self.exit_requested()
+            || self.is_running()
+            || self.update_installing.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.update_installing.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn release_update_install(&self) {
+        self.update_installing.store(false, Ordering::SeqCst);
+    }
+
     /// Request exit and stop any live run. Returns true when a
     /// run actually flipped off.
     pub fn request_exit(&self) -> bool {
@@ -619,6 +646,24 @@ mod tests {
         shared.start();
         assert!(!shared.is_running());
         assert!(lock_mutex(&shared.stats).run_started.is_none());
+    }
+
+    #[test]
+    fn update_install_claim_and_run_exclude_each_other() {
+        // Claim first: no run may start during the swap.
+        let s = SharedState::new(ConfigFile::default());
+        assert!(s.claim_update_install());
+        assert!(!s.claim_update_install());
+        s.start();
+        assert!(!s.is_running());
+        s.release_update_install();
+        s.start();
+        assert!(s.is_running());
+        // Run first: the claim is refused until it stops.
+        assert!(!s.claim_update_install());
+        s.stop(None);
+        assert!(s.claim_update_install());
+        s.release_update_install();
     }
 
     #[test]

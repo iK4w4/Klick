@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/Klick/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Klick" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~6.1_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~6.2_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
 </p>
 
@@ -25,16 +25,16 @@
 
 ## Screenshots
 
-![Clicker tab, dark theme](screenshots/clicker_dark.png?v=041)
+![Clicker tab, dark theme](screenshots/clicker_dark.png?v=042)
 *Clicker — set the speed, pick the button, press START*
 
-![Advanced tab](screenshots/advanced.png?v=041)
+![Advanced tab](screenshots/advanced.png?v=042)
 *Advanced — rhythm, timing, breaks and pointer*
 
-![Profiles tab](screenshots/profiles.png?v=041)
+![Profiles tab](screenshots/profiles.png?v=042)
 *Profiles — saved setups and auto profile switch*
 
-![Settings tab](screenshots/settings.png?v=041)
+![Settings tab](screenshots/settings.png?v=042)
 *Settings — theme, tray, startup and input check*
 
 ## Download
@@ -62,11 +62,12 @@ Set the speed, press START, or tap the hotkey (Mouse 5 by default) anywhere. Tap
 - If the app in front runs as administrator, Windows blocks the clicks; Klick notices and offers a one-click restart as administrator.
 - Fixed-size 960 × 660 window with no resize grips, maximize or fullscreen button; on a display too small for that frame it uses the largest fixed size that fits whole, and it re-checks that fit when the monitor, scaling or taskbar space changes.
 - Dark and light themes, always on top, tray icon (left click shows the window; the menu has Show/Hide and Exit), start with Windows, start in the tray, sounds on start and stop.
+- Updates check themselves on start (can be turned off in Settings): when a newer Klick is out, a banner shows what changed, and installing only ever happens on your click. The download is verified against its SHA-256 checksum before anything is replaced, and if a new version fails to start, Klick goes back to the previous one by itself.
 - Clicker, Advanced and Profiles settings are locked while a run is active, so a run cannot click the app's own switches.
 
 ## Where your data lives
 
-Settings are saved automatically to `klick.toml` next to the exe when that folder is writable, otherwise to `%LOCALAPPDATA%\Klick\`. Named profiles live in a `profiles\` folder beside it. A `.bak` copy is kept for recovery, and a small log sits next to the settings file. Nothing leaves your machine.
+Settings are saved automatically to `klick.toml` next to the exe when that folder is writable, otherwise to `%LOCALAPPDATA%\Klick\`. Named profiles live in a `profiles\` folder beside it. A `.bak` copy is kept for recovery, and a small log sits next to the settings file. Nothing leaves your machine except the update check, which only asks GitHub for the latest release number and, when you click Install, downloads that release.
 
 ## Build from source
 
@@ -81,7 +82,7 @@ The binary is `target\release\klick.exe`.
 
 ## Security
 
-Klick is fully offline: no network calls, no accounts, no telemetry. It only sends the mouse and keyboard input you set it to send, on your own machine. See [SECURITY.md](SECURITY.md) for how to report a problem.
+Klick has no accounts and no telemetry. Its only network use is the update check against GitHub's public releases (can be turned off in Settings); nothing installs without your click, and the download is verified against its SHA-256 checksum before anything is replaced. Otherwise it only sends the mouse and keyboard input you set it to send, on your own machine. See [SECURITY.md](SECURITY.md) for how to report a problem.
 
 ## Credits
 

@@ -21,7 +21,10 @@
 #[cfg(test)]
 mod snapshot;
 pub mod theme;
+mod update_ui;
 pub mod widgets;
+
+use update_ui::{UpdateEvent, UpdateUi};
 
 use crate::config::{
     AppSettings, ClickButton, ClickMode, ClickType, JitterDist, Point, PointOrder, PositionMode,
@@ -537,6 +540,16 @@ pub struct App {
     /// of the next Profiles draw so the saved list and notice
     /// refresh in the same frame the action lands.
     pending_profile_action: Option<ProfileAction>,
+    /// Update check/install surface (banner, dialog, worker).
+    update: UpdateUi,
+    /// The startup update check has been kicked off (once).
+    update_check_started: bool,
+    /// Healthy-start confirmation for a just-installed update:
+    /// when the first logic pass ran; confirmation (and the
+    /// rollback copy's deletion) waits until the app has run
+    /// healthily for a few seconds, not just reached logic.
+    update_confirm_since: Option<Instant>,
+    update_confirmed: bool,
 }
 
 /// Windows system fonts used only for glyphs the bundled
@@ -753,6 +766,10 @@ impl App {
             profile_notice: None,
             profile_armed: None,
             pending_profile_action: None,
+            update: UpdateUi::default(),
+            update_check_started: false,
+            update_confirm_since: None,
+            update_confirmed: false,
         }
     }
 
@@ -765,6 +782,19 @@ impl App {
     // ------------------------------------------------------------------
 
     fn exit_app(&mut self, ctx: &egui::Context) {
+        // A download cancels cleanly (bytes live in memory);
+        // the verify/swap seconds refuse quit instead of
+        // stranding a half-installed update.
+        if matches!(
+            self.update.status(),
+            crate::update::UpdateStatus::Verifying { .. }
+                | crate::update::UpdateStatus::Installing { .. }
+        ) {
+            self.say("The update is installing — one moment.");
+            self.show_window(ctx);
+            return;
+        }
+        self.update.cancel_download();
         self.shared.request_exit();
         self.disarm_capture();
         engine::release_all_buttons(&self.shared);
@@ -774,6 +804,57 @@ impl App {
         self.shared.auto_restore();
         self.save_now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Act on what the update surface decided. Installing is
+    /// re-checked against a live run here too: the dialog
+    /// button is disabled while running, but a run can start
+    /// between the frame that drew it and the click landing.
+    fn handle_update_event(&mut self, ctx: &egui::Context, event: UpdateEvent) {
+        match event {
+            UpdateEvent::Installed(exe) => {
+                // Save first (settings/profiles untouched by the
+                // swap itself), reopen the new exe, then close:
+                // it waits for this copy to free the
+                // single-instance claim.
+                self.save_now();
+                match crate::update::relaunch_updated(&exe) {
+                    Ok(()) => {
+                        self.update.finish_install();
+                        self.exit_app(ctx);
+                    }
+                    Err(e) => {
+                        crate::diag::log(&format!("Klick: update reopen failed: {e}"));
+                        // Leave Installing: the exit guard refuses
+                        // quit while installing, and the install
+                        // itself already finished.
+                        self.update.finish_install();
+                        self.say("The update is installed. Close and open Klick to use it.");
+                    }
+                }
+            }
+            UpdateEvent::InstallRequested => {
+                if self.shared.is_running() {
+                    self.say("Stop clicking first, then install the update.");
+                } else {
+                    // The worker claims the exe under the run
+                    // lock right before the swap (a hotkey run
+                    // starting mid-download refuses the swap,
+                    // and no run can start during it).
+                    let claim_shared = self.shared.clone();
+                    let release_shared = self.shared.clone();
+                    self.update.start_install(
+                        ctx,
+                        Arc::new(move || claim_shared.claim_update_install()),
+                        Arc::new(move || release_shared.release_update_install()),
+                    );
+                }
+            }
+            UpdateEvent::Dismissed(version) => {
+                lock_write(&self.shared.config).app.update_dismissed = version;
+                self.mark_dirty();
+            }
+        }
     }
 
     fn save_now(&mut self) {
@@ -2200,6 +2281,16 @@ impl App {
                 self.warning_rect = Some(resp.response.rect);
             });
         if restart && !self.capture_blocks_input {
+            if matches!(
+                self.update.status(),
+                crate::update::UpdateStatus::Verifying { .. }
+                    | crate::update::UpdateStatus::Installing { .. }
+            ) {
+                // exit_app would refuse after the elevated copy
+                // already spawned, losing the restart silently.
+                self.say("The update is installing — one moment.");
+                return;
+            }
             self.shared.stop(None);
             self.save_now();
             if crate::system::restart_as_admin() {
@@ -4177,6 +4268,13 @@ impl App {
                 &mut app.minimize_button_to_tray,
             );
             widgets::switch_row(ui, dark, "Start in the tray", "", &mut app.start_minimized);
+            widgets::switch_row(
+                ui,
+                dark,
+                "Check for updates",
+                "On start. Nothing installs without your click.",
+                &mut app.check_for_updates,
+            );
             let mut sww = self.start_with_windows;
             if widgets::switch_row(
                 ui,
@@ -4306,9 +4404,51 @@ impl App {
                 }
             });
             ui.add_space(gap);
-            if mini_button_w(ui, dark, "Open settings folder", content_w).clicked() {
-                open_config_folder();
-            }
+            // Update check shares the folder row, so the card
+            // keeps its height in the fixed frame. The label
+            // carries the state; a waiting update opens the
+            // notes dialog instead of re-checking.
+            let half_w = (content_w - gap) / 2.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let (label, accent) = match self.update.status() {
+                    crate::update::UpdateStatus::Checking => {
+                        ("Checking for updates…".to_string(), false)
+                    }
+                    crate::update::UpdateStatus::Available(r) => {
+                        (format!("Update {} available", r.version), true)
+                    }
+                    crate::update::UpdateStatus::Downloading { .. }
+                    | crate::update::UpdateStatus::Verifying { .. }
+                    | crate::update::UpdateStatus::Installing { .. } => {
+                        ("Installing update…".to_string(), true)
+                    }
+                    crate::update::UpdateStatus::UpToDate => {
+                        ("Klick is up to date".to_string(), false)
+                    }
+                    _ => ("Check for updates".to_string(), false),
+                };
+                if quiet_button_styled(ui, dark, &label, true, Some(half_w), None, accent, false)
+                    .clicked()
+                {
+                    match self.update.status() {
+                        crate::update::UpdateStatus::Available(_)
+                        | crate::update::UpdateStatus::Downloading { .. }
+                        | crate::update::UpdateStatus::Verifying { .. }
+                        | crate::update::UpdateStatus::Installing { .. } => {
+                            self.update.open_dialog();
+                        }
+                        crate::update::UpdateStatus::Checking => {}
+                        _ => {
+                            let ctx = ui.ctx().clone();
+                            self.update.start_check(&ctx, true);
+                        }
+                    }
+                }
+                if mini_button_w(ui, dark, "Open settings folder", half_w).clicked() {
+                    open_config_folder();
+                }
+            });
             ui.add_space(gap);
             // The arm expires: a first click minutes ago must not
             // leave the next stray click one step away from a full
@@ -4328,7 +4468,6 @@ impl App {
             } else {
                 "Reset all"
             };
-            let half_w = (content_w - gap) / 2.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 if quiet_button_styled(ui, dark, label, true, Some(half_w), None, false, armed)
@@ -5222,6 +5361,31 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // logic() runs even while the window is hidden to the tray.
+        if !self.update_confirmed {
+            match self.update_confirm_since {
+                None => self.update_confirm_since = Some(Instant::now()),
+                Some(since) if since.elapsed() >= std::time::Duration::from_secs(10) => {
+                    self.update_confirmed = true;
+                    // Ten healthy seconds in logic() (not draw(): a
+                    // start-in-the-tray launch may not draw for a
+                    // long time and must never count as failed):
+                    // the update works, its rollback copy can go.
+                    crate::update::confirm_update_started();
+                }
+                Some(_) => {}
+            }
+        }
+        if !self.update_check_started {
+            self.update_check_started = true;
+            // Check-only on start, when the setting allows.
+            // Offline failure stays silent (see UpdateUi::poll).
+            if lock_read(&self.shared.config).app.check_for_updates {
+                self.update.start_check(ctx, false);
+            }
+        }
+        if let Some(event) = self.update.poll() {
+            self.handle_update_event(ctx, event);
+        }
         self.poll_tray(ctx);
         if crate::system::SHOW_REQUESTED.swap(false, Ordering::SeqCst) {
             self.show_window(ctx);
@@ -5373,6 +5537,18 @@ impl App {
         let dark = app_cfg.dark_theme;
 
         if ctx.input(|i| i.viewport().close_requested()) {
+            // The X button must not kill the verify/swap seconds
+            // either (exit_app guards the tray/button paths).
+            if !self.shared.exit_requested()
+                && matches!(
+                    self.update.status(),
+                    crate::update::UpdateStatus::Verifying { .. }
+                        | crate::update::UpdateStatus::Installing { .. }
+                )
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.say("The update is installing — one moment.");
+            }
             let to_tray = app_cfg.minimize_to_tray_on_close;
             if close_decision(self.shared.exit_requested(), to_tray) == CloseDecision::CancelAndHide
                 && self.tray.is_some()
@@ -5537,6 +5713,29 @@ impl App {
         }
         self.notice_banner(&ctx, dark, window_w);
         self.warning_banner(&ctx, dark, window_w);
+        // Update banner yields the strip to the capture notice
+        // and the admin warning; the dialog sits above all.
+        let warning_showing = self.tab == Tab::Clicker
+            && (self.shared.admin_blocked.load(Ordering::SeqCst)
+                || self.shared.send_failures.load(Ordering::SeqCst) > 0);
+        let (dismissed, checks_enabled) = {
+            let cfg = lock_read(&self.shared.config);
+            (cfg.app.update_dismissed.clone(), cfg.app.check_for_updates)
+        };
+        if let Some(event) = self.update.banner(
+            &ctx,
+            dark,
+            window_w,
+            &dismissed,
+            checks_enabled,
+            self.capture_blocks_input || warning_showing,
+        ) {
+            self.handle_update_event(&ctx, event);
+        }
+        let block_reason = crate::update::install_block_reason(self.shared.is_running());
+        if let Some(event) = self.update.dialog(&ctx, dark, block_reason) {
+            self.handle_update_event(&ctx, event);
+        }
 
         // Write back only edits made in THIS frame (a capture or pick
         // writes the live profile directly and must not be undone).
@@ -5557,6 +5756,7 @@ impl App {
             app_cfg.session_seconds = cfg.app.session_seconds;
             app_cfg.session_fraction_ms = cfg.app.session_fraction_ms;
             app_cfg.auto_restore_profile = cfg.app.auto_restore_profile.clone();
+            app_cfg.update_dismissed = cfg.app.update_dismissed.clone();
             cfg.app = app_cfg.clone();
             drop(cfg);
             self.apply_app_settings(&ctx, &app_cfg);
