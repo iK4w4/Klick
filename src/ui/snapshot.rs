@@ -838,7 +838,7 @@ fn snapshots() {
     let mock_release = || {
         crate::update::Release {
         version: "0.5.0".into(),
-        notes: "## What's different since 0.4.2\n\n### Added\n\n- **Faster start:** the window opens sooner.\n- **New preset:** one more rhythm.\n\n### Fixed\n\n- **Tray icon:** no longer doubles after sleep.".into(),
+        notes: "## What's different since 0.4.3\n\n### Added\n\n- **Faster start:** the window opens sooner.\n- **New preset:** one more rhythm.\n\n### Fixed\n\n- **Tray icon:** no longer doubles after sleep.".into(),
         html_url: crate::update::RELEASES_PAGE.into(),
         asset: Some(crate::update::ReleaseAsset {
             name: "Klick.exe".into(),
@@ -868,6 +868,19 @@ fn snapshots() {
                 total: 6_400_000,
             },
             true,
+        );
+    });
+    shot("settings_narrow", 440.0, 660.0, |a| a.tab = Tab::Settings);
+    shot("settings_update_failed", w, h, |a| {
+        a.tab = Tab::Settings;
+        a.update
+            .set_status_for_test(crate::update::UpdateStatus::Failed("offline".into()), false);
+    });
+    shot("settings_update_available", w, h, |a| {
+        a.tab = Tab::Settings;
+        a.update.set_status_for_test(
+            crate::update::UpdateStatus::Available(mock_release()),
+            false,
         );
     });
     shot("capture", w, h, |a| {

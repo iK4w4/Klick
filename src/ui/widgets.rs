@@ -333,6 +333,36 @@ pub fn divider_flex(ui: &mut Ui, dark: bool, delta: f32) -> f32 {
     (top - 6.0) + (bottom - 14.0)
 }
 
+/// Inset grouped list (Settings): one recessed surface holding
+/// uniform rows, separated by hairlines. Rows share both edges;
+/// the group's own padding is the only inset, so every label
+/// starts on one line and every control ends on one line.
+pub fn group<R>(ui: &mut Ui, dark: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::field_fill(dark).lerp_to_gamma(theme::panel_fill(dark), 0.35))
+        .stroke(Stroke::new(1.0, theme::glass_border(dark)))
+        .corner_radius(14.0)
+        .inner_margin(egui::Margin::symmetric(14, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            add(ui)
+        })
+        .inner
+}
+
+/// Hairline between two rows of a `group`.
+pub fn group_divider(ui: &mut Ui, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y),
+            Pos2::new(rect.right(), rect.center().y),
+        ],
+        Stroke::new(1.0, theme::border(dark)),
+    );
+}
+
 pub fn hint(ui: &mut Ui, dark: bool, text: &str) {
     ui.add(
         egui::Label::new(
@@ -382,6 +412,34 @@ pub fn switch_row_h(
     on: &mut bool,
     min_h: f32,
 ) -> bool {
+    switch_row_full(ui, dark, title, help, on, min_h).0
+}
+
+/// Switch row with no visible help text; the explanation lives
+/// in a hover tooltip so the row stays one standard height.
+pub fn switch_row_tip(
+    ui: &mut Ui,
+    dark: bool,
+    title: &str,
+    tip: &str,
+    on: &mut bool,
+    min_h: f32,
+) -> bool {
+    let (changed, resp) = switch_row_full(ui, dark, title, "", on, min_h);
+    if !tip.is_empty() {
+        resp.on_hover_text(tip);
+    }
+    changed
+}
+
+fn switch_row_full(
+    ui: &mut Ui,
+    dark: bool,
+    title: &str,
+    help: &str,
+    on: &mut bool,
+    min_h: f32,
+) -> (bool, Response) {
     let width = ui.available_width();
     let text_w = (width - 40.0 - 16.0).max(80.0);
     let title_font = FontId::new(12.5, egui::FontFamily::Name("bold".into()));
@@ -461,7 +519,7 @@ pub fn switch_row_h(
     if changed {
         ui.ctx().request_repaint();
     }
-    changed
+    (changed, resp)
 }
 
 fn paint_switch(ui: &Ui, dark: bool, rect: Rect, on: bool, hovered: bool, id: Id) {

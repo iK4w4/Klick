@@ -5,6 +5,22 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-26
+
+### Changed
+
+- **Settings tab rebuilt:** Window, Tray and Input check on the left, System, Safety and About on the right, as grouped lists with one row height, labels on the left and controls on the right, and section headers aligned across both panels.
+- **Less text:** the helper sentences under the switches are gone (the explanations are hover tooltips now), the input check hint is one short line, and About is the name, maker, settings file path and buttons with no paragraph.
+- **Emergency stop and input check:** the stop chord shows as key caps in Safety, the hotkey row has a status dot, and the mouse and keyboard rows read as plain event counts.
+- **About buttons:** Telegram and GitHub sit beside the name and maker, and Check for updates, Open settings folder, Reset all and Quit form one even two-column grid.
+
+### Fixed
+
+- **Failed update check:** the About button now says the update failed and offers a retry instead of quietly returning to the plain Check for updates label.
+- **Settings alignment:** section headers line up row for row across both panels, a clamped narrow window stacks the panels instead of overflowing the right one, and the settings file path uses its full row and keeps the file name visible on long paths.
+- **Update button while checking:** clicking it during the automatic start check now opens the update dialog instead of doing nothing, and the button names the step it is on while downloading, verifying and installing.
+- **Reset honesty:** if Start with Windows cannot be turned off during a reset, the message now says so instead of claiming everything is back to defaults.
+
 ## [0.4.2] - 2026-12-25
 
 ### Added

@@ -94,6 +94,13 @@ const PICK_DELAY: Duration = Duration::from_secs(3);
 /// no longer fit and labels slid under their fields.
 const TWO_COL_MIN: f32 = 880.0;
 
+/// Settings needs a little more: below this the About credit
+/// buttons stack onto their own row and the right panel
+/// overflows the fixed frame, so Settings stacks instead.
+/// 894 is the narrowest width whose right panel still fits
+/// the identity row on one line.
+const SETTINGS_TWO_COL_MIN: f32 = 894.0;
+
 /// Fixed height of the Where details viewport in the stacked
 /// layout (the wide panel derives the same value from its
 /// inner height at 960x660). Mode details taller than this
@@ -367,6 +374,11 @@ struct PanelLayout {
     /// Base item spacing per panel (the Clicker setup panel
     /// runs tighter so its fixed Where section gets the room).
     base_spacing: (f32, f32),
+    /// Both panels take the smaller stretch, so section
+    /// headers line up row for row across the panels
+    /// (Settings); the taller panel keeps a few points of
+    /// dead space at its bottom instead.
+    equal_stretch: bool,
 }
 
 struct Preset {
@@ -751,7 +763,7 @@ impl App {
             pad_clicks: std::collections::VecDeque::new(),
             pad_total: 0,
             panel_natural: [
-                511.0, 486.0, 436.0, 433.0, 463.0, 501.0, 1050.0, 860.0, 1010.0, 500.0, 400.0,
+                511.0, 486.0, 436.0, 433.0, 460.0, 461.0, 1050.0, 860.0, 1140.0, 500.0, 400.0,
                 486.0, 486.0,
             ],
             panel_spans: [(0.0, 0.0, 0.0); 2],
@@ -1487,11 +1499,13 @@ impl App {
         self.apply_app_settings(ctx, &app);
         // Defaults include Start with Windows OFF: unregister
         // it, or the toast lies while sign-in launch stays.
-        if crate::startup::set_start_with_windows(false) {
+        let windows_off = if crate::startup::set_start_with_windows(false) {
             self.start_with_windows = false;
+            true
         } else {
             self.start_with_windows = crate::startup::is_start_with_windows();
-        }
+            !self.start_with_windows
+        };
         // All-time totals reset with everything else: they
         // live in the config, which was just defaulted above.
         self.profile_armed = None;
@@ -1508,7 +1522,11 @@ impl App {
         self.pad_clicks.clear();
         self.pad_total = 0;
         self.mark_dirty();
-        self.say("Settings reset to defaults.");
+        if windows_off {
+            self.say("Settings reset to defaults.");
+        } else {
+            self.say("Settings reset. Start with Windows could not be turned off.");
+        }
         self.reset_armed = None;
     }
 
@@ -2005,6 +2023,10 @@ impl App {
             (extras.0 * layout.spacing_share.0 / layout.est_gaps.0).clamp(-3.0, 44.0),
             (extras.1 * layout.spacing_share.1 / layout.est_gaps.1).clamp(-3.0, 44.0),
         );
+        if layout.equal_stretch {
+            let m = stretch.0.min(stretch.1);
+            stretch = (m, m);
+        }
         #[cfg(test)]
         if let Some(s) = self.flex_stretch_override {
             stretch = (s, s);
@@ -2103,6 +2125,7 @@ impl App {
                     est_gaps: (10.0, 13.0),
                     spacing_share: (0.671, 0.0),
                     base_spacing: (4.0, 1.5),
+                    equal_stretch: false,
                 },
                 &mut (p, app),
                 |app_self, ui, extra, _inner_h, (p, app)| {
@@ -3593,6 +3616,7 @@ impl App {
                     est_gaps: (9.0, 9.0),
                     spacing_share: (1.0, 1.0),
                     base_spacing: (4.0, 4.0),
+                    equal_stretch: false,
                 },
                 p,
                 |app_self, ui, _extra, _inner_h, p| {
@@ -3668,6 +3692,7 @@ impl App {
                     est_gaps: (5.0, 9.0),
                     spacing_share: (0.0, 1.0),
                     base_spacing: (4.0, 4.0),
+                    equal_stretch: false,
                 },
                 &mut app,
                 |app_self, ui, _extra, inner_h, _app| {
@@ -4196,218 +4221,383 @@ impl App {
     // ------------------------------------------------------------------
 
     fn tab_settings(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings) {
-        if ui.available_width() >= TWO_COL_MIN {
-            // Same two panels: window behaviour and safety left,
-            // input check and about right.
+        if ui.available_width() >= SETTINGS_TWO_COL_MIN {
+            // Standard settings layout: grouped lists on one row
+            // grid. Window, tray and input check left; system,
+            // safety and about right. Section heights match across
+            // the panels, so the headers line up row for row, and
+            // the flex extra lands only in the two gaps between
+            // sections — never inside a group.
             self.two_panels(
                 ui,
                 dark,
                 PanelLayout {
                     slots: (4, 5),
-                    est_gaps: (11.0, 13.0),
+                    est_gaps: (2.0, 2.0),
                     spacing_share: (1.0, 1.0),
-                    base_spacing: (4.0, 4.0),
+                    base_spacing: (12.0, 12.0),
+                    equal_stretch: true,
                 },
                 app,
                 |app_self, ui, _extra, _inner_h, app| {
-                    app_self.window_card(ui, dark, app, true);
-                    app_self.divider(ui, dark);
-                    app_self.safety_card(ui, dark, app, true);
+                    app_self.window_section(ui, dark, app, true);
+                    app_self.tray_section(ui, dark, app, true);
+                    app_self.input_section(ui, dark, true);
                     (0.0, None)
                 },
-                |app_self, ui, _extra, _inner_h, _app| {
-                    app_self.input_check_card(ui, dark, true);
-                    app_self.divider(ui, dark);
-                    app_self.about_card(ui, dark, true);
+                |app_self, ui, _extra, _inner_h, app| {
+                    app_self.system_section(ui, dark, app, true);
+                    app_self.safety_section(ui, dark, app, true);
+                    app_self.about_section(ui, dark, true);
                     (0.0, None)
                 },
             );
             return;
         }
+        // Stacked (work-area clamp): the same sections as cards,
+        // in reading order, scrolling as one column.
         let height = ui.available_height();
         let extra = self.flex_extra_single(8, height);
-        let gap = (theme::card_gap() + extra / 3.0).clamp(6.0, 32.0);
+        let gap = (theme::card_gap() + extra / 5.0).clamp(6.0, 32.0);
         let y0 = ui.cursor().top();
-        self.window_card(ui, dark, app, false);
+        self.window_section(ui, dark, app, false);
         ui.add_space(gap);
-        self.safety_card(ui, dark, app, false);
+        self.tray_section(ui, dark, app, false);
         ui.add_space(gap);
-        self.input_check_card(ui, dark, false);
+        self.system_section(ui, dark, app, false);
         ui.add_space(gap);
-        self.about_card(ui, dark, false);
+        self.safety_section(ui, dark, app, false);
+        ui.add_space(gap);
+        self.input_section(ui, dark, false);
+        ui.add_space(gap);
+        self.about_section(ui, dark, false);
         let y1 = ui.cursor().top();
-        self.flex_record(ui, 8, y0, y1, 3.0 * (gap - theme::card_gap()));
+        self.flex_record(ui, 8, y0, y1, 5.0 * (gap - theme::card_gap()));
     }
 
-    fn window_card(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
-        section(ui, dark, bare, |ui| {
-            ui.label(theme::caption("Window", dark));
-            ui.add_space(12.0);
-            row_fill(ui, dark, "Theme", 76.0, |ui| {
-                seg_fill(
+    fn window_section(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
+        settings_section(ui, dark, bare, "Window", |ui| {
+            widgets::group(ui, dark, |ui| {
+                // Theme sits on the same right edge as the switches.
+                let seg_w = (ui.available_width() - 96.0).clamp(150.0, 220.0);
+                row_h(ui, dark, "Theme", SETTINGS_ROW_H, |ui| {
+                    seg_fixed(
+                        ui,
+                        dark,
+                        Id::unique("kc_theme"),
+                        seg_w,
+                        &[(true, "Dark"), (false, "Light")],
+                        &mut app.dark_theme,
+                    );
+                });
+                widgets::group_divider(ui, dark);
+                settings_switch(ui, dark, "Always on top", "", &mut app.always_on_top);
+            });
+        });
+    }
+
+    fn tray_section(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
+        settings_section(ui, dark, bare, "Tray", |ui| {
+            widgets::group(ui, dark, |ui| {
+                settings_switch(
                     ui,
                     dark,
-                    Id::unique("kc_theme"),
-                    &[(true, "Dark"), (false, "Light")],
-                    &mut app.dark_theme,
+                    "Close to tray",
+                    "The X button keeps Klick running in the tray.",
+                    &mut app.minimize_to_tray_on_close,
                 );
+                widgets::group_divider(ui, dark);
+                settings_switch(
+                    ui,
+                    dark,
+                    "Minimize to tray",
+                    "",
+                    &mut app.minimize_button_to_tray,
+                );
+                widgets::group_divider(ui, dark);
+                settings_switch(ui, dark, "Start in tray", "", &mut app.start_minimized);
             });
-            widgets::switch_row(ui, dark, "Always on top", "", &mut app.always_on_top);
-            widgets::switch_row(
-                ui,
-                dark,
-                "Close to tray",
-                "The X button keeps it running in the tray.",
-                &mut app.minimize_to_tray_on_close,
-            );
-            widgets::switch_row(
-                ui,
-                dark,
-                "Minimize to tray",
-                "",
-                &mut app.minimize_button_to_tray,
-            );
-            widgets::switch_row(ui, dark, "Start in the tray", "", &mut app.start_minimized);
-            widgets::switch_row(
-                ui,
-                dark,
-                "Check for updates",
-                "On start. Nothing installs without your click.",
-                &mut app.check_for_updates,
-            );
-            let mut sww = self.start_with_windows;
-            if widgets::switch_row(
-                ui,
-                dark,
-                "Start with Windows",
-                "Opens in the tray when you sign in.",
-                &mut sww,
-            ) {
-                if crate::startup::set_start_with_windows(sww) {
-                    self.start_with_windows = sww;
-                } else {
-                    self.start_with_windows = crate::startup::is_start_with_windows();
-                    self.say("Windows wouldn't change the startup entry.");
+        });
+    }
+
+    fn system_section(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
+        settings_section(ui, dark, bare, "System", |ui| {
+            widgets::group(ui, dark, |ui| {
+                let mut sww = self.start_with_windows;
+                if settings_switch(
+                    ui,
+                    dark,
+                    "Start with Windows",
+                    "Opens in the tray when you sign in.",
+                    &mut sww,
+                ) {
+                    if crate::startup::set_start_with_windows(sww) {
+                        self.start_with_windows = sww;
+                    } else {
+                        self.start_with_windows = crate::startup::is_start_with_windows();
+                        self.say("Windows wouldn't change the startup entry.");
+                    }
                 }
-            }
-        });
-    }
-
-    fn safety_card(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
-        section(ui, dark, bare, |ui| {
-            ui.label(theme::caption("Safety", dark));
-            ui.add_space(12.0);
-            widgets::switch_row(
-                ui,
-                dark,
-                "Corner stop",
-                "Hold the pointer in the top-left corner for half a second to stop.",
-                &mut app.safety_corner_stop,
-            );
-            widgets::switch_row(
-                ui,
-                dark,
-                "Sounds",
-                "A short tone on start and stop.",
-                &mut app.play_sounds,
-            );
-            ui.add_space(6.0);
-            widgets::hint(
-                ui,
-                dark,
-                "Ctrl + Shift + F12 always stops a run, from any app.",
-            );
-        });
-    }
-
-    fn about_card(&mut self, ui: &mut Ui, dark: bool, bare: bool) {
-        section(ui, dark, bare, |ui| {
-            ui.label(theme::caption("About", dark));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    self.icon_tex.id(),
-                    egui::Vec2::splat(38.0),
-                )));
-                ui.label(
-                    theme::bold(format!("Klick {VERSION}"), 14.0).color(theme::strong_text(dark)),
+                widgets::group_divider(ui, dark);
+                settings_switch(
+                    ui,
+                    dark,
+                    "Automatic update check",
+                    "Checks on start. Nothing installs without your click.",
+                    &mut app.check_for_updates,
                 );
             });
-            widgets::hint(ui, dark, "Portable. Settings are saved automatically next to the app, or in %LOCALAPPDATA%\\Klick.");
-            let settings_path =
-                format!("Settings file: {}", crate::config::config_path().display());
-            // Wrapped in a reserved two-line slot so the path
-            // is readable, not hover-only, and a longer path
-            // never shifts the buttons below.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 30.0),
-                Layout::left_to_right(Align::Min),
-                |ui| {
-                    ui.set_min_size(egui::vec2(ui.available_width(), 30.0));
-                    ui.set_max_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(settings_path.clone())
-                                .size(10.5)
-                                .color(theme::muted_text(dark)),
-                        )
-                        .wrap(),
-                    )
-                    .on_hover_text(settings_path);
-                },
-            );
-            ui.add_space(8.0);
-            // Credit: made by iK4w4, with clickable
-            // Telegram + GitHub buttons carrying the real brand
-            // glyphs. The URLs decode from obf.rs only on a click.
-            // One grid for the whole block: label on the left edge,
-            // equal credit buttons on the right edge, then action
-            // rows tiling the full content width with 8pt gaps, so
-            // every button shares the panel's content edges.
+        });
+    }
+
+    fn safety_section(&mut self, ui: &mut Ui, dark: bool, app: &mut AppSettings, bare: bool) {
+        settings_section(ui, dark, bare, "Safety", |ui| {
+            widgets::group(ui, dark, |ui| {
+                settings_switch(
+                    ui,
+                    dark,
+                    "Corner stop",
+                    "Hold the pointer in the top-left corner for half a second to stop a run.",
+                    &mut app.safety_corner_stop,
+                );
+                widgets::group_divider(ui, dark);
+                settings_switch(
+                    ui,
+                    dark,
+                    "Sounds",
+                    "A short tone on start and stop.",
+                    &mut app.play_sounds,
+                );
+                widgets::group_divider(ui, dark);
+                emergency_row(ui, dark);
+            });
+        });
+    }
+
+    /// Live view of what the app hears: is the hotkey held, what
+    /// did the last press do, are the hooks receiving input. Lets a
+    /// "nothing happens" be narrowed down at a glance.
+    fn input_section(&mut self, ui: &mut Ui, dark: bool, bare: bool) {
+        use std::sync::atomic::Ordering as O;
+        let trigger = lock_read(&self.shared.profile).click.trigger;
+        let held =
+            crate::hotkey::TRIGGER_DOWN.load(O::Relaxed) || crate::hotkey::target_down(&trigger);
+        let last = crate::hotkey::LAST_PRESS_MS.load(O::Relaxed);
+        // The age/held/event readouts tick via the central
+        // live-repaint schedule — 100 ms while the press is
+        // fresh or the trigger held, 1 s once the age passes
+        // a minute (whole seconds then, see `press_age_text`)
+        // instead of 10 fps forever.
+        let outcome = crate::hotkey::PressOutcome::from_u8(
+            crate::hotkey::LAST_PRESS_OUTCOME.load(O::Relaxed),
+        );
+        let last_text = if last == 0 {
+            "No press yet".to_string()
+        } else {
+            let ago = crate::hotkey::monotonic_ms().saturating_sub(last) as f64 / 1000.0;
+            format!("{}, {}", press_age_text(ago), outcome.describe())
+        };
+        let hook_text = |n: u64| {
+            if n == 0 {
+                "None yet".to_string()
+            } else {
+                format!("{} events", group(n))
+            }
+        };
+        let mouse = hook_text(crate::hotkey::MOUSE_HOOK_EVENTS.load(O::Relaxed));
+        let keys = hook_text(crate::hotkey::KEY_HOOK_EVENTS.load(O::Relaxed));
+        let last_good = match outcome {
+            crate::hotkey::PressOutcome::None | crate::hotkey::PressOutcome::NoChange => None,
+            crate::hotkey::PressOutcome::Started
+            | crate::hotkey::PressOutcome::Stopped
+            | crate::hotkey::PressOutcome::AlreadyRunning => Some(true),
+            _ => Some(false),
+        };
+        settings_section(ui, dark, bare, "Input check", |ui| {
+            widgets::group(ui, dark, |ui| {
+                value_row(
+                    ui,
+                    dark,
+                    &format!("Hotkey ({})", trigger.label()),
+                    if held { "Held now" } else { "Not held" },
+                    if held {
+                        theme::accent_text(dark)
+                    } else {
+                        theme::muted_text(dark)
+                    },
+                    Some(if held {
+                        theme::accent(dark)
+                    } else {
+                        theme::faint_text(dark)
+                    }),
+                );
+                widgets::group_divider(ui, dark);
+                value_row(
+                    ui,
+                    dark,
+                    "Last press",
+                    &last_text,
+                    match last_good {
+                        Some(true) => theme::accent_text(dark),
+                        Some(false) => theme::warn(dark),
+                        None => theme::muted_text(dark),
+                    },
+                    None,
+                );
+                widgets::group_divider(ui, dark);
+                value_row(ui, dark, "Mouse", &mouse, theme::muted_text(dark), None);
+                widgets::group_divider(ui, dark);
+                value_row(ui, dark, "Keyboard", &keys, theme::muted_text(dark), None);
+            });
+            ui.add_space(6.0);
+            widgets::hint(ui, dark, "Hold the hotkey to test it.");
+        });
+    }
+
+    fn about_section(&mut self, ui: &mut Ui, dark: bool, bare: bool) {
+        settings_section(ui, dark, bare, "About", |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let content_w = ui.available_width();
             let gap = 8.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.label(theme::bold("Made by iK4w4", 12.0).color(theme::strong_text(dark)));
-                let label_w = ui.min_rect().width();
-                // Buttons shrink to fit at minimum width instead
-                // of overflowing the panel (fixed 118+118 clipped
-                // the GitHub button below ~396 pt wide).
-                let credit_w = ((content_w - label_w - gap * 2.0) / 2.0).clamp(64.0, 170.0);
-                let spacer = (content_w - label_w - gap - credit_w * 2.0 - gap).max(0.0);
-                ui.add_space(spacer);
-                if credit_button(
-                    ui,
-                    dark,
-                    &self.telegram_tex,
-                    "Telegram",
-                    telegram_tint(dark),
-                    credit_w,
-                )
-                .clicked()
-                {
-                    ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab(crate::obf::telegram_url()));
-                }
-                if credit_button(
-                    ui,
-                    dark,
-                    &self.github_tex,
-                    "GitHub",
-                    theme::strong_text(dark),
-                    credit_w,
-                )
-                .clicked()
-                {
-                    ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab(crate::obf::github_url()));
-                }
+            // Identity row: mark, name and maker left, the two
+            // credit buttons right on the panel's content edge.
+            // Narrow stacked cards give the buttons their own row
+            // instead of squeezing the name.
+            let credit_row = content_w < 360.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(content_w, 48.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        self.icon_tex.id(),
+                        egui::Vec2::splat(40.0),
+                    )));
+                    ui.add_space(12.0);
+                    // Fixed text column so the credit buttons keep
+                    // their computed place on the right edge.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(104.0, 48.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add_space(7.0);
+                            ui.label(
+                                theme::bold(format!("Klick {VERSION}"), 14.0)
+                                    .color(theme::strong_text(dark)),
+                            );
+                            ui.label(
+                                RichText::new("Made by iK4w4")
+                                    .size(11.5)
+                                    .color(theme::muted_text(dark)),
+                            );
+                        },
+                    );
+                    if !credit_row {
+                        let credit_w =
+                            ((content_w - 52.0 - 104.0 - gap * 3.0) / 2.0).clamp(84.0, 120.0);
+                        let used = 52.0 + 104.0 + credit_w * 2.0 + gap;
+                        ui.add_space((content_w - used).max(gap));
+                        if credit_button(
+                            ui,
+                            dark,
+                            &self.telegram_tex,
+                            "Telegram",
+                            telegram_tint(dark),
+                            credit_w,
+                        )
+                        .clicked()
+                        {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(crate::obf::telegram_url()));
+                        }
+                        ui.add_space(gap);
+                        if credit_button(
+                            ui,
+                            dark,
+                            &self.github_tex,
+                            "GitHub",
+                            theme::strong_text(dark),
+                            credit_w,
+                        )
+                        .clicked()
+                        {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(crate::obf::github_url()));
+                        }
+                    }
+                },
+            );
+            if credit_row {
+                ui.add_space(gap);
+                let credit_w = (content_w - gap) / 2.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if credit_button(
+                        ui,
+                        dark,
+                        &self.telegram_tex,
+                        "Telegram",
+                        telegram_tint(dark),
+                        credit_w,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab(crate::obf::telegram_url()));
+                    }
+                    if credit_button(
+                        ui,
+                        dark,
+                        &self.github_tex,
+                        "GitHub",
+                        theme::strong_text(dark),
+                        credit_w,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab(crate::obf::github_url()));
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            // Settings file: label left, path right on one line.
+            // A long path keeps its tail (the file name is the
+            // useful end); the full path is the tooltip.
+            let settings_path = crate::config::config_path().display().to_string();
+            row_h(ui, dark, "Settings file", 28.0, |ui| {
+                // available_width here is already net of the
+                // label; only the gap before it is reserved.
+                let max_w = (ui.available_width() - 8.0).max(80.0);
+                let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+                let shown = tail_fit(ui.painter(), &settings_path, font, max_w);
+                let cut = shown != settings_path;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_w, 28.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&shown)
+                                    .size(11.0)
+                                    .color(theme::muted_text(dark)),
+                            )
+                            .truncate(),
+                        );
+                        if cut {
+                            resp.on_hover_text(&settings_path);
+                        }
+                    },
+                );
             });
-            ui.add_space(gap);
-            // Update check shares the folder row, so the card
-            // keeps its height in the fixed frame. The label
-            // carries the state; a waiting update opens the
-            // notes dialog instead of re-checking.
+            ui.add_space(11.0);
+            // Action grid: two equal columns on the content edges,
+            // rows on the same grid as the switch rows. The
+            // update button carries its state; a waiting update
+            // opens the notes dialog instead of re-checking, and a
+            // failed check retries on click.
             let half_w = (content_w - gap) / 2.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -4418,18 +4608,35 @@ impl App {
                     crate::update::UpdateStatus::Available(r) => {
                         (format!("Update {} available", r.version), true)
                     }
-                    crate::update::UpdateStatus::Downloading { .. }
-                    | crate::update::UpdateStatus::Verifying { .. }
-                    | crate::update::UpdateStatus::Installing { .. } => {
+                    crate::update::UpdateStatus::Downloading { .. } => {
+                        ("Downloading update…".to_string(), true)
+                    }
+                    crate::update::UpdateStatus::Verifying { .. } => {
+                        ("Verifying update…".to_string(), true)
+                    }
+                    crate::update::UpdateStatus::Installing { .. } => {
                         ("Installing update…".to_string(), true)
                     }
                     crate::update::UpdateStatus::UpToDate => {
                         ("Klick is up to date".to_string(), false)
                     }
+                    crate::update::UpdateStatus::Failed(_) => {
+                        ("Update failed · retry".to_string(), false)
+                    }
                     _ => ("Check for updates".to_string(), false),
                 };
-                if quiet_button_styled(ui, dark, &label, true, Some(half_w), None, accent, false)
-                    .clicked()
+                if quiet_button_styled_h(
+                    ui,
+                    dark,
+                    &label,
+                    true,
+                    Some(half_w),
+                    SETTINGS_ROW_H,
+                    None,
+                    accent,
+                    false,
+                )
+                .clicked()
                 {
                     match self.update.status() {
                         crate::update::UpdateStatus::Available(_)
@@ -4438,14 +4645,19 @@ impl App {
                         | crate::update::UpdateStatus::Installing { .. } => {
                             self.update.open_dialog();
                         }
-                        crate::update::UpdateStatus::Checking => {}
+                        // Checking falls through: start_check
+                        // promotes the running auto-check and
+                        // opens the dialog, so the click is
+                        // never dead.
                         _ => {
                             let ctx = ui.ctx().clone();
                             self.update.start_check(&ctx, true);
                         }
                     }
                 }
-                if mini_button_w(ui, dark, "Open settings folder", half_w).clicked() {
+                if mini_button_w_h(ui, dark, "Open settings folder", half_w, SETTINGS_ROW_H)
+                    .clicked()
+                {
                     open_config_folder();
                 }
             });
@@ -4470,8 +4682,18 @@ impl App {
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if quiet_button_styled(ui, dark, label, true, Some(half_w), None, false, armed)
-                    .clicked()
+                if quiet_button_styled_h(
+                    ui,
+                    dark,
+                    label,
+                    true,
+                    Some(half_w),
+                    SETTINGS_ROW_H,
+                    None,
+                    false,
+                    armed,
+                )
+                .clicked()
                 {
                     if armed {
                         self.reset_all(ui.ctx());
@@ -4479,7 +4701,7 @@ impl App {
                         self.reset_armed = Some(Instant::now());
                     }
                 }
-                if mini_button_w(ui, dark, "Quit", half_w).clicked() {
+                if mini_button_w_h(ui, dark, "Quit", half_w, SETTINGS_ROW_H).clicked() {
                     self.exit_app(ui.ctx());
                 }
             });
@@ -4487,85 +4709,143 @@ impl App {
     }
 }
 
-impl App {
-    /// Live view of what the app hears: is the hotkey held, what
-    /// did the last press do, are the hooks receiving input. Lets a
-    /// "nothing happens" be narrowed down at a glance.
-    fn input_check_card(&mut self, ui: &mut Ui, dark: bool, bare: bool) {
-        use std::sync::atomic::Ordering as O;
-        let trigger = lock_read(&self.shared.profile).click.trigger;
-        let held =
-            crate::hotkey::TRIGGER_DOWN.load(O::Relaxed) || crate::hotkey::target_down(&trigger);
-        let last = crate::hotkey::LAST_PRESS_MS.load(O::Relaxed);
-        // The age/held/event readouts tick via the central
-        // live-repaint schedule — 100 ms while the press is
-        // fresh or the trigger held, 1 s once the age passes
-        // a minute (whole seconds then, see `press_age_text`)
-        // instead of 10 fps forever.
-        let outcome = crate::hotkey::PressOutcome::from_u8(
-            crate::hotkey::LAST_PRESS_OUTCOME.load(O::Relaxed),
-        );
-        let last_text = if last == 0 {
-            "no press yet".to_string()
-        } else {
-            let ago = crate::hotkey::monotonic_ms().saturating_sub(last) as f64 / 1000.0;
-            format!("{}, {}", press_age_text(ago), outcome.describe())
-        };
-        let hook_text = |n: u64| {
-            if n == 0 {
-                "no input seen yet".to_string()
-            } else {
-                format!("receiving ({} events)", group(n))
-            }
-        };
-        let mouse = hook_text(crate::hotkey::MOUSE_HOOK_EVENTS.load(O::Relaxed));
-        let keys = hook_text(crate::hotkey::KEY_HOOK_EVENTS.load(O::Relaxed));
-        section(ui, dark, bare, |ui| {
-            ui.label(theme::caption("Input check", dark));
-            ui.add_space(8.0);
-            let line = |ui: &mut Ui, label: &str, value: &str, good: Option<bool>| {
-                let color = match good {
-                    Some(true) => theme::accent(dark),
-                    Some(false) => theme::warn(dark),
-                    None => theme::muted_text(dark),
-                };
-                row_h(ui, dark, label, 34.0, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(value).size(12.0).color(color)).truncate(),
-                    )
-                    .on_hover_text(value);
-                });
-            };
-            line(
-                ui,
-                &format!("Hotkey ({})", trigger.label()),
-                if held { "held now" } else { "not held" },
-                Some(held).filter(|h| *h),
-            );
-            line(
-                ui,
-                "Last press",
-                &last_text,
-                match outcome {
-                    crate::hotkey::PressOutcome::None | crate::hotkey::PressOutcome::NoChange => {
-                        None
-                    }
-                    crate::hotkey::PressOutcome::Started
-                    | crate::hotkey::PressOutcome::Stopped
-                    | crate::hotkey::PressOutcome::AlreadyRunning => Some(true),
-                    _ => Some(false),
-                },
-            );
-            line(ui, "Mouse", &mouse, None);
-            line(ui, "Keyboard", &keys, None);
-            ui.add_space(2.0);
-            widgets::hint(
-                ui,
-                dark,
-                "Hold your hotkey: \"held now\" should light up. If clicking still doesn't start, a screenshot of this card and the log in the settings folder show why.",
-            );
-        });
+/// One Settings row height everywhere: switches, theme, values
+/// and the About action grid all sit on this grid.
+const SETTINGS_ROW_H: f32 = 38.0;
+
+/// A Settings section: caption over its content, as one unit so
+/// the panel flex only ever stretches the gaps between sections.
+/// Bare inside a split panel; its own card when stacked.
+fn settings_section(ui: &mut Ui, dark: bool, bare: bool, title: &str, add: impl FnOnce(&mut Ui)) {
+    let body = |ui: &mut Ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        ui.label(theme::caption(title, dark));
+        ui.add_space(6.0);
+        add(ui);
+    };
+    if bare {
+        ui.vertical(body);
+    } else {
+        section(ui, dark, false, body);
     }
+}
+
+/// A Settings switch row: label left, switch right, explanation
+/// in the tooltip only.
+fn settings_switch(ui: &mut Ui, dark: bool, label: &str, tip: &str, on: &mut bool) -> bool {
+    widgets::switch_row_tip(ui, dark, label, tip, on, SETTINGS_ROW_H)
+}
+
+/// Fit `text` into `max_w` by cutting its head, not its tail:
+/// "…/Klick/klick.toml" keeps the part that identifies the
+/// file. Returns the text unchanged when it already fits.
+fn tail_fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
+    if widgets::ink_width(painter, text, font.clone()) <= max_w {
+        return text.to_string();
+    }
+    let mut start = text.len();
+    for (i, _) in text.char_indices() {
+        let cand = format!("…{}", &text[i..]);
+        if widgets::ink_width(painter, &cand, font.clone()) <= max_w {
+            start = i;
+            break;
+        }
+    }
+    if start == text.len() {
+        return "…".to_string();
+    }
+    format!("…{}", &text[start..])
+}
+
+/// Label left, value right, one row of the grid. Long values
+/// truncate with the full text on hover.
+fn value_row(
+    ui: &mut Ui,
+    dark: bool,
+    label: &str,
+    value: &str,
+    color: egui::Color32,
+    dot: Option<egui::Color32>,
+) {
+    row_h(ui, dark, label, SETTINGS_ROW_H, |ui| {
+        // available_width is already net of the label; reserve
+        // only the gap (and the status dot, when present) so a
+        // long value uses the room it actually has.
+        let reserve = if dot.is_some() { 24.0 } else { 8.0 };
+        let max_w = (ui.available_width() - reserve).max(80.0);
+        let ink_w = widgets::ink_width(
+            ui.painter(),
+            value,
+            egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(max_w.min(ink_w + 4.0), SETTINGS_ROW_H),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let resp = ui
+                    .add(egui::Label::new(RichText::new(value).size(12.0).color(color)).truncate());
+                if ink_w > max_w {
+                    resp.on_hover_text(value);
+                }
+            },
+        );
+        if let Some(dot) = dot {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(8.0, SETTINGS_ROW_H), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 4.0, dot);
+        }
+    });
+}
+
+/// Emergency stop as key caps on the right edge, like a standard
+/// shortcut row. The chord itself is fixed.
+fn emergency_row(ui: &mut Ui, dark: bool) {
+    row_h(ui, dark, "Emergency stop", SETTINGS_ROW_H, |ui| {
+        let font = egui::FontId::new(11.0, egui::FontFamily::Name("bold".into()));
+        let keys = ["Ctrl", "Shift", "F12"];
+        let widths: Vec<f32> = keys
+            .iter()
+            .map(|k| widgets::ink_width(ui.painter(), k, font.clone()) + 16.0)
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + 18.0 * 2.0;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(total, SETTINGS_ROW_H), egui::Sense::hover());
+        let painter = ui.painter();
+        let mut x = rect.left();
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                widgets::paint_centered(
+                    painter,
+                    egui::pos2(x + 9.0, rect.center().y),
+                    "+",
+                    font.clone(),
+                    theme::muted_text(dark),
+                );
+                x += 18.0;
+            }
+            let cap = egui::Rect::from_center_size(
+                egui::pos2(x + widths[i] / 2.0, rect.center().y),
+                egui::vec2(widths[i], 24.0),
+            );
+            widgets::rounded(
+                ui,
+                cap,
+                7.0,
+                theme::chip_fill(dark),
+                egui::Stroke::new(1.0, theme::glass_border(dark)),
+            );
+            widgets::paint_centered(
+                painter,
+                cap.center(),
+                key,
+                font.clone(),
+                theme::strong_text(dark),
+            );
+            x += widths[i];
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -4779,6 +5059,21 @@ fn mini_button_w(ui: &mut Ui, dark: bool, text: &str, width: f32) -> Response {
     quiet_button(ui, dark, text, true, Some(width), None, false)
 }
 
+/// `mini_button_w` at an exact height.
+fn mini_button_w_h(ui: &mut Ui, dark: bool, text: &str, width: f32, height: f32) -> Response {
+    quiet_button_styled_h(
+        ui,
+        dark,
+        text,
+        true,
+        Some(width),
+        height,
+        None,
+        false,
+        false,
+    )
+}
+
 /// A credit button for the About card at an exact width
 /// (equal pair on the grid): brand glyph + label on the same
 /// field surface and metrics as `mini_button`.
@@ -4824,6 +5119,23 @@ fn quiet_button_styled(
     accent: bool,
     danger: bool,
 ) -> Response {
+    quiet_button_styled_h(ui, dark, text, enabled, width, 34.0, icon, accent, danger)
+}
+
+/// `quiet_button_styled` at an exact height (Settings About grid
+/// rows sit on the same 38pt row grid as the switch rows).
+#[allow(clippy::too_many_arguments)]
+fn quiet_button_styled_h(
+    ui: &mut Ui,
+    dark: bool,
+    text: &str,
+    enabled: bool,
+    width: Option<f32>,
+    height: f32,
+    icon: Option<(&egui::TextureHandle, egui::Color32)>,
+    accent: bool,
+    danger: bool,
+) -> Response {
     let font = egui::FontId::new(12.5, egui::FontFamily::Name("bold".into()));
     let text_w = widgets::ink_width(ui.painter(), text, font.clone());
     let icon_w = if icon.is_some() { 14.0 + 8.0 } else { 0.0 };
@@ -4834,7 +5146,7 @@ fn quiet_button_styled(
     } else {
         egui::Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), sense);
     let hovered = live && resp.hovered();
     let hover = widgets::animated_bool(ui, resp.id.with("hover"), hovered, 0.12);
     let pressed = widgets::animated_bool(
