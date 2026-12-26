@@ -68,7 +68,7 @@ mod imp {
     /// Why the handlers below both forward and wake:
     /// 1. eframe only calls `App::ui()` while the window is VISIBLE.
     ///    When the window is hidden to the tray — the normal state,
-    ///    since minimize-to-tray is ON by default — eframe calls
+    ///    since close-to-tray is ON by default — eframe calls
     ///    `App::logic()` instead. The tray is therefore polled from
     ///    `logic()`, which runs whether the window is visible or
     ///    hidden, so the menu is pumped in the hidden state too.

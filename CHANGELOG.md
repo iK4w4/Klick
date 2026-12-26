@@ -5,6 +5,13 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-26
+
+### Fixed
+
+- **Settings tooltips:** Always on top, Minimize to tray and Start in tray now carry the same hover explanations as every other switch.
+- **View release link:** the update dialog only opens release pages from Klick's own GitHub repository, never another address from the release data.
+
 ## [0.4.3] - 2026-12-26
 
 ### Changed

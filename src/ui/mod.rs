@@ -4291,7 +4291,13 @@ impl App {
                     );
                 });
                 widgets::group_divider(ui, dark);
-                settings_switch(ui, dark, "Always on top", "", &mut app.always_on_top);
+                settings_switch(
+                    ui,
+                    dark,
+                    "Always on top",
+                    "Keeps Klick above other windows.",
+                    &mut app.always_on_top,
+                );
             });
         });
     }
@@ -4311,11 +4317,17 @@ impl App {
                     ui,
                     dark,
                     "Minimize to tray",
-                    "",
+                    "The minimize button keeps Klick running in the tray.",
                     &mut app.minimize_button_to_tray,
                 );
                 widgets::group_divider(ui, dark);
-                settings_switch(ui, dark, "Start in tray", "", &mut app.start_minimized);
+                settings_switch(
+                    ui,
+                    dark,
+                    "Start in tray",
+                    "Opens hidden in the tray.",
+                    &mut app.start_minimized,
+                );
             });
         });
     }

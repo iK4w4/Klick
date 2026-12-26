@@ -242,7 +242,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let html_url = v
         .get("html_url")
         .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("https://github.com/"))
+        .filter(|u| u.starts_with("https://github.com/iK4w4/Klick/"))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     Ok(Release {
@@ -1460,6 +1460,17 @@ mod tests {
         assert_eq!(
             r.asset.unwrap().sha256.as_deref(),
             Some(&"a".repeat(64)[..])
+        );
+    }
+
+    #[test]
+    fn release_page_link_stays_in_this_repo() {
+        let foreign = r#"{"tag_name":"0.4.4","body":"n","html_url":"https://github.com/other/repo/releases/tag/1","assets":[]}"#;
+        assert_eq!(parse_release_json(foreign).unwrap().html_url, RELEASES_PAGE);
+        let own = r#"{"tag_name":"0.4.4","body":"n","html_url":"https://github.com/iK4w4/Klick/releases/tag/0.4.4","assets":[]}"#;
+        assert_eq!(
+            parse_release_json(own).unwrap().html_url,
+            "https://github.com/iK4w4/Klick/releases/tag/0.4.4"
         );
     }
 
