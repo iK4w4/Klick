@@ -30,7 +30,7 @@ pub const PAUSE_EVERY_MAX: f64 = 86_400.0;
 /// name, where one left in renders the status line reordered
 /// or blank and can never match its profile. ZWNJ/ZWJ and
 /// variation selectors are NOT here — real names need them.
-fn is_invisible_format(c: char) -> bool {
+pub(crate) fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
@@ -848,7 +848,11 @@ pub struct AppSettings {
     /// if Klick exits or crashes while the named profile is
     /// active, the next launch restores it instead of making
     /// the named setup permanent. Absent in normal use.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_auto_restore_profile"
+    )]
     pub auto_restore_profile: Option<Profile>,
     #[serde(deserialize_with = "de_bool")]
     pub minimize_button_to_tray: bool,
@@ -1007,15 +1011,39 @@ fn resolve_config_path() -> PathBuf {
 /// exactly, seconds with the sub-second remainder carried so
 /// two 0.4 s runs add up to a second instead of vanishing.
 pub fn bank_session(app: &mut AppSettings, clicks: u64, seconds: f64) {
-    app.session_clicks = app.session_clicks.saturating_add(clicks);
-    let run_ms = if seconds.is_finite() && seconds > 0.0 {
-        (seconds * 1000.0).round() as u64
+    // Capped at i64::MAX like the load/save sanitize: TOML
+    // integers are i64, so a total past that (a hand-edited
+    // quoted/float value loads as u64) made every later save
+    // fail to serialize, forever.
+    app.session_clicks = app
+        .session_clicks
+        .saturating_add(clicks)
+        .min(i64::MAX as u64);
+    // A huge finite value saturates the u64 ms cast, and
+    // dividing that by 1000 would bank far less than the
+    // cap — saturate the total directly instead.
+    if seconds.is_finite()
+        && seconds >= (i64::MAX as u64).saturating_sub(app.session_seconds) as f64
+    {
+        app.session_seconds = i64::MAX as u64;
+        app.session_fraction_ms = 0;
+        return;
+    }
+    // Split whole seconds from the fraction: converting a
+    // huge run straight to ms saturates the u64 cast.
+    let (whole, frac_ms) = if seconds.is_finite() && seconds > 0.0 {
+        let whole = seconds.floor();
+        (whole as u64, ((seconds - whole) * 1000.0).round() as u64)
     } else {
-        0
+        (0, 0)
     };
-    let total_ms = u64::from(app.session_fraction_ms.min(999)).saturating_add(run_ms);
-    app.session_seconds = app.session_seconds.saturating_add(total_ms / 1000);
-    app.session_fraction_ms = (total_ms % 1000) as u32;
+    let total_frac_ms = u64::from(app.session_fraction_ms.min(999)).saturating_add(frac_ms);
+    app.session_seconds = app
+        .session_seconds
+        .saturating_add(whole)
+        .saturating_add(total_frac_ms / 1000)
+        .min(i64::MAX as u64);
+    app.session_fraction_ms = (total_frac_ms % 1000) as u32;
 }
 
 /// Bound a string to `max` characters (never bytes: cutting a
@@ -1068,15 +1096,151 @@ fn sanitize_window(app: &mut AppSettings) {
         }
     }
     sanitize_auto_switch_name(&mut app.auto_switch_window);
+    // Same bound as the auto-switch name: the dismissed
+    // version is a short string Klick writes itself, but a
+    // hand-edited megabyte of it saved fine and then
+    // exceeded the loader's own 1 MiB cap, so the file this
+    // build wrote could never be read back. Controls and
+    // invisible format chars go too — no real version
+    // carries them, and the comparison is exact.
+    app.update_dismissed = app
+        .update_dismissed
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible_format(*c))
+        .collect();
+    truncate_chars(&mut app.update_dismissed, 128);
+    // TOML integers are i64: a quoted/float hand edit past
+    // i64::MAX loads as u64, then every save fails to
+    // serialize. Clamp on load and save (both pass here).
+    app.session_clicks = app.session_clicks.min(i64::MAX as u64);
+    app.session_seconds = app.session_seconds.min(i64::MAX as u64);
     app.session_fraction_ms = app.session_fraction_ms.min(999);
     if let Some(profile) = &mut app.auto_restore_profile {
         profile.clamp();
     }
 }
 
+/// Recognized keys per section. Every field defaults when
+/// absent, so an empty, comments-only, or valid-prefix-
+/// truncated file (a power cut mid-write by another tool, a
+/// copy that stopped early) parsed as a full set of defaults
+/// with version 1: the .bak was never consulted, and the
+/// next save rotated the empty main over the good backup.
+/// A file with no recognized setting key at all is corrupt,
+/// not a choice of defaults — `version` alone does not
+/// count, it is exactly what a truncated prefix keeps.
+/// Keep these lists in step with the structs above.
+const CLICK_KEYS: &[&str] = &[
+    "button",
+    "trigger",
+    "click_type",
+    "mode",
+    "interval_ms",
+    "double_gap_ms",
+    "hold_ms",
+    "hold_jitter_ms",
+];
+const RANDOM_KEYS: &[&str] = &[
+    "distribution",
+    "jitter_percent",
+    "pause_every_secs",
+    "pause_for_ms",
+    "ramp_secs",
+    "ramp_start_pct",
+    "burst_clicks",
+    "burst_pause_ms",
+];
+const REPEAT_KEYS: &[&str] = &["limit_clicks", "count", "limit_time", "duration_secs"];
+const POSITION_KEYS: &[&str] = &[
+    "mode",
+    "points",
+    "fixed",
+    "order",
+    "jitter_px",
+    "area_x",
+    "area_y",
+    "area_w",
+    "area_h",
+    "return_cursor",
+    "stop_on_move",
+];
+const APP_KEYS: &[&str] = &[
+    "minimize_to_tray_on_close",
+    "session_clicks",
+    "session_seconds",
+    "session_fraction_ms",
+    "auto_switch_window",
+    "auto_switch_enabled",
+    // auto_restore_profile is deliberately absent: alone it
+    // proves nothing about the rest of the file surviving,
+    // and an empty snapshot is ignored on load.
+    "minimize_button_to_tray",
+    "start_minimized",
+    "play_sounds",
+    "safety_corner_stop",
+    "always_on_top",
+    "dark_theme",
+    "speed_as_interval",
+    "check_for_updates",
+    "update_dismissed",
+    "window_w",
+    "window_h",
+];
+
+fn section_has_recognized_key(table: &toml::Table, section: &str, keys: &[&str]) -> bool {
+    table
+        .get(section)
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| keys.iter().any(|k| t.contains_key(*k)))
+}
+
+/// Does this table carry at least one recognized setup key
+/// (the four profile sections)? Shared by the config gate,
+/// the profile gate, and the auto-restore snapshot check.
+fn table_has_recognized_setup(table: &toml::Table) -> bool {
+    section_has_recognized_key(table, "click", CLICK_KEYS)
+        || section_has_recognized_key(table, "random", RANDOM_KEYS)
+        || section_has_recognized_key(table, "repeat", REPEAT_KEYS)
+        || section_has_recognized_key(table, "position", POSITION_KEYS)
+}
+
+pub(crate) fn text_has_recognized_setup(text: &str) -> bool {
+    text.parse::<toml::Table>()
+        .is_ok_and(|t| table_has_recognized_setup(&t))
+}
+
+fn text_has_recognized_config(text: &str) -> bool {
+    text.parse::<toml::Table>().is_ok_and(|t| {
+        table_has_recognized_setup(&t) || section_has_recognized_key(&t, "app", APP_KEYS)
+    })
+}
+
+/// The auto-restore snapshot must carry a real setup: an
+/// empty table (`auto_restore_profile = {}`) was accepted
+/// as a snapshot of pure defaults, so the falling edge (or
+/// the next launch) "restored" defaults over the user's
+/// setup. An empty/unknown-only snapshot is no snapshot;
+/// the rest of the config still loads.
+fn de_auto_restore_profile<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Profile>, D::Error> {
+    match Option::<toml::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(toml::Value::Table(table)) if !table_has_recognized_setup(&table) => Ok(None),
+        Some(value) => value.try_into().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
 fn parse_config(text: &str) -> Option<ConfigFile> {
     match toml::from_str::<ConfigFile>(text) {
         Ok(mut cfg) => {
+            if !text_has_recognized_config(text) {
+                crate::diag::log(
+                    "Klick: config file carries no recognized settings (empty or truncated); treating it as corrupt",
+                );
+                return None;
+            }
             if cfg.version != CONFIG_VERSION {
                 crate::diag::log(&format!(
                     "Klick: config version {} is not this build's format ({CONFIG_VERSION}); ignoring the file",
@@ -1196,7 +1360,11 @@ fn should_rotate_backup(main: Option<&[u8]>) -> bool {
     let Some(text) = decode_text(bytes) else {
         return false;
     };
-    toml::from_str::<ConfigFile>(&text).is_ok_and(|cfg| cfg.version == CONFIG_VERSION)
+    // Same recognized-keys gate as the loader: an empty or
+    // truncated main parses as defaults, and rotating it
+    // over the good .bak destroys the recovery copy.
+    text_has_recognized_config(&text)
+        && toml::from_str::<ConfigFile>(&text).is_ok_and(|cfg| cfg.version == CONFIG_VERSION)
 }
 
 /// Write `bytes` to `path` and flush them to disk before
@@ -1232,8 +1400,17 @@ fn create_fresh(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 fn write_synced(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = create_fresh(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let result = f.write_all(bytes).and_then(|()| f.sync_all());
+    // Close before unlinking (Windows refuses to delete an
+    // open file), and never leave a partial temp behind on
+    // a write/sync failure: it sits beside the real file
+    // looking like a save that almost happened. The file is
+    // ours — `create_fresh` made it new.
+    drop(f);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// `write_synced` for other modules (profile saving reuses the
@@ -1266,28 +1443,54 @@ fn prepare_for_save(cfg: &ConfigFile) -> ConfigFile {
 
 pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
     let cfg = prepare_for_save(cfg);
-    let path = config_path();
     let text = toml::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
-    let tmp = save_tmp_path(&path, "toml.tmp");
-    write_synced(&tmp, text.as_bytes())?;
+    // Never write a file the loader's own cap would refuse:
+    // it would read as corrupt next launch and fall back to
+    // the .bak, silently losing this save.
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "serialized settings exceed the load size cap",
+        ));
+    }
+    save_text_to(&config_path(), text.as_bytes())
+}
+
+/// Publish `bytes` as the config at `path`, then rotate the
+/// previous main into `.bak`. Publish first, from the main
+/// bytes retained before the rename: rotating first meant a
+/// failed main rename had already consumed the older .bak,
+/// leaving the previous main as the only copy and no backup
+/// behind it.
+fn save_text_to(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = save_tmp_path(path, "toml.tmp");
+    write_synced(&tmp, bytes)?;
     let bak = path.with_extension("toml.bak");
     // Capped like the load path: an oversized main reads as
     // `None` here but still exists, so it takes the corrupt
     // branch below (keep the .bak) instead of rotating.
-    let main_bytes = read_capped(&path, MAX_CONFIG_BYTES);
-    if path.is_file() && !should_rotate_backup(main_bytes.as_deref()) {
+    let main_bytes = read_capped(path, MAX_CONFIG_BYTES);
+    let rotate = if path.is_file() && !should_rotate_backup(main_bytes.as_deref()) {
         // The main file is corrupt (or another format): the
         // existing .bak may be the only good copy. Keep it;
         // the fresh save below still repairs the main file.
         crate::diag::log(
-            "Klick: settings file did not parse; keeping the previous .bak instead of rotating over it",
+            "Klick: settings file did not parse as a usable config; keeping the previous .bak instead of rotating over it",
         );
-    } else if let Some(main_bytes) = &main_bytes {
-        let bak_tmp = save_tmp_path(&path, "toml.bak.tmp");
+        None
+    } else {
+        main_bytes
+    };
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Some(main_bytes) = &rotate {
+        let bak_tmp = save_tmp_path(path, "toml.bak.tmp");
         if write_synced(&bak_tmp, main_bytes).is_err() || std::fs::rename(&bak_tmp, &bak).is_err() {
             // Rotation failed either way: never leave a partial
             // .bak.tmp behind. The save itself still counts as
-            // done (the new file lands below), but the stale
+            // done (the new file already landed), but the stale
             // backup must not be silent — a later recovery
             // would restore it without anyone knowing the
             // chain broke here.
@@ -1296,10 +1499,6 @@ pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
             );
             let _ = std::fs::remove_file(&bak_tmp);
         }
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
     Ok(())
 }
@@ -1666,7 +1865,7 @@ count = -5
         assert_eq!(cfg.setup.repeat.count, 100);
         assert_eq!(cfg.setup.random.burst_clicks, 5);
         assert_eq!(cfg.app.session_clicks, 12345);
-        assert!(parse_config("version = 1.0\n").is_some());
+        assert!(parse_config("version = 1.0\n[app]\ndark_theme = true\n").is_some());
         // A quoted count that is not a number, and a quoted
         // mismatched version, still fail visibly.
         assert!(parse_config("version = 1\n[repeat]\ncount = \"many\"\n").is_none());
@@ -2191,5 +2390,147 @@ count = -5
             back.app.auto_restore_profile.unwrap().click.interval_ms,
             42.0
         );
+    }
+
+    #[test]
+    fn empty_or_truncated_config_is_corrupt_not_defaults() {
+        // Every field defaults when absent, so an empty,
+        // comments-only, or valid-prefix-truncated main used
+        // to parse as a full set of defaults (version
+        // defaulting to 1): the .bak was never consulted and
+        // the next save rotated the empty main over it. No
+        // recognized setting key = corrupt, in the loader
+        // and in the rotation check alike; an empty .bak
+        // likewise never "recovers" defaults.
+        for text in [
+            "",
+            "# just a comment\n",
+            "version = 1\n",
+            "version = 1\n[click]\n",
+            "[app]\n",
+            "unknown = 1\n",
+            "[click]\nunknown = 1\n",
+            "[unknown]\ninterval_ms = 5.0\n",
+            "[app]\nauto_restore_profile = {}\n",
+        ] {
+            assert!(parse_config(text).is_none(), "{text:?}");
+            assert!(!should_rotate_backup(Some(text.as_bytes())), "{text:?}");
+        }
+        // One recognized key is a real (partial) file and
+        // still loads with the rest defaulted, dotted and
+        // inline-table spellings included.
+        for text in [
+            "version = 1\n[click]\ninterval_ms = 250.0\n",
+            "[app]\ndark_theme = false\n",
+            "click.interval_ms = 250.0\n",
+            "app = { dark_theme = false }\n",
+        ] {
+            assert!(parse_config(text).is_some(), "{text:?}");
+            assert!(should_rotate_backup(Some(text.as_bytes())), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn session_totals_past_i64_max_clamp_and_still_save() {
+        // A quoted/float hand edit past i64::MAX loaded as
+        // u64, then every TOML save failed to serialize
+        // (TOML integers are i64) — forever, since the value
+        // never left the config. Load, save-prep and banking
+        // all clamp to i64::MAX.
+        let text = "version = 1\n[app]\nsession_clicks = \"18446744073709551615\"\nsession_seconds = 1e19\n";
+        let cfg = parse_config(text).expect("huge-total config parses");
+        assert_eq!(cfg.app.session_clicks, i64::MAX as u64);
+        assert_eq!(cfg.app.session_seconds, i64::MAX as u64);
+        toml::to_string_pretty(&cfg).expect("clamped totals serialize");
+        let mut cfg = ConfigFile::default();
+        cfg.app.session_clicks = u64::MAX;
+        cfg.app.session_seconds = u64::MAX;
+        let prepared = prepare_for_save(&cfg);
+        assert_eq!(prepared.app.session_clicks, i64::MAX as u64);
+        assert_eq!(prepared.app.session_seconds, i64::MAX as u64);
+        toml::to_string_pretty(&prepared).expect("prepared totals serialize");
+        let mut app = AppSettings::default();
+        bank_session(&mut app, u64::MAX, 1e18);
+        assert_eq!(app.session_clicks, i64::MAX as u64);
+        // 1e18 whole seconds bank exactly (no ms-cast
+        // saturation), still under the i64::MAX cap.
+        assert_eq!(app.session_seconds, 1_000_000_000_000_000_000);
+    }
+
+    #[test]
+    fn update_dismissed_is_bounded_like_the_window_name() {
+        // Unbounded, a hand-edited dismissed version saved
+        // into a file past the loader's own 1 MiB cap.
+        let mut cfg = ConfigFile::default();
+        cfg.app.update_dismissed = format!(" 0.5.0\u{202e}\u{7}{} ", "x".repeat(500));
+        sanitize_window(&mut cfg.app);
+        assert!(cfg.app.update_dismissed.chars().count() <= 128);
+        assert!(cfg.app.update_dismissed.starts_with("0.5.0x"));
+        assert!(!cfg.app.update_dismissed.contains(['\u{202e}', '\u{7}']));
+        // A real version is untouched.
+        cfg.app.update_dismissed = "0.5.0".to_string();
+        sanitize_window(&mut cfg.app);
+        assert_eq!(cfg.app.update_dismissed, "0.5.0");
+    }
+
+    #[test]
+    fn empty_auto_restore_snapshot_is_no_snapshot() {
+        // `auto_restore_profile = {}` was accepted as a
+        // snapshot of pure defaults, so the restore edge
+        // reset the setup instead of restoring it. The rest
+        // of the config still loads.
+        for snapshot in ["{}", "{ click = {} }", "{ unknown = 1 }"] {
+            let text = format!(
+                "version = 1\n[app]\ndark_theme = false\nauto_restore_profile = {snapshot}\n"
+            );
+            let cfg = parse_config(&text).expect("config still parses");
+            assert!(cfg.app.auto_restore_profile.is_none(), "{snapshot}");
+            assert!(!cfg.app.dark_theme, "{snapshot}");
+        }
+        // A partial-but-real snapshot is kept.
+        let text = "version = 1\n[app]\ndark_theme = false\nauto_restore_profile = { click = { interval_ms = 42.0 } }\n";
+        let cfg = parse_config(text).expect("partial snapshot parses");
+        assert_eq!(
+            cfg.app.auto_restore_profile.unwrap().click.interval_ms,
+            42.0
+        );
+    }
+
+    #[test]
+    fn save_publishes_then_rotates_and_keeps_bak_over_corrupt_main() {
+        let base = std::env::temp_dir().join(format!(
+            "klick-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("klick.toml");
+        let bak = base.join("klick.toml.bak");
+        let good_old = "version = 1\n[app]\ndark_theme = false\n";
+        let good_new = "version = 1\n[app]\ndark_theme = true\n";
+        // Good main: it becomes the .bak, new bytes land.
+        std::fs::write(&path, good_old).unwrap();
+        std::fs::write(&bak, "older backup").unwrap();
+        save_text_to(&path, good_new.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good_new);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), good_old);
+        // Empty main (truncated): the good .bak survives the
+        // save that repairs the main.
+        std::fs::write(&path, "").unwrap();
+        save_text_to(&path, good_new.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good_new);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), good_old);
+        // No temp leftovers either way.
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

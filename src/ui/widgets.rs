@@ -427,6 +427,11 @@ pub fn switch_row_tip(
 ) -> bool {
     let (changed, resp) = switch_row_full(ui, dark, title, "", on, min_h);
     if !tip.is_empty() {
+        if resp.has_focus() && !resp.hovered() {
+            // The explanation must not be hover-only: keyboard
+            // focus shows the same tooltip.
+            resp.show_tooltip_text(tip);
+        }
         resp.on_hover_text(tip);
     }
     changed
@@ -693,7 +698,9 @@ fn segmented_styled<T: Copy + PartialEq>(
                     .gamma_multiply(0.09 + 0.05 * selected_hover - 0.04 * selected_pressed),
             },
         );
-        let lighten = 0.08 * selected_hover - 0.05 * selected_pressed;
+        // Light theme darkens on hover instead: white text on
+        // the lightened accent measured 4.05:1 at this size.
+        let lighten = (if dark { 0.08 } else { -0.08 }) * selected_hover - 0.05 * selected_pressed;
         let from = if lighten >= 0.0 {
             theme::accent(dark).lerp_to_gamma(Color32::WHITE, lighten)
         } else {
@@ -973,7 +980,8 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
             fill = fill.gamma_multiply(1.0 - 0.08 * pressed);
             rounded(ui, rect, radius, fill, Stroke::NONE);
         } else {
-            let lighten = 0.10 * hover - 0.06 * pressed;
+            // Light theme darkens on hover (see segmented).
+            let lighten = (if dark { 0.10 } else { -0.10 }) * hover - 0.06 * pressed;
             let from = if lighten >= 0.0 {
                 theme::accent(dark).lerp_to_gamma(Color32::WHITE, lighten)
             } else {

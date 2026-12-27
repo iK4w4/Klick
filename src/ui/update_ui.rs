@@ -4,7 +4,7 @@
 //! dialog's Install button; the startup check only looks.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -39,16 +39,99 @@ pub enum UpdateEvent {
     Dismissed(String),
 }
 
+/// Cancel-vs-install gate, shared with the install worker.
+///
+/// The polled status alone cannot guard exit: the worker can
+/// pass its Installing callback (cancel still unset) and enter
+/// the exe swap before the next poll folds that phase in, so
+/// an exit landing in between saw a stale Downloading status,
+/// set a plain cancel flag too late, and closed the process
+/// mid-swap. This gate makes the two sides atomic instead:
+/// exactly one of them wins the single transition out of OPEN.
+/// The worker commits OPEN -> INSTALLING at the Installing
+/// phase and only then swaps; exit (or Cancel download)
+/// commits OPEN -> CANCELLED, after which the worker's commit
+/// fails and it aborts before the swap. A peek at either side
+/// would still race, so both go through the CAS.
+#[derive(Debug)]
+struct InstallGate {
+    state: AtomicU8,
+}
+
+const GATE_OPEN: u8 = 0;
+const GATE_CANCELLED: u8 = 1;
+const GATE_INSTALLING: u8 = 2;
+
+impl InstallGate {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(GATE_OPEN),
+        }
+    }
+
+    /// Back to OPEN. Only called when no worker can act on
+    /// the gate: before a fresh install spawns, and once a
+    /// worker's result has been received.
+    fn reset(&self) {
+        self.state.store(GATE_OPEN, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == GATE_CANCELLED
+    }
+
+    /// Claim cancellation. True when the swap will not start
+    /// (cancelled now, or already cancelled); false when the
+    /// worker already committed to installing and the caller
+    /// must refuse to exit.
+    fn try_cancel(&self) -> bool {
+        match self.state.compare_exchange(
+            GATE_OPEN,
+            GATE_CANCELLED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == GATE_CANCELLED,
+        }
+    }
+
+    /// Worker side, at the Installing phase: commit to the
+    /// swap. False when exit/cancel claimed the gate first —
+    /// abort before touching the exe.
+    fn try_begin_install(&self) -> bool {
+        match self.state.compare_exchange(
+            GATE_OPEN,
+            GATE_INSTALLING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == GATE_INSTALLING,
+        }
+    }
+}
+
 pub struct UpdateUi {
     status: UpdateStatus,
     rx: Option<Receiver<UpdateMsg>>,
     progress: Arc<Mutex<Option<UpdateProgress>>>,
-    cancel: Arc<AtomicBool>,
+    gate: Arc<InstallGate>,
     manual: bool,
     dialog_open: bool,
+    /// The dialog was open last frame / owes its default
+    /// button keyboard focus. Opening the modal clears focus
+    /// behind it; without this, keyboard users land nowhere
+    /// and Space does nothing until they Tab.
+    dialog_was_open: bool,
+    dialog_focus_pending: bool,
     /// A version already swapped in by this copy: never offer to
     /// install it again (that would overwrite the rollback copy).
     installed_version: Option<String>,
+    /// The release a check already found, held across a
+    /// re-check: a failed re-check (offline a minute later)
+    /// must not throw away a known, installable update.
+    known_available: Option<Release>,
 }
 
 impl Default for UpdateUi {
@@ -57,10 +140,13 @@ impl Default for UpdateUi {
             status: UpdateStatus::Idle,
             rx: None,
             progress: Arc::new(Mutex::new(None)),
-            cancel: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(InstallGate::new()),
             manual: false,
             dialog_open: false,
+            dialog_was_open: false,
+            dialog_focus_pending: false,
             installed_version: None,
+            known_available: None,
         }
     }
 }
@@ -84,6 +170,9 @@ impl UpdateUi {
     pub fn finish_install(&mut self) {
         self.status = UpdateStatus::Idle;
         self.dialog_open = false;
+        // The swap is done: the gate must not refuse the
+        // exit that reopens the new exe.
+        self.gate.reset();
     }
 
     pub fn open_dialog(&mut self) {
@@ -91,9 +180,20 @@ impl UpdateUi {
     }
 
     /// Ask a running download to stop at the next chunk. The
-    /// worker removes anything it staged before reporting back.
+    /// worker removes anything it staged before reporting
+    /// back. Once the worker has committed to installing
+    /// this is a no-op: the swap finishes instead.
     pub fn cancel_download(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.gate.try_cancel();
+    }
+
+    /// Claim cancellation for an exit (quit, X-close that
+    /// really exits, restart as administrator). True means
+    /// no swap can start and exiting is safe; false means
+    /// the worker already committed to installing — refuse
+    /// the exit and let the swap finish.
+    pub fn cancel_for_exit(&self) -> bool {
+        self.gate.try_cancel()
     }
 
     pub fn start_check(&mut self, ctx: &egui::Context, manual: bool) {
@@ -108,11 +208,7 @@ impl UpdateUi {
             }
             return;
         }
-        self.manual = manual;
-        if manual {
-            self.dialog_open = true;
-        }
-        self.status = UpdateStatus::Checking;
+        self.prepare_check(manual);
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let ctx = ctx.clone();
@@ -126,11 +222,47 @@ impl UpdateUi {
             });
         if spawned.is_err() {
             self.rx = None;
-            self.status = if manual {
-                UpdateStatus::Failed("the update check could not start".into())
-            } else {
-                UpdateStatus::Idle
-            };
+            self.on_check_failed("the update check could not start".into());
+        }
+    }
+
+    /// Enter the checking state, holding any release an
+    /// earlier check already found.
+    fn prepare_check(&mut self, manual: bool) {
+        self.manual = manual;
+        if manual {
+            self.dialog_open = true;
+        }
+        if let UpdateStatus::Available(release) = &self.status {
+            self.known_available = Some(release.clone());
+        }
+        self.status = UpdateStatus::Checking;
+    }
+
+    /// Enter the Available state. A dialog already open
+    /// (manual check: its Close button consumed the opening
+    /// focus) owes its safe-default Later button focus
+    /// again, or keyboard users land nowhere.
+    fn enter_available(&mut self, release: Release) {
+        self.status = UpdateStatus::Available(release);
+        if self.dialog_open {
+            self.dialog_focus_pending = true;
+        }
+    }
+
+    /// A check failed. A release already known stays known
+    /// and installable — the failure is logged, not traded
+    /// for the update. With nothing known, a manual check
+    /// answers plainly and an auto-check stays silent.
+    fn on_check_failed(&mut self, error: String) {
+        if let Some(release) = self.known_available.take() {
+            crate::diag::log(&format!("Klick: update re-check: {error}"));
+            self.enter_available(release);
+        } else if self.manual {
+            self.status = UpdateStatus::Failed(error);
+        } else {
+            crate::diag::log(&format!("Klick: update check: {error}"));
+            self.status = UpdateStatus::Idle;
         }
     }
 
@@ -150,7 +282,7 @@ impl UpdateUi {
         if self.status.busy() || self.installed_version.as_deref() == Some(&release.version) {
             return;
         }
-        self.cancel.store(false, Ordering::SeqCst);
+        self.gate.reset();
         if let Ok(mut slot) = self.progress.lock() {
             *slot = None;
         }
@@ -161,7 +293,7 @@ impl UpdateUi {
         };
         let (tx, rx) = channel();
         self.rx = Some(rx);
-        let cancel = self.cancel.clone();
+        let gate = self.gate.clone();
         let progress = self.progress.clone();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -171,11 +303,21 @@ impl UpdateUi {
                     update::download_and_install_progress(
                         &release,
                         &mut |phase| {
+                            let installing = matches!(phase, UpdateProgress::Installing);
                             if let Ok(mut slot) = progress.lock() {
                                 *slot = Some(phase);
                             }
                             ctx.request_repaint();
-                            !cancel.load(Ordering::SeqCst)
+                            // Installing commits through the
+                            // gate (see InstallGate): if exit
+                            // claimed cancellation first, this
+                            // fails and the worker aborts
+                            // before the swap.
+                            if installing {
+                                gate.try_begin_install()
+                            } else {
+                                !gate.cancelled()
+                            }
                         },
                         &|| claim_install(),
                     )
@@ -206,7 +348,7 @@ impl UpdateUi {
                     self.status = match phase {
                         UpdateProgress::Downloading { done, total } => UpdateStatus::Downloading {
                             release,
-                            done,
+                            done: done.min(total),
                             total,
                         },
                         UpdateProgress::Verifying => UpdateStatus::Verifying { release },
@@ -222,22 +364,17 @@ impl UpdateUi {
                 if update::update_offered(&release, update::CURRENT_VERSION)
                     && self.installed_version.as_deref() != Some(&release.version)
                 {
-                    self.status = UpdateStatus::Available(release);
+                    self.known_available = Some(release.clone());
+                    self.enter_available(release);
                 } else {
+                    self.known_available = None;
                     self.status = UpdateStatus::UpToDate;
                 }
                 None
             }
             Ok(UpdateMsg::Checked(Err(error))) => {
                 self.rx = None;
-                // Auto-check fails silently (offline is normal);
-                // a manual check always answers plainly.
-                if self.manual {
-                    self.status = UpdateStatus::Failed(error);
-                } else {
-                    crate::diag::log(&format!("Klick: update check: {error}"));
-                    self.status = UpdateStatus::Idle;
-                }
+                self.on_check_failed(error);
                 None
             }
             Ok(UpdateMsg::Installed(Ok(exe))) => {
@@ -249,9 +386,13 @@ impl UpdateUi {
             }
             Ok(UpdateMsg::Installed(Err(error))) => {
                 self.rx = None;
+                // The worker is done; its gate claim (cancelled
+                // or a swap that failed) must not block exit
+                // or the next attempt.
+                self.gate.reset();
                 if error == "cancelled" {
                     if let Some(release) = self.status.release().cloned() {
-                        self.status = UpdateStatus::Available(release);
+                        self.enter_available(release);
                     }
                 } else {
                     self.status = UpdateStatus::Failed(error);
@@ -262,6 +403,7 @@ impl UpdateUi {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 self.rx = None;
+                self.gate.reset();
                 if self.status.busy() {
                     self.status =
                         UpdateStatus::Failed("the update stopped without finishing".into());
@@ -323,6 +465,7 @@ impl UpdateUi {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             let text = format!("Klick {version} is available");
                             let text_w = (ui.available_width() - 230.0).max(80.0);
                             ui.allocate_ui_with_layout(
@@ -339,17 +482,31 @@ impl UpdateUi {
                                     );
                                 },
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if mini_button(ui, dark, "Later", true).clicked() {
-                                    action = Some(DialogAction::Later(version.clone()));
-                                }
-                                if quiet_button(ui, dark, "View changes", true, None, None, true)
-                                    .clicked()
-                                {
-                                    action = Some(DialogAction::ViewRelease);
-                                }
-                            });
+                            // Left-to-right with a computed
+                            // spacer, so Tab reaches View
+                            // changes before Later, as painted
+                            // (right-to-left registered Later
+                            // first).
+                            let btn_w = |ui: &Ui, label: &str| {
+                                widgets::ink_width(
+                                    ui.painter(),
+                                    label,
+                                    egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
+                                ) + 28.0
+                            };
+                            let view_w = btn_w(ui, "View changes");
+                            let later_w = btn_w(ui, "Later");
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space((ui.available_width() - view_w - 8.0 - later_w).max(0.0));
+                            if quiet_button(ui, dark, "View changes", true, None, None, true)
+                                .clicked()
+                            {
+                                action = Some(DialogAction::ViewRelease);
+                            }
+                            ui.add_space(8.0);
+                            if mini_button(ui, dark, "Later", true).clicked() {
+                                action = Some(DialogAction::Later(version.clone()));
+                            }
                         });
                     });
             });
@@ -373,8 +530,21 @@ impl UpdateUi {
         block_reason: Option<&str>,
     ) -> Option<UpdateEvent> {
         if !self.dialog_open {
+            self.dialog_was_open = false;
+            self.dialog_focus_pending = false;
             return None;
         }
+        // The Clicker tab published the test-pad rect earlier
+        // this frame; the modal covers the pad, so a Left
+        // Hold press landing on the dialog must not start a
+        // run through the pad exception. Cleared every frame
+        // the dialog is open; the pad republishes once it
+        // closes.
+        crate::hotkey::clear_pad_rect();
+        if !self.dialog_was_open {
+            self.dialog_focus_pending = true;
+        }
+        self.dialog_was_open = true;
         let status = self.status.clone();
         let screen = ctx.content_rect();
         let width = 560.0_f32.min((screen.width() - 32.0).max(280.0));
@@ -398,7 +568,13 @@ impl UpdateUi {
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        dialog_body(ui, dark, &status, block_reason)
+                        dialog_body(
+                            ui,
+                            dark,
+                            &status,
+                            block_reason,
+                            &mut self.dialog_focus_pending,
+                        )
                     })
                     .inner
             });
@@ -432,6 +608,7 @@ fn dialog_body(
     dark: bool,
     status: &UpdateStatus,
     block_reason: Option<&str>,
+    focus_pending: &mut bool,
 ) -> Option<DialogAction> {
     let mut action = None;
     match status {
@@ -464,7 +641,7 @@ fn dialog_body(
             ui.add_space(10.0);
             if let UpdateStatus::Downloading { done, total, .. } = status {
                 let frac = if *total > 0 {
-                    *done as f32 / *total as f32
+                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -487,18 +664,20 @@ fn dialog_body(
                         egui::Label::new(RichText::new(reason).size(11.5).color(theme::warn(dark)))
                             .wrap(),
                     );
-                } else if !release
+                } else if let Some(block) = release
                     .asset
                     .as_ref()
-                    .is_some_and(update::asset_installable)
+                    .and_then(update::asset_install_block)
+                    .or_else(|| {
+                        release.asset.is_none().then(|| {
+                            "This release has no Klick.exe to install here. Use View release to download it by hand."
+                                .to_string()
+                        })
+                    })
                 {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "This release has no verified Klick.exe to install here. Use View release to download it by hand.",
-                            )
-                            .size(11.5)
-                            .color(theme::warn(dark)),
+                            RichText::new(block).size(11.5).color(theme::warn(dark)),
                         )
                         .wrap(),
                     );
@@ -520,7 +699,12 @@ fn dialog_body(
                     // seconds, and a dead Cancel button would lie.
                     if matches!(status, UpdateStatus::Downloading { .. }) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if mini_button(ui, dark, "Cancel download", true).clicked() {
+                            let resp = mini_button(ui, dark, "Cancel download", true);
+                            if *focus_pending {
+                                resp.request_focus();
+                                *focus_pending = false;
+                            }
+                            if resp.clicked() {
                                 action = Some(DialogAction::CancelDownload);
                             }
                         });
@@ -531,22 +715,41 @@ fn dialog_body(
                         .as_ref()
                         .is_some_and(update::asset_installable)
                         && block_reason.is_none();
+                    // Left-to-right with a computed spacer, so
+                    // Tab order matches the painted View
+                    // release / Later / Install update
+                    // (right-to-left registered Install first).
+                    let btn_w = |ui: &Ui, label: &str| {
+                        widgets::ink_width(
+                            ui.painter(),
+                            label,
+                            egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
+                        ) + 28.0
+                    };
+                    let later_w = btn_w(ui, "Later");
+                    let install_w = btn_w(ui, "Install update");
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     if mini_button(ui, dark, "View release", true).clicked() {
                         ui.ctx()
                             .open_url(egui::OpenUrl::new_tab(release.html_url.clone()));
                         action = Some(DialogAction::ViewRelease);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if quiet_button(ui, dark, "Install update", can_install, None, None, true)
-                            .clicked()
-                        {
-                            action = Some(DialogAction::Install);
-                        }
-                        if mini_button(ui, dark, "Later", true).clicked() {
-                            action = Some(DialogAction::Later(release.version.clone()));
-                        }
-                    });
+                    ui.add_space((ui.available_width() - later_w - 8.0 - install_w).max(0.0));
+                    let later = mini_button(ui, dark, "Later", true);
+                    if *focus_pending {
+                        // Safe default: Later, not Install.
+                        later.request_focus();
+                        *focus_pending = false;
+                    }
+                    if later.clicked() {
+                        action = Some(DialogAction::Later(release.version.clone()));
+                    }
+                    ui.add_space(8.0);
+                    if quiet_button(ui, dark, "Install update", can_install, None, None, true)
+                        .clicked()
+                    {
+                        action = Some(DialogAction::Install);
+                    }
                 }
             });
         }
@@ -572,7 +775,12 @@ fn dialog_body(
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if mini_button(ui, dark, "Close", true).clicked() {
+                    let resp = mini_button(ui, dark, "Close", true);
+                    if *focus_pending {
+                        resp.request_focus();
+                        *focus_pending = false;
+                    }
+                    if resp.clicked() {
                         action = Some(DialogAction::Close);
                     }
                 });
@@ -645,5 +853,96 @@ fn notes(ui: &mut Ui, dark: bool, text: &str) {
                 ui.add_space(3.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(version: &str) -> Release {
+        Release {
+            version: version.into(),
+            notes: String::new(),
+            html_url: update::RELEASES_PAGE.into(),
+            asset: None,
+            draft: false,
+            prerelease: false,
+        }
+    }
+
+    #[test]
+    fn failed_recheck_keeps_the_known_update() {
+        // A manual re-check that fails (offline) must not
+        // throw away the update an earlier check found.
+        let mut ui = UpdateUi {
+            status: UpdateStatus::Available(release("9.9.9")),
+            ..Default::default()
+        };
+        ui.prepare_check(true);
+        assert!(matches!(ui.status, UpdateStatus::Checking));
+        ui.on_check_failed("no answer from GitHub (offline?)".into());
+        match &ui.status {
+            UpdateStatus::Available(r) => assert_eq!(r.version, "9.9.9"),
+            other => panic!("known update lost: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_gate_lets_exactly_one_side_win() {
+        // Exit claims first: the worker's Installing commit
+        // fails, so it aborts before the swap.
+        let gate = InstallGate::new();
+        assert!(gate.try_cancel());
+        assert!(gate.try_cancel(), "cancel is idempotent");
+        assert!(gate.cancelled());
+        assert!(!gate.try_begin_install());
+        // Worker commits first: exit must refuse, however
+        // stale the polled status still looks.
+        let gate = InstallGate::new();
+        assert!(gate.try_begin_install());
+        assert!(gate.try_begin_install(), "commit is idempotent");
+        assert!(!gate.cancelled());
+        assert!(!gate.try_cancel());
+        // Reset (worker result received / fresh attempt)
+        // reopens the gate for the next round.
+        gate.reset();
+        assert!(gate.try_cancel());
+        gate.reset();
+        assert!(gate.try_begin_install());
+    }
+
+    #[test]
+    fn available_rearms_dialog_focus() {
+        // Manual check: the dialog opens on Checking and its
+        // Close button consumes the opening focus. Available
+        // arriving must owe Later focus again.
+        let mut ui = UpdateUi {
+            status: UpdateStatus::Checking,
+            dialog_open: true,
+            dialog_focus_pending: false,
+            ..Default::default()
+        };
+        ui.enter_available(release("9.9.9"));
+        assert!(matches!(ui.status, UpdateStatus::Available(_)));
+        assert!(ui.dialog_focus_pending);
+        // Dialog closed (auto-check): opening it later arms
+        // focus through the normal open path, not here.
+        let mut ui = UpdateUi::default();
+        ui.enter_available(release("9.9.9"));
+        assert!(!ui.dialog_focus_pending);
+    }
+
+    #[test]
+    fn failed_check_without_a_known_update_still_answers() {
+        let mut ui = UpdateUi::default();
+        ui.prepare_check(true);
+        ui.on_check_failed("no answer from GitHub (offline?)".into());
+        assert!(matches!(ui.status, UpdateStatus::Failed(_)));
+        // Auto-check with nothing known stays silent.
+        let mut ui = UpdateUi::default();
+        ui.prepare_check(false);
+        ui.on_check_failed("no answer from GitHub (offline?)".into());
+        assert!(matches!(ui.status, UpdateStatus::Idle));
     }
 }

@@ -871,6 +871,9 @@ fn snapshots() {
         );
     });
     shot("settings_narrow", 440.0, 660.0, |a| a.tab = Tab::Settings);
+    shot("advanced_narrow", 440.0, 660.0, |a| a.tab = Tab::Advanced);
+    shot("profiles_narrow", 440.0, 660.0, |a| a.tab = Tab::Profiles);
+    shot("clicker_clamp", 700.0, 500.0, |_| {});
     shot("settings_update_failed", w, h, |a| {
         a.tab = Tab::Settings;
         a.update
@@ -887,4 +890,13 @@ fn snapshots() {
         a.capture = Some((Instant::now(), true))
     });
     shot("narrow", 380.0, 660.0, |_| {});
+    // Keyboard focus walk: one Tab press per frame from cold,
+    // so the focus ring/order can be checked visually.
+    for tabs in [1usize, 5, 8, 10, 13, 18, 24] {
+        shot_tabs(&format!("focus_clicker_{tabs}"), w, h, |_| {}, tabs);
+    }
+    shot_tabs("focus_settings_3", w, h, |a| a.tab = Tab::Settings, 3);
+    shot_tabs("focus_settings_7", w, h, |a| a.tab = Tab::Settings, 7);
+    shot_tabs("focus_advanced_10", w, h, |a| a.tab = Tab::Advanced, 10);
+    shot_tabs("focus_advanced_11", w, h, |a| a.tab = Tab::Advanced, 11);
 }

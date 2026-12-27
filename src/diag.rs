@@ -22,17 +22,19 @@ const TRUNCATED: &str = "… [truncated]";
 /// entry across several untimestamped lines that read as
 /// separate events. Other control characters (a raw ESC in
 /// that snippet) become U+FFFD: written through, a terminal
-/// viewing the log would obey the escape. Bidi overrides
-/// and isolates get the same treatment: they are format
-/// chars, not controls, so `is_control` misses them, and
-/// one written through visually reorders the line a reader
-/// sees. U+2028/U+2029 line/paragraph separators collapse
+/// viewing the log would obey the escape. Invisible format
+/// chars get the same treatment (the config module's list:
+/// bidi overrides/isolates and marks U+061C/U+200E/U+200F,
+/// word joiner U+2060, BOM U+FEFF, tag chars, blank
+/// fillers): they are format chars, not controls, so
+/// `is_control` misses them, and one written through
+/// visually reorders or blanks the line a reader sees.
+/// U+2028/U+2029 line/paragraph separators collapse
 /// like newlines: they are Zl/Zp, not controls, but an
 /// editor still breaks the entry on them. Tab is kept.
 fn one_line(msg: &str) -> Cow<'_, str> {
     fn unsafe_char(c: char) -> bool {
-        (c.is_control() && c != '\t')
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        (c.is_control() && c != '\t') || crate::config::is_invisible_format(c)
     }
     let collapsed: Cow<'_, str> = if msg.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         Cow::Owned(
@@ -123,6 +125,14 @@ mod tests {
         // through, one in a copied-in config snippet visually
         // reorders the log line a reader sees.
         assert_eq!(one_line("a\u{202e}b\u{2066}c"), "a\u{fffd}b\u{fffd}c");
+        // The rest of the invisible-format set rides the
+        // same way: bidi marks (U+061C, U+200E/U+200F),
+        // word joiner (U+2060), a stray BOM (U+FEFF) and
+        // tag chars render as nothing or reorder the line.
+        assert_eq!(
+            one_line("a\u{61c}b\u{200e}c\u{200f}d\u{2060}e\u{feff}f\u{e0041}g"),
+            "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f\u{fffd}g"
+        );
         // U+2028/U+2029 are line/paragraph separators (Zl/Zp),
         // not controls: written through, an editor breaks the
         // entry across untimestamped lines exactly like a raw

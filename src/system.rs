@@ -67,20 +67,45 @@ pub fn title_capacity(reported_len: i32) -> Option<usize> {
     }
 }
 
+/// Outcome of claiming the single-instance mutex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleInstance {
+    /// This copy is the one running copy.
+    Claimed,
+    /// A copy is already running (or holds the name): this
+    /// launch must not run beside it.
+    Occupied,
+    /// The guard itself failed for another reason; the
+    /// caller decides (and logs the code honestly).
+    Failed(u32),
+}
+
+/// Win32 codes that mean "another copy holds the mutex":
+/// ERROR_ALREADY_EXISTS (183), and ERROR_ACCESS_DENIED (5) —
+/// a copy running as administrator created the mutex at high
+/// integrity, and a normal copy may not even open it. That
+/// denial is proof a copy is running, never a reason to run
+/// unguarded beside it (double click rate, config races).
+pub fn mutex_error_is_occupied(code: u32) -> bool {
+    code == 183 || code == 5
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows::core::{w, BOOL};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, HANDLE, HLOCAL, HWND, LPARAM, POINT, RECT,
+    };
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
         MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetTokenInformation, TokenElevation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
         ProcessPowerThrottling, SetEvent, SetProcessInformation, WaitForSingleObject,
         EVENT_MODIFY_STATE, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
@@ -185,6 +210,105 @@ mod imp {
         r.0 as isize > 32
     }
 
+    // ConvertStringSecurityDescriptorToSecurityDescriptorW
+    // lives behind the Win32_Security_Authorization feature,
+    // which this crate does not enable; the one call is
+    // declared directly instead of widening the feature set.
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut core::ffi::c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    /// Security attributes both integrity levels can use:
+    /// authenticated users get full access, and a LOW
+    /// mandatory label with no-write-up lets a normal copy
+    /// open what an administrator copy created (and the
+    /// reverse). With default attributes the elevated copy's
+    /// mutex/event were simply denied to the normal copy,
+    /// which then ran unguarded beside it. Returns the
+    /// attributes and the descriptor to LocalFree after the
+    /// create call; `None` falls back to default attributes
+    /// (the ACCESS_DENIED classification still guards).
+    fn shared_security_attributes() -> Option<(SECURITY_ATTRIBUTES, *mut core::ffi::c_void)> {
+        let sddl: Vec<u16> = "D:(A;;GA;;;AU)S:(ML;;NW;;;LW)"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: NUL-terminated SDDL outlives the call; the
+        // descriptor it allocates is freed by the caller.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1, // SDDL_REVISION_1
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || descriptor.is_null() {
+            return None;
+        }
+        Some((
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: false.into(),
+            },
+            descriptor,
+        ))
+    }
+
+    /// Claim the single-instance mutex. The handle is
+    /// intentionally leaked on success so the claim is held
+    /// for the process lifetime.
+    pub fn claim_single_instance() -> super::SingleInstance {
+        let shared = shared_security_attributes();
+        let attrs = shared
+            .as_ref()
+            .map(|(a, _)| a as *const SECURITY_ATTRIBUTES);
+        // SAFETY: static wide name; attributes (when present)
+        // outlive the call and are freed right after it.
+        let outcome = unsafe { CreateMutexW(attrs, true, w!("Klick-SingleInstance")) };
+        // Read last-error before freeing anything: LocalFree
+        // may overwrite ERROR_ALREADY_EXISTS.
+        // SAFETY: reading the thread's last-error code set by
+        // the CreateMutexW call above.
+        let last_error = unsafe { GetLastError() }.0;
+        if let Some((_, descriptor)) = shared {
+            // SAFETY: descriptor came from the SDDL conversion.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor)));
+            }
+        }
+        match outcome {
+            Ok(handle) => {
+                if last_error == 183 {
+                    // ERROR_ALREADY_EXISTS: not ours to hold.
+                    // SAFETY: valid handle from CreateMutexW.
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    super::SingleInstance::Occupied
+                } else {
+                    super::SingleInstance::Claimed
+                }
+            }
+            Err(e) => {
+                let code = e.code().0 as u32 & 0xFFFF;
+                if super::mutex_error_is_occupied(code) {
+                    super::SingleInstance::Occupied
+                } else {
+                    super::SingleInstance::Failed(code)
+                }
+            }
+        }
+    }
+
     /// First copy: create the "show" event and wait on it in the
     /// background. A later launch signals it via `signal_running_copy`.
     /// Returns a startup warning when the listener could not
@@ -193,9 +317,23 @@ mod imp {
     /// just the log. (`main` routes it to the shared warning
     /// slot once that exists.)
     pub fn listen_for_show_requests() -> Option<String> {
+        // Same shared attributes as the mutex: a normal copy
+        // must be able to signal an administrator copy's
+        // event (and the reverse), or "show the running copy"
+        // silently does nothing across integrity levels.
+        let shared = shared_security_attributes();
+        let attrs = shared
+            .as_ref()
+            .map(|(a, _)| a as *const SECURITY_ATTRIBUTES);
         // SAFETY: Win32 FFI; the event handle lives for the process.
-        let Ok(event) = (unsafe { CreateEventW(None, false, false, w!("Klick-ShowWindow")) })
-        else {
+        let created = unsafe { CreateEventW(attrs, false, false, w!("Klick-ShowWindow")) };
+        if let Some((_, descriptor)) = shared {
+            // SAFETY: descriptor came from the SDDL conversion.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor)));
+            }
+        }
+        let Ok(event) = created else {
             crate::diag::log("Klick: show-window event could not be created");
             return Some(
                 "Launching Klick again will not bring this window back. Restart Klick.".to_string(),
@@ -224,12 +362,20 @@ mod imp {
     }
 
     /// Second copy: ask the running one to show its window.
-    pub fn signal_running_copy() {
+    /// Returns whether the signal actually landed, so the
+    /// caller never logs "showed the running copy" for a
+    /// signal Windows denied (an older administrator copy's
+    /// event, say).
+    pub fn signal_running_copy() -> bool {
         // SAFETY: Win32 FFI; the handle is closed.
         unsafe {
-            if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Klick-ShowWindow")) {
-                let _ = SetEvent(h);
-                let _ = CloseHandle(h);
+            match OpenEventW(EVENT_MODIFY_STATE, false, w!("Klick-ShowWindow")) {
+                Ok(h) => {
+                    let sent = SetEvent(h).is_ok();
+                    let _ = CloseHandle(h);
+                    sent
+                }
+                Err(_) => false,
             }
         }
     }
@@ -245,14 +391,26 @@ mod imp {
         if cached != 0 {
             let hwnd = HWND(cached as *mut core::ffi::c_void);
             // SAFETY: querying a possibly stale handle is safe; the
-            // process-id check rejects a recycled handle.
+            // process-id check rejects a recycled handle, and
+            // the title check rejects a handle recycled by
+            // another window of this same process.
             let ours = unsafe {
                 if !IsWindow(Some(hwnd)).as_bool() {
                     false
                 } else {
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    pid == std::process::id()
+                    if pid != std::process::id() {
+                        false
+                    } else {
+                        let mut title = [0u16; 32];
+                        let len = GetWindowTextW(hwnd, &mut title);
+                        len > 0
+                            && matches!(
+                                String::from_utf16_lossy(&title[..len as usize]).as_str(),
+                                "Klick" | "Klick \u{b7} Clicking"
+                            )
+                    }
                 }
             };
             if ours {
@@ -529,7 +687,12 @@ mod imp {
     pub fn listen_for_show_requests() -> Option<String> {
         None
     }
-    pub fn signal_running_copy() {}
+    pub fn signal_running_copy() -> bool {
+        false
+    }
+    pub fn claim_single_instance() -> super::SingleInstance {
+        super::SingleInstance::Claimed
+    }
     pub fn disable_power_throttling() {}
     pub fn window_work_area_capacity() -> Option<(f32, f32)> {
         None
@@ -548,7 +711,20 @@ pub use imp::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_origin_into_work, title_capacity};
+    use super::{clamp_origin_into_work, mutex_error_is_occupied, title_capacity};
+
+    #[test]
+    fn access_denied_mutex_means_a_copy_is_running() {
+        // ERROR_ALREADY_EXISTS and ERROR_ACCESS_DENIED (an
+        // administrator copy's mutex, unopenable from a
+        // normal copy) both mean occupied; anything else is
+        // a guard failure, not proof of a running copy.
+        assert!(mutex_error_is_occupied(183));
+        assert!(mutex_error_is_occupied(5));
+        assert!(!mutex_error_is_occupied(0));
+        assert!(!mutex_error_is_occupied(2));
+        assert!(!mutex_error_is_occupied(87));
+    }
 
     #[test]
     fn title_buffer_fits_long_titles() {

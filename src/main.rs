@@ -45,6 +45,14 @@ fn has_flag(
     })
 }
 
+/// May a failed window attempt retry with MSAA off? Only
+/// the 4x attempt, and only when it failed before the app's
+/// first logic pass — after that, recreating the app resets
+/// live state and the failure was never about MSAA.
+fn msaa_retry_allowed(multisampling: u16, logic_ran: bool) -> bool {
+    multisampling != 0 && !logic_ran
+}
+
 fn main() -> eframe::Result<()> {
     // A show-request listener that could not start is routed
     // to the startup warning once the shared state exists
@@ -60,8 +68,6 @@ fn main() -> eframe::Result<()> {
     // leave no Klick running at all.
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-        use windows::Win32::System::Threading::CreateMutexW;
         let restarted = has_flag(std::env::args_os().skip(1), "--restarted", false);
         // The copy an update just installed (or a rollback just
         // restored) spawns while the previous copy is still
@@ -70,35 +76,28 @@ fn main() -> eframe::Result<()> {
         let updated = has_flag(std::env::args_os().skip(1), update::UPDATED_ARG, false);
         let mut attempts = if restarted || updated { 300 } else { 1 };
         loop {
-            // SAFETY: CreateMutexW with a static wide name; the handle is
-            // intentionally leaked so the mutex stays held for the process.
-            let outcome = unsafe {
-                match CreateMutexW(None, true, windows::core::w!("Klick-SingleInstance")) {
-                    Ok(handle) => {
-                        if GetLastError() == ERROR_ALREADY_EXISTS {
-                            let _ = CloseHandle(handle);
-                            Some(false)
-                        } else {
-                            Some(true)
-                        }
-                    }
-                    Err(_) => None,
-                }
-            };
-            match outcome {
-                Some(true) => break,
-                None => {
-                    diag::log("Klick: single-instance guard failed; running unguarded");
+            match system::claim_single_instance() {
+                system::SingleInstance::Claimed => break,
+                system::SingleInstance::Failed(code) => {
+                    diag::log(&format!(
+                        "Klick: single-instance guard failed (error {code}); running unguarded"
+                    ));
                     break;
                 }
-                Some(false) => {
+                // Occupied includes ACCESS_DENIED: a copy
+                // running as administrator holds the mutex at
+                // high integrity. That is a running copy,
+                // never a licence to run beside it.
+                system::SingleInstance::Occupied => {
                     attempts -= 1;
                     if attempts == 0 {
-                        system::signal_running_copy();
+                        let signalled = system::signal_running_copy();
                         diag::log(if restarted || updated {
                             "Klick: the previous copy did not close in time; restart given up"
-                        } else {
+                        } else if signalled {
                             "Klick: already running; showed the running copy"
+                        } else {
+                            "Klick: already running; could not ask it to show its window"
                         });
                         return Ok(());
                     }
@@ -115,7 +114,10 @@ fn main() -> eframe::Result<()> {
         // beside a running copy never reaches here, so it can
         // never trigger a rollback under it.
         if let Ok(exe) = std::env::current_exe() {
-            if update::update_launch_attempt(&exe) {
+            // Claim held: no live copy can be mid-write, so
+            // crash litter from marker/staging writes can go.
+            update::sweep_update_litter(&exe);
+            if update::update_launch_attempt(&exe, update::CURRENT_VERSION) {
                 diag::log("Klick: update did not start; rolled back to the previous version");
                 match update::relaunch_updated(&exe) {
                     Ok(()) => return Ok(()),
@@ -150,7 +152,7 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let rolled_back = std::env::current_exe()
         .ok()
-        .and_then(|exe| update::take_rolled_back_notice(&exe));
+        .and_then(|exe| update::take_rolled_back_notice(&exe, update::CURRENT_VERSION));
     #[cfg(not(windows))]
     let rolled_back: Option<String> = None;
     if let Some(failed) = &rolled_back {
@@ -213,20 +215,29 @@ fn main() -> eframe::Result<()> {
                 .with_icon(icon::egui_icon(256)),
             ..Default::default()
         };
-        let shared = shared.clone();
+        let app_shared = shared.clone();
         let attempt = eframe::run_native(
             "Klick",
             options,
-            Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared)) as Box<dyn eframe::App>)),
+            Box::new(move |cc| Ok(Box::new(ui::App::new(cc, app_shared)) as Box<dyn eframe::App>)),
         );
         let failed = attempt.is_err();
         result = Some(attempt);
         if !failed {
             break;
         }
-        if multisampling != 0 {
-            diag::log("Klick: 4x MSAA unavailable, retrying without it");
+        // Retry without MSAA only when the failure came
+        // before the app ever ran a logic pass (window/GL
+        // creation). A failure after the app ran is not an
+        // MSAA problem, and recreating the whole app would
+        // reset its state under the user.
+        if !msaa_retry_allowed(multisampling, shared.logic_ran()) {
+            if multisampling != 0 {
+                diag::log("Klick: window failed after the app had started; not retrying");
+            }
+            break;
         }
+        diag::log("Klick: 4x MSAA unavailable, retrying without it");
     }
     let result = result.expect("at least one window attempt");
     if let Err(e) = &result {
@@ -237,7 +248,7 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::has_flag;
+    use super::{has_flag, msaa_retry_allowed};
     use std::ffi::OsString;
 
     fn invalid_unicode_arg() -> OsString {
@@ -272,5 +283,14 @@ mod tests {
             "--restarted",
             false
         ));
+    }
+
+    #[test]
+    fn msaa_retry_only_before_first_logic_pass() {
+        assert!(msaa_retry_allowed(4, false));
+        // The app already ran: a late failure must not reset it.
+        assert!(!msaa_retry_allowed(4, true));
+        // The no-MSAA attempt never retries again.
+        assert!(!msaa_retry_allowed(0, false));
     }
 }

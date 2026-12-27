@@ -5,6 +5,37 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-27
+
+### Fixed
+
+- **Settings and profile recovery:** an empty or cut-off settings or profile file no longer defeats the backup copy or overwrites it, so Klick falls back to the last good settings instead of losing them.
+- **Second copy while running as administrator:** launching Klick again while an elevated copy is already running now correctly finds that copy instead of failing open, and the log says plainly what happened.
+- **Hotkey listening:** a brief tap no longer leaves dead mouse and keyboard listening unrepaired, a failed repair is now shown as a warning, and after repeated failures Klick falls back to polling so the hotkey keeps working.
+- **Stuck or forgotten presses:** a press can no longer be left stuck down or forgotten by a timing race, and no press can land after the emergency stop or the corner stop has already tripped.
+- **Update confirmation:** a finished update is now confirmed even while Klick sits in the tray, the confirmation is tied to the exact version that was installed, and closing Klick cleanly also confirms it, so a good update is never rolled back by mistake.
+- **Verified update install:** the fallback copy path now syncs and hash-checks the new exe like the main path, and a download is capped at the exact published size instead of being allowed to run past it.
+- **All-time totals:** impossibly large click or time totals from a hand-edited settings file no longer break every later save, and huge session times are banked exactly instead of wrapping or vanishing.
+- **Settings backup:** a failed settings save no longer consumes the backup copy, so the last good settings stay recoverable.
+- **Left Hold over the test pad:** holding the left button as the trigger over the test pad no longer confuses the trigger with the click target.
+- **Auto profile switch:** it no longer reloads from disk twice a second, and saving a profile no longer stomps the profile auto-switch just loaded.
+- **Route editing:** removing and moving route points together can no longer crash Klick.
+- **Tray wake:** moving over the tray icon no longer wakes Klick by mistake; only a real click does.
+- **Start with Windows:** the startup entry is compared correctly for long and expanded paths, the missing registry key is created when needed, and the entry is verified before it is removed.
+- **Profile names:** names that look identical to an existing profile are refused up front instead of creating a confusing duplicate.
+- **Graphics fallback:** the anti-aliasing retry now only happens before the first frame of logic, so it can no longer disturb a running session.
+- **Diagnostics and counts:** invisible characters are stripped from diagnostic text, and the live counts can no longer panic or overflow.
+- **Button contrast:** the armed danger button and the selected control in the light theme are now clearly readable in both themes, including while hovering.
+- **Keyboard order:** Tab now moves through the window in the order you see it — footer icons last, Telegram before GitHub, and the Advanced rows, route buttons, update banner and update dialog all step left to right instead of jumping backwards.
+- **Update dialog focus:** the dialog now starts with the safe choice focused, so Space and Enter work the moment it opens, including when a manual check finds the update while the dialog is already open.
+- **Test pad:** it is no longer a fake button that takes keyboard focus but ignores Space and Enter; it now reports clicks only.
+- **Keyboard explanations:** switch explanations and footer icon names now appear on keyboard focus too, not only on mouse hover.
+- **Speed slider focus:** the clicks-per-second slider now shows a visible focus ring when reached by keyboard.
+- **Quitting during an update install:** closing Klick, quitting from the tray or restarting as administrator can no longer kill the process in the middle of replacing the exe; whichever side wins the race, the other stops cleanly.
+- **Stuck press of the other kind:** if a key release was blocked and you switch to clicking a mouse button (or the other way round), Klick now waits for the stuck input instead of pressing over it.
+- **Auto profile switch freshness:** a profile waiting to load while a run finishes is now read fresh from disk when it applies, so edits or deletion during a long run are honoured instead of loading a stale copy.
+- **Test pad under the update dialog:** holding the left button over the update dialog no longer starts a run through the test pad hidden underneath it.
+
 ## [0.4.4] - 2026-12-26
 
 ### Fixed

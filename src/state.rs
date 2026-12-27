@@ -145,6 +145,12 @@ pub struct SharedState {
     pub dirty: AtomicBool,
     /// Bumped on every profile write-back; the engine re-reads only then.
     pub profile_version: AtomicU64,
+    /// The UI has completed at least one logic pass. The
+    /// MSAA startup retry reads this: a window failure
+    /// before it is a creation problem worth one retry
+    /// without MSAA; a failure after it must never recreate
+    /// (and reset) a running app.
+    logic_ran: AtomicBool,
     /// Run signal the engine parks on while idle.
     pub run_signal: (Mutex<bool>, Condvar),
     pub play_sounds: AtomicBool,
@@ -195,6 +201,7 @@ impl SharedState {
             admin_blocked: AtomicBool::new(false),
             dirty: AtomicBool::new(recovered.is_some()),
             profile_version: AtomicU64::new(0),
+            logic_ran: AtomicBool::new(false),
             run_signal: (Mutex::new(false), Condvar::new()),
             play_sounds: AtomicBool::new(play_sounds),
             safety_corner_stop: AtomicBool::new(safety_corner_stop),
@@ -563,6 +570,14 @@ impl SharedState {
         let mut cfg = lock_write(&self.config);
         cfg.setup = profile;
         cfg.setup.clamp();
+    }
+
+    pub fn mark_logic_ran(&self) {
+        self.logic_ran.store(true, Ordering::SeqCst);
+    }
+
+    pub fn logic_ran(&self) -> bool {
+        self.logic_ran.load(Ordering::SeqCst)
     }
 
     pub fn bump_profile_version(&self) {

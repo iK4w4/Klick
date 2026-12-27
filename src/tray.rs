@@ -166,7 +166,18 @@ mod imp {
                 }
             }
             MenuEvent::set_event_handler(Some(|ev| forward_and_wake(TrayUiEvent::Menu(ev))));
-            TrayIconEvent::set_event_handler(Some(|ev| forward_and_wake(TrayUiEvent::Icon(ev))));
+            // Clicks only: Enter/Move/Leave fire for every
+            // mouse move across the icon, and forwarding them
+            // woke the whole UI loop each time for events the
+            // poll discards anyway.
+            TrayIconEvent::set_event_handler(Some(|ev| {
+                if matches!(
+                    ev,
+                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                ) {
+                    forward_and_wake(TrayUiEvent::Icon(ev));
+                }
+            }));
 
             let show_item = MenuItem::new("Show window", true, None);
             let exit_item = MenuItem::new("Exit", true, None);

@@ -209,6 +209,228 @@ pub fn profile_exists(name: &str) -> bool {
     profile_path(name).is_some_and(|p| p.is_file())
 }
 
+/// Composition key for identical-looking names: the common
+/// base + combining-mark sequences (Latin, Greek, Cyrillic)
+/// folded to their precomposed form, so "café" typed with a
+/// combining acute and "café" precomposed share a key. Not
+/// full Unicode normalization (no such dependency, and
+/// adding one for this is not worth it) — it covers the
+/// spellings a keyboard or a paste actually produces.
+fn composition_key(name: &str) -> String {
+    fn compose(base: char, mark: char) -> Option<char> {
+        Some(match (base, mark) {
+            ('A', '\u{300}') => 'À',
+            ('A', '\u{301}') => 'Á',
+            ('A', '\u{302}') => 'Â',
+            ('A', '\u{303}') => 'Ã',
+            ('A', '\u{308}') => 'Ä',
+            ('A', '\u{30a}') => 'Å',
+            ('A', '\u{304}') => 'Ā',
+            ('A', '\u{306}') => 'Ă',
+            ('A', '\u{328}') => 'Ą',
+            ('a', '\u{300}') => 'à',
+            ('a', '\u{301}') => 'á',
+            ('a', '\u{302}') => 'â',
+            ('a', '\u{303}') => 'ã',
+            ('a', '\u{308}') => 'ä',
+            ('a', '\u{30a}') => 'å',
+            ('a', '\u{304}') => 'ā',
+            ('a', '\u{306}') => 'ă',
+            ('a', '\u{328}') => 'ą',
+            ('C', '\u{301}') => 'Ć',
+            ('C', '\u{302}') => 'Ĉ',
+            ('C', '\u{307}') => 'Ċ',
+            ('C', '\u{30c}') => 'Č',
+            ('C', '\u{327}') => 'Ç',
+            ('c', '\u{301}') => 'ć',
+            ('c', '\u{302}') => 'ĉ',
+            ('c', '\u{307}') => 'ċ',
+            ('c', '\u{30c}') => 'č',
+            ('c', '\u{327}') => 'ç',
+            ('D', '\u{30c}') => 'Ď',
+            ('d', '\u{30c}') => 'ď',
+            ('E', '\u{300}') => 'È',
+            ('E', '\u{301}') => 'É',
+            ('E', '\u{302}') => 'Ê',
+            ('E', '\u{308}') => 'Ë',
+            ('E', '\u{304}') => 'Ē',
+            ('E', '\u{306}') => 'Ĕ',
+            ('E', '\u{307}') => 'Ė',
+            ('E', '\u{328}') => 'Ę',
+            ('E', '\u{30c}') => 'Ě',
+            ('e', '\u{300}') => 'è',
+            ('e', '\u{301}') => 'é',
+            ('e', '\u{302}') => 'ê',
+            ('e', '\u{308}') => 'ë',
+            ('e', '\u{304}') => 'ē',
+            ('e', '\u{306}') => 'ĕ',
+            ('e', '\u{307}') => 'ė',
+            ('e', '\u{328}') => 'ę',
+            ('e', '\u{30c}') => 'ě',
+            ('G', '\u{302}') => 'Ĝ',
+            ('G', '\u{306}') => 'Ğ',
+            ('G', '\u{307}') => 'Ġ',
+            ('G', '\u{327}') => 'Ģ',
+            ('g', '\u{302}') => 'ĝ',
+            ('g', '\u{306}') => 'ğ',
+            ('g', '\u{307}') => 'ġ',
+            ('g', '\u{327}') => 'ģ',
+            ('H', '\u{302}') => 'Ĥ',
+            ('h', '\u{302}') => 'ĥ',
+            ('I', '\u{300}') => 'Ì',
+            ('I', '\u{301}') => 'Í',
+            ('I', '\u{302}') => 'Î',
+            ('I', '\u{308}') => 'Ï',
+            ('I', '\u{303}') => 'Ĩ',
+            ('I', '\u{304}') => 'Ī',
+            ('I', '\u{306}') => 'Ĭ',
+            ('I', '\u{307}') => 'İ',
+            ('I', '\u{328}') => 'Į',
+            ('i', '\u{300}') => 'ì',
+            ('i', '\u{301}') => 'í',
+            ('i', '\u{302}') => 'î',
+            ('i', '\u{308}') => 'ï',
+            ('i', '\u{303}') => 'ĩ',
+            ('i', '\u{304}') => 'ī',
+            ('i', '\u{306}') => 'ĭ',
+            ('i', '\u{328}') => 'į',
+            ('J', '\u{302}') => 'Ĵ',
+            ('j', '\u{302}') => 'ĵ',
+            ('K', '\u{327}') => 'Ķ',
+            ('k', '\u{327}') => 'ķ',
+            ('L', '\u{301}') => 'Ĺ',
+            ('L', '\u{327}') => 'Ļ',
+            ('L', '\u{30c}') => 'Ľ',
+            ('l', '\u{301}') => 'ĺ',
+            ('l', '\u{327}') => 'ļ',
+            ('l', '\u{30c}') => 'ľ',
+            ('N', '\u{303}') => 'Ñ',
+            ('N', '\u{301}') => 'Ń',
+            ('N', '\u{327}') => 'Ņ',
+            ('N', '\u{30c}') => 'Ň',
+            ('n', '\u{303}') => 'ñ',
+            ('n', '\u{301}') => 'ń',
+            ('n', '\u{327}') => 'ņ',
+            ('n', '\u{30c}') => 'ň',
+            ('O', '\u{300}') => 'Ò',
+            ('O', '\u{301}') => 'Ó',
+            ('O', '\u{302}') => 'Ô',
+            ('O', '\u{303}') => 'Õ',
+            ('O', '\u{308}') => 'Ö',
+            ('O', '\u{304}') => 'Ō',
+            ('O', '\u{306}') => 'Ŏ',
+            ('O', '\u{30b}') => 'Ő',
+            ('o', '\u{300}') => 'ò',
+            ('o', '\u{301}') => 'ó',
+            ('o', '\u{302}') => 'ô',
+            ('o', '\u{303}') => 'õ',
+            ('o', '\u{308}') => 'ö',
+            ('o', '\u{304}') => 'ō',
+            ('o', '\u{306}') => 'ŏ',
+            ('o', '\u{30b}') => 'ő',
+            ('R', '\u{301}') => 'Ŕ',
+            ('R', '\u{327}') => 'Ŗ',
+            ('R', '\u{30c}') => 'Ř',
+            ('r', '\u{301}') => 'ŕ',
+            ('r', '\u{327}') => 'ŗ',
+            ('r', '\u{30c}') => 'ř',
+            ('S', '\u{301}') => 'Ś',
+            ('S', '\u{302}') => 'Ŝ',
+            ('S', '\u{327}') => 'Ş',
+            ('S', '\u{30c}') => 'Š',
+            ('s', '\u{301}') => 'ś',
+            ('s', '\u{302}') => 'ŝ',
+            ('s', '\u{327}') => 'ş',
+            ('s', '\u{30c}') => 'š',
+            ('T', '\u{327}') => 'Ţ',
+            ('T', '\u{30c}') => 'Ť',
+            ('t', '\u{327}') => 'ţ',
+            ('t', '\u{30c}') => 'ť',
+            ('U', '\u{300}') => 'Ù',
+            ('U', '\u{301}') => 'Ú',
+            ('U', '\u{302}') => 'Û',
+            ('U', '\u{308}') => 'Ü',
+            ('U', '\u{303}') => 'Ũ',
+            ('U', '\u{304}') => 'Ū',
+            ('U', '\u{306}') => 'Ŭ',
+            ('U', '\u{30a}') => 'Ů',
+            ('U', '\u{30b}') => 'Ű',
+            ('U', '\u{328}') => 'Ų',
+            ('u', '\u{300}') => 'ù',
+            ('u', '\u{301}') => 'ú',
+            ('u', '\u{302}') => 'û',
+            ('u', '\u{308}') => 'ü',
+            ('u', '\u{303}') => 'ũ',
+            ('u', '\u{304}') => 'ū',
+            ('u', '\u{306}') => 'ŭ',
+            ('u', '\u{30a}') => 'ů',
+            ('u', '\u{30b}') => 'ű',
+            ('u', '\u{328}') => 'ų',
+            ('Y', '\u{301}') => 'Ý',
+            ('Y', '\u{308}') => 'Ÿ',
+            ('Y', '\u{302}') => 'Ŷ',
+            ('y', '\u{301}') => 'ý',
+            ('y', '\u{308}') => 'ÿ',
+            ('y', '\u{302}') => 'ŷ',
+            ('Z', '\u{301}') => 'Ź',
+            ('Z', '\u{307}') => 'Ż',
+            ('Z', '\u{30c}') => 'Ž',
+            ('z', '\u{301}') => 'ź',
+            ('z', '\u{307}') => 'ż',
+            ('z', '\u{30c}') => 'ž',
+            ('Α', '\u{301}') => 'Ά',
+            ('Ε', '\u{301}') => 'Έ',
+            ('Η', '\u{301}') => 'Ή',
+            ('Ι', '\u{301}') => 'Ί',
+            ('Ι', '\u{308}') => 'Ϊ',
+            ('Ο', '\u{301}') => 'Ό',
+            ('Υ', '\u{301}') => 'Ύ',
+            ('Υ', '\u{308}') => 'Ϋ',
+            ('Ω', '\u{301}') => 'Ώ',
+            ('α', '\u{301}') => 'ά',
+            ('ε', '\u{301}') => 'έ',
+            ('η', '\u{301}') => 'ή',
+            ('ι', '\u{301}') => 'ί',
+            ('ι', '\u{308}') => 'ϊ',
+            ('ο', '\u{301}') => 'ό',
+            ('υ', '\u{301}') => 'ύ',
+            ('υ', '\u{308}') => 'ϋ',
+            ('ω', '\u{301}') => 'ώ',
+            ('Е', '\u{308}') => 'Ё',
+            ('е', '\u{308}') => 'ё',
+            ('И', '\u{306}') => 'Й',
+            ('и', '\u{306}') => 'й',
+            ('У', '\u{306}') => 'Ў',
+            ('у', '\u{306}') => 'ў',
+            ('Г', '\u{301}') => 'Ѓ',
+            ('г', '\u{301}') => 'ѓ',
+            ('І', '\u{308}') => 'Ї',
+            ('і', '\u{308}') => 'ї',
+            _ => return None,
+        })
+    }
+    let mut out: Vec<char> = Vec::with_capacity(name.chars().count());
+    for c in name.chars() {
+        match out.last().and_then(|base| compose(*base, c)) {
+            Some(composed) => *out.last_mut().expect("base exists") = composed,
+            None => out.push(c),
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// An existing profile whose name looks identical to `safe`
+/// but is not the same name (composed vs decomposed): the
+/// list would show two entries nobody can tell apart, and
+/// load/delete by sight is a coin flip.
+fn identical_looking(existing: &[String], safe: &str) -> Option<String> {
+    let key = composition_key(safe);
+    existing
+        .iter()
+        .find(|n| n.as_str() != safe && composition_key(n) == key)
+        .cloned()
+}
+
 /// Save `profile` under `name`. Returns Ok(()) or an IO error.
 /// The caller confirms overwrites; this writes what it is told.
 pub fn save_profile(name: &str, profile: &Profile) -> std::io::Result<()> {
@@ -220,6 +442,19 @@ pub fn save_profile(name: &str, profile: &Profile) -> std::io::Result<()> {
             "reserved Windows device name",
         ));
     };
+    // Refuse a second, identical-looking name (composed vs
+    // decomposed): overwriting the same name is the caller's
+    // confirmed choice, but a look-alike twin is never one.
+    let safe = sanitize_name(name);
+    if let Some(existing) = identical_looking(&list_profiles(), &safe) {
+        crate::diag::log(&format!(
+            "Klick: profile save refused: '{safe}' looks identical to existing profile '{existing}'"
+        ));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a profile with an identical-looking name already exists",
+        ));
+    }
     std::fs::create_dir_all(profiles_dir())?;
     let mut setup = profile.clone();
     setup.clamp();
@@ -242,6 +477,18 @@ pub fn save_profile(name: &str, profile: &Profile) -> std::io::Result<()> {
 /// earlier shape with an embedded `[app]` section, which is
 /// ignored). `None` when it does not parse as this format.
 fn parse_profile_text(name: &str, text: &str) -> Option<Profile> {
+    // An empty, comments-only, or valid-prefix-truncated
+    // profile parsed as a full default setup (version
+    // defaulting to 1), so loading it silently replaced the
+    // current setup with defaults. No recognized setup key
+    // = corrupt, same gate as the config file; `version`
+    // alone (what a truncated prefix keeps) does not count.
+    if !crate::config::text_has_recognized_setup(text) {
+        crate::diag::log(&format!(
+            "Klick: profile '{name}' carries no recognized settings (empty or truncated); ignoring it"
+        ));
+        return None;
+    }
     let file: ProfileFile = toml::from_str(text).ok()?;
     if file.version != crate::config::CONFIG_VERSION {
         crate::diag::log(&format!(
@@ -266,8 +513,24 @@ pub fn load_profile(name: &str) -> Option<Profile> {
 
 /// Delete the profile file under `name`. True only when a file
 /// was actually removed; false when there was nothing there.
+/// The bool stays (the caller already tells missing from
+/// still-there via `profile_exists`), but a real failure —
+/// locked, read-only — is logged with its reason instead of
+/// vanishing into the same false as "never existed".
 pub fn delete_profile(name: &str) -> bool {
-    profile_path(name).is_some_and(|p| std::fs::remove_file(p).is_ok())
+    let Some(path) = profile_path(name) else {
+        return false;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            crate::diag::log(&format!(
+                "Klick: profile '{name}' could not be deleted: {e}"
+            ));
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +691,50 @@ mod tests {
         }
         let game = profile_path("Game").expect("normal name has a path");
         assert!(game.ends_with("profiles/Game.toml"), "{game:?}");
+    }
+
+    #[test]
+    fn empty_or_truncated_profile_is_corrupt_not_defaults() {
+        // Same gate as the config file: an empty,
+        // comments-only, or valid-prefix-truncated profile
+        // used to load as a full default setup.
+        for text in [
+            "",
+            "# just a comment\n",
+            "version = 1\n",
+            "version = 1\n[click]\n",
+            "[app]\ndark_theme = false\n",
+            "[click]\nunknown = 1\n",
+        ] {
+            assert!(parse_profile_text("Game", text).is_none(), "{text:?}");
+        }
+        // One recognized setup key is a real partial profile.
+        let back = parse_profile_text("Game", "[click]\ninterval_ms = 33.0\n")
+            .expect("partial profile parses");
+        assert_eq!(back.click.interval_ms, 33.0);
+    }
+
+    #[test]
+    fn identical_looking_names_are_detected() {
+        // Composed vs decomposed café render the same in the
+        // list but are different files; saving the twin is
+        // refused, overwriting the same name is not.
+        let existing = vec!["café".to_string(), "Game".to_string()];
+        assert_eq!(
+            identical_looking(&existing, "cafe\u{301}").as_deref(),
+            Some("café")
+        );
+        assert_eq!(identical_looking(&existing, "café"), None);
+        assert_eq!(identical_looking(&existing, "Game"), None);
+        assert_eq!(identical_looking(&existing, "Other"), None);
+        // The reverse direction (decomposed on disk) matches too.
+        let existing = vec!["cafe\u{301}".to_string()];
+        assert_eq!(
+            identical_looking(&existing, "café").as_deref(),
+            Some("cafe\u{301}")
+        );
+        assert_eq!(composition_key("cafe\u{301}"), "café");
+        assert_eq!(composition_key("Z\u{30c}ena"), "Žena");
     }
 
     #[test]

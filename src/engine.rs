@@ -81,7 +81,13 @@ pub(crate) fn suppression_active(latch_set: bool, suppress_until_ms: u64, now_ms
 /// outstanding (release may be claimed), 5..=9 = arming
 /// (latch set before `SendInput`, press not landed yet —
 /// a safe-release must not claim it and send an up before
-/// the down), `u8::MAX` = none.
+/// the down), 10..=14 = claimed (one sender owns the up
+/// and has not sent it yet — the latch must stay visible
+/// until it lands, or a concurrent press can arm over the
+/// claim and the claimed up then releases the NEW press,
+/// whose own up later fires unpressed; a concurrent
+/// safe-release likewise returned while the up was still
+/// unsent), `u8::MAX` = none.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const LATCH_NONE: u8 = u8::MAX;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -89,10 +95,15 @@ pub(crate) fn latch_arming(index: u8) -> u8 {
     index + 5
 }
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn latch_claimed(index: u8) -> u8 {
+    index + 10
+}
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn latch_button_index(latch: u8) -> Option<u8> {
     match latch {
         0..=4 => Some(latch),
         5..=9 => Some(latch - 5),
+        10..=14 => Some(latch - 10),
         _ => None,
     }
 }
@@ -106,28 +117,68 @@ pub(crate) fn latch_is_arming(latch: u8) -> bool {
     (5..=9).contains(&latch)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn latch_is_claimed(latch: u8) -> bool {
+    (10..=14).contains(&latch)
+}
+
 /// Injected-key latch encoding: the VK itself (<= 0xFF) =
-/// outstanding, VK | 0x100 = arming, 0 = none.
+/// outstanding, VK | 0x100 = arming, VK | 0x200 = claimed
+/// (see the button latch), 0 = none.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn key_latch_arming(vk: u32) -> u32 {
     vk | 0x100
 }
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_latch_claimed(vk: u32) -> u32 {
+    vk | 0x200
+}
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn key_latch_vk(latch: u32) -> Option<u32> {
     match latch {
         0 => None,
-        v if v & 0x100 != 0 => Some(v & 0xFF),
-        v => Some(v),
+        v => Some(v & 0xFF),
     }
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn key_latch_is_outstanding(latch: u32) -> bool {
-    latch != 0 && latch & 0x100 == 0
+    latch != 0 && latch & 0x300 == 0
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn key_latch_is_arming(latch: u32) -> bool {
-    latch != 0 && latch & 0x100 != 0
+    latch & 0x100 != 0
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_latch_is_claimed(latch: u32) -> bool {
+    latch & 0x200 != 0
+}
+
+/// May a press arm right now? Rechecked immediately before
+/// arming in `do_click`: the wait that scheduled the press
+/// can return, and then the admin check / cursor move /
+/// stuck-release runs before the down is sent — an
+/// emergency stop, safety-corner trip, hold release or
+/// stop/restart landing in that gap must not let one more
+/// press through.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn press_may_arm(running: bool, emergency: bool, superseded: bool, abort: bool) -> bool {
+    running && !emergency && !superseded && !abort
+}
+
+/// Is either injected latch still owed its up (outstanding,
+/// or claimed by a sender whose up has not landed)? Either
+/// latch blocks a new press, whatever the current target is:
+/// checking only the target's own latch let a run switch
+/// from a stuck key to mouse clicks (or the reverse) and
+/// press over the input that was still held down.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn any_latch_stuck(button_latch: u8, key_latch: u32) -> bool {
+    latch_is_outstanding(button_latch)
+        || latch_is_claimed(button_latch)
+        || key_latch_is_outstanding(key_latch)
+        || key_latch_is_claimed(key_latch)
 }
 
 /// Split a `MAPVK_VK_TO_VSC_EX` result into the scan code to
@@ -512,40 +563,58 @@ mod imp {
     }
 
     /// Release exactly the button/key this engine injected
-    /// (safe-release). Only an OUTSTANDING press is claimed:
-    /// an arming press has not landed yet, and sending its
+    /// (safe-release). Only an OUTSTANDING press is claimed,
+    /// into the distinct CLAIMED state: clearing the latch
+    /// at claim time hid the unsent up — a concurrent press
+    /// could arm over it (the claimed up then released the
+    /// new press, whose own up fired unpressed) and a
+    /// concurrent safe-release returned while the up was
+    /// still unsent. Claimed resolves to none only after
+    /// the up lands, or back to outstanding when it fails.
+    /// An arming press has not landed yet, and sending its
     /// up first would leave the down that follows stuck.
-    /// But an exit that merely skips an arming press strands
-    /// it the same way — the down lands, the process dies
-    /// before the engine's up — so wait for the press to
-    /// land (the arming window is one SendInput) and claim
-    /// it then, up to ~100 ms. A failed up is not retried
-    /// here: the latch stays outstanding for the next call.
-    /// The grace suppression is armed before each claim so
-    /// poll fallbacks never see a gap.
+    /// But an exit that merely skips an arming (or claimed)
+    /// press strands it the same way — the down lands, the
+    /// process dies before the up — so wait for it to
+    /// resolve and claim it then, up to ~100 ms. A failed
+    /// up is not retried here: the latch stays outstanding
+    /// for the next call. The grace suppression is armed
+    /// before each claim so poll fallbacks never see a gap.
     pub fn release_all_buttons(shared: &SharedState) {
         let mut button_tried = false;
         let mut key_tried = false;
         for _ in 0..=100 {
             let latch = INJECTED_BUTTON.load(Ordering::SeqCst);
             if super::latch_is_outstanding(latch) && !button_tried {
-                button_tried = true;
                 arm_button_suppression();
                 if INJECTED_BUTTON
-                    .compare_exchange(latch, super::LATCH_NONE, Ordering::SeqCst, Ordering::SeqCst)
+                    .compare_exchange(
+                        latch,
+                        super::latch_claimed(latch),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
                     .is_ok()
                 {
+                    button_tried = true;
                     if let Some(button) = button_from_index(latch) {
                         let (flag, data) = button_up_flag(button);
                         let inputs = [mouse_input(0, 0, data, flag)];
-                        if send_input(&inputs) != inputs.len()
-                            && send_input(&inputs) != inputs.len()
+                        if send_input(&inputs) == inputs.len()
+                            || send_input(&inputs) == inputs.len()
                         {
+                            let _ = INJECTED_BUTTON.compare_exchange(
+                                super::latch_claimed(latch),
+                                super::LATCH_NONE,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        } else {
                             shared.send_failures.fetch_add(1, Ordering::SeqCst);
                             // Restore only if nobody claimed or
                             // replaced the latch meanwhile.
                             let _ = INJECTED_BUTTON.compare_exchange(
-                                super::LATCH_NONE,
+                                super::latch_claimed(latch),
                                 latch,
                                 Ordering::SeqCst,
                                 Ordering::SeqCst,
@@ -553,20 +622,36 @@ mod imp {
                         }
                     }
                 }
+                // A lost claim race: the winner owns the up;
+                // the wait below rides out its resolution,
+                // and a restored outstanding latch is then
+                // claimed here (button_tried is still false).
             }
             let latch = INJECTED_KEY.load(Ordering::SeqCst);
             if super::key_latch_is_outstanding(latch) && !key_tried {
-                key_tried = true;
                 arm_key_suppression();
                 if INJECTED_KEY
-                    .compare_exchange(latch, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .compare_exchange(
+                        latch,
+                        super::key_latch_claimed(latch),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
                     .is_ok()
                 {
+                    key_tried = true;
                     let inputs = [key_input(latch, true)];
-                    if send_input(&inputs) != inputs.len() && send_input(&inputs) != inputs.len() {
+                    if send_input(&inputs) == inputs.len() || send_input(&inputs) == inputs.len() {
+                        let _ = INJECTED_KEY.compare_exchange(
+                            super::key_latch_claimed(latch),
+                            0,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    } else {
                         shared.send_failures.fetch_add(1, Ordering::SeqCst);
                         let _ = INJECTED_KEY.compare_exchange(
-                            0,
+                            super::key_latch_claimed(latch),
                             latch,
                             Ordering::SeqCst,
                             Ordering::SeqCst,
@@ -574,9 +659,19 @@ mod imp {
                     }
                 }
             }
-            if !super::latch_is_arming(INJECTED_BUTTON.load(Ordering::SeqCst))
-                && !super::key_latch_is_arming(INJECTED_KEY.load(Ordering::SeqCst))
-            {
+            let button = INJECTED_BUTTON.load(Ordering::SeqCst);
+            let key = INJECTED_KEY.load(Ordering::SeqCst);
+            // Wait out an arming press (down not landed) and
+            // another sender's claimed up. An outstanding
+            // latch we already tried and failed on is left
+            // for the next call, as before.
+            let button_pending = super::latch_is_arming(button)
+                || super::latch_is_claimed(button)
+                || (super::latch_is_outstanding(button) && !button_tried);
+            let key_pending = super::key_latch_is_arming(key)
+                || super::key_latch_is_claimed(key)
+                || (super::key_latch_is_outstanding(key) && !key_tried);
+            if !button_pending && !key_pending {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -1129,6 +1224,8 @@ mod imp {
                                 hold,
                                 &env,
                                 duration_deadline,
+                                &corner,
+                                &move_watch,
                                 &abort,
                             ) {
                                 if first_down_at.is_none() {
@@ -1287,6 +1384,7 @@ mod imp {
     /// it; a failed up restores the latch for a later
     /// safe-release), with the poll-suppression grace armed
     /// before the claim so there is never a gap.
+    #[allow(clippy::too_many_arguments)]
     fn do_click(
         shared: &SharedState,
         generation: u64,
@@ -1294,6 +1392,8 @@ mod imp {
         hold_ms: f64,
         env: &Env,
         cap: Option<i64>,
+        corner: &CornerWatch,
+        move_watch: &MoveWatch,
         abort: &dyn Fn() -> bool,
     ) -> Option<(Instant, i64)> {
         let freq = env.freq;
@@ -1303,21 +1403,40 @@ mod imp {
         // for good, so release first — and if the up still
         // fails, skip this press with the latch intact
         // instead of pressing over a stuck input.
-        if super::latch_is_outstanding(INJECTED_BUTTON.load(Ordering::SeqCst))
-            || super::key_latch_is_outstanding(INJECTED_KEY.load(Ordering::SeqCst))
-        {
+        if super::any_latch_stuck(
+            INJECTED_BUTTON.load(Ordering::SeqCst),
+            INJECTED_KEY.load(Ordering::SeqCst),
+        ) {
             release_all_buttons(shared);
-            let still_stuck = match profile.click.target {
-                PressTarget::Key { .. } => {
-                    super::key_latch_is_outstanding(INJECTED_KEY.load(Ordering::SeqCst))
-                }
-                PressTarget::Mouse(_) => {
-                    super::latch_is_outstanding(INJECTED_BUTTON.load(Ordering::SeqCst))
-                }
-            };
-            if still_stuck {
+            // Either latch still stuck blocks the press, even
+            // when it is not this run's target type: the held
+            // input is still down either way.
+            if super::any_latch_stuck(
+                INJECTED_BUTTON.load(Ordering::SeqCst),
+                INJECTED_KEY.load(Ordering::SeqCst),
+            ) {
                 return None;
             }
+        }
+        // Recheck immediately before arming (see
+        // `press_may_arm`): everything since the scheduling
+        // wait returned — admin check, cursor move, the
+        // stuck-release above — is time for an emergency /
+        // corner / hold-release / stop-restart to land, and
+        // none of them may let this press through. An abort
+        // reason stops the run with its reason, exactly as
+        // a wait that saw it would.
+        let aborted = abort();
+        if aborted {
+            stop_for_abort(shared, profile, corner, move_watch, generation);
+        }
+        if !super::press_may_arm(
+            shared.is_running(),
+            shared.emergency.load(Ordering::SeqCst),
+            superseded(shared, generation),
+            aborted,
+        ) {
+            return None;
         }
         if let PressTarget::Key { key } = profile.click.target {
             LAST_KEY.store(key, Ordering::SeqCst);
@@ -1349,12 +1468,30 @@ mod imp {
             let _ = wait_until(shared, generation, up_at, freq, env.timer, abort);
             arm_key_suppression();
             if INJECTED_KEY
-                .compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange(
+                    key,
+                    super::key_latch_claimed(key),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
                 .is_ok()
-                && send_input(&[key_input(key, true)]) != 1
             {
-                shared.send_failures.fetch_add(1, Ordering::SeqCst);
-                let _ = INJECTED_KEY.compare_exchange(0, key, Ordering::SeqCst, Ordering::SeqCst);
+                if send_input(&[key_input(key, true)]) == 1 {
+                    let _ = INJECTED_KEY.compare_exchange(
+                        super::key_latch_claimed(key),
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                } else {
+                    shared.send_failures.fetch_add(1, Ordering::SeqCst);
+                    let _ = INJECTED_KEY.compare_exchange(
+                        super::key_latch_claimed(key),
+                        key,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
             }
             return Some((down_at, down_tick));
         }
@@ -1394,17 +1531,30 @@ mod imp {
 
         arm_button_suppression();
         if INJECTED_BUTTON
-            .compare_exchange(idx, super::LATCH_NONE, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-            && send_input(&[mouse_input(0, 0, up_data, up_flag)]) != 1
-        {
-            shared.send_failures.fetch_add(1, Ordering::SeqCst);
-            let _ = INJECTED_BUTTON.compare_exchange(
-                super::LATCH_NONE,
+            .compare_exchange(
                 idx,
+                super::latch_claimed(idx),
                 Ordering::SeqCst,
                 Ordering::SeqCst,
-            );
+            )
+            .is_ok()
+        {
+            if send_input(&[mouse_input(0, 0, up_data, up_flag)]) == 1 {
+                let _ = INJECTED_BUTTON.compare_exchange(
+                    super::latch_claimed(idx),
+                    super::LATCH_NONE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            } else {
+                shared.send_failures.fetch_add(1, Ordering::SeqCst);
+                let _ = INJECTED_BUTTON.compare_exchange(
+                    super::latch_claimed(idx),
+                    idx,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
         }
         Some((down_at, down_tick))
     }
@@ -1486,6 +1636,58 @@ mod tests {
         assert!(key_latch_is_arming(key_latch_arming(0x41)));
         assert!(!key_latch_is_arming(0x41));
         assert!(!key_latch_is_arming(0));
+    }
+
+    #[test]
+    fn claimed_latch_is_distinct_from_outstanding_and_arming() {
+        for idx in 0..=4u8 {
+            let claimed = latch_claimed(idx);
+            // Claimed still names the button (suppression and
+            // safe-release must see it) but is neither
+            // outstanding (nobody else may claim the up) nor
+            // arming (the down already landed).
+            assert_eq!(latch_button_index(claimed), Some(idx));
+            assert!(latch_is_claimed(claimed));
+            assert!(!latch_is_outstanding(claimed));
+            assert!(!latch_is_arming(claimed));
+            assert!(!latch_is_claimed(idx));
+            assert!(!latch_is_claimed(latch_arming(idx)));
+        }
+        assert!(!latch_is_claimed(LATCH_NONE));
+        for vk in [0x41u32, 0x7B, 0xFF] {
+            let claimed = key_latch_claimed(vk);
+            assert_eq!(key_latch_vk(claimed), Some(vk));
+            assert!(key_latch_is_claimed(claimed));
+            assert!(!key_latch_is_outstanding(claimed));
+            assert!(!key_latch_is_arming(claimed));
+            assert!(!key_latch_is_claimed(vk));
+            assert!(!key_latch_is_claimed(key_latch_arming(vk)));
+        }
+        assert!(!key_latch_is_claimed(0));
+    }
+
+    #[test]
+    fn either_stuck_latch_blocks_a_press_of_the_other_kind() {
+        // Nothing owed: clear. Arming is not stuck (the down
+        // has not landed; safe-release waits it out).
+        assert!(!any_latch_stuck(LATCH_NONE, 0));
+        assert!(!any_latch_stuck(latch_arming(0), key_latch_arming(0x41)));
+        // A stuck key blocks mouse clicks and a stuck button
+        // blocks key presses: the target type must not matter.
+        assert!(any_latch_stuck(LATCH_NONE, 0x41));
+        assert!(any_latch_stuck(LATCH_NONE, key_latch_claimed(0x41)));
+        assert!(any_latch_stuck(0, 0));
+        assert!(any_latch_stuck(latch_claimed(0), 0));
+    }
+
+    #[test]
+    fn press_arms_only_while_the_run_is_still_live_and_unaborted() {
+        assert!(press_may_arm(true, false, false, false));
+        // Each trip in the gap before arming blocks the press.
+        assert!(!press_may_arm(false, false, false, false));
+        assert!(!press_may_arm(true, true, false, false));
+        assert!(!press_may_arm(true, false, true, false));
+        assert!(!press_may_arm(true, false, false, true));
     }
 
     #[test]

@@ -6,8 +6,9 @@ mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::WIN32_ERROR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
     };
 
     // Run key path and value name, XOR-encoded (see crate::obf).
@@ -26,28 +27,43 @@ mod imp {
         crate::obf::decode_w(VALUE_NAME_X)
     }
 
-    fn open_run_key(write: bool) -> Option<HKEY> {
-        let access = if write {
-            KEY_SET_VALUE
-        } else {
-            KEY_QUERY_VALUE
-        };
+    /// Open the Run key, creating it when `create` (enabling:
+    /// a profile where the Run key was never created or was
+    /// deleted read as a permanent failure before, because
+    /// `RegOpenKeyExW` cannot create it). The error code is
+    /// kept so callers can tell "no key" (nothing registered)
+    /// from a real failure.
+    fn open_run_key(access: REG_SAM_FLAGS, create: bool) -> Result<HKEY, WIN32_ERROR> {
         let mut hkey = HKEY::default();
         let path = run_path();
         // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
         let rc = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(path.as_ptr()),
-                Some(0),
-                access,
-                &mut hkey,
-            )
+            if create {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(path.as_ptr()),
+                    Some(0),
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    access,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            } else {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(path.as_ptr()),
+                    Some(0),
+                    access,
+                    &mut hkey,
+                )
+            }
         };
         if rc == WIN32_ERROR(0) {
-            Some(hkey)
+            Ok(hkey)
         } else {
-            None
+            Err(rc)
         }
     }
 
@@ -70,14 +86,21 @@ mod imp {
         Some(v)
     }
 
-    /// True only when the Run value points at THIS exe. If a
-    /// portable app has moved since it was registered, the stored
-    /// path points at a missing location, so the checkbox reads
-    /// OFF and re-enabling it writes the current path.
-    pub fn is_start_with_windows() -> bool {
-        let Some(hkey) = open_run_key(false) else {
-            return false;
-        };
+    enum Stored {
+        /// No value under our name.
+        Absent,
+        /// The stored command, wide units, `%VAR%` expanded
+        /// for REG_EXPAND_SZ. Compared as units, never via
+        /// `from_utf16_lossy`: distinct unpaired surrogates
+        /// both collapse to U+FFFD there, so a command
+        /// pointing at a different exe could read as ours.
+        Value(Vec<u16>),
+        /// Present but unreadable (wrong type, query error):
+        /// it cannot be verified as ours.
+        Unreadable,
+    }
+
+    fn read_stored(hkey: HKEY) -> Stored {
         let name = value_name();
         // Query into a generous buffer, growing on
         // ERROR_MORE_DATA: a fixed 1024-u16 buffer read OFF
@@ -118,42 +141,68 @@ mod imp {
             }
             buf.resize(need, 0);
         };
-        // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
-        unsafe {
-            let _ = RegCloseKey(hkey);
+        // ERROR_FILE_NOT_FOUND (2): no value under our name.
+        if rc == WIN32_ERROR(2) {
+            return Stored::Absent;
         }
         // REG_EXPAND_SZ launches the same literal path; a
         // value stored that way (another tool, regedit)
         // read OFF forever even though Windows runs it.
-        if rc != WIN32_ERROR(0) || (ty != REG_SZ && ty != REG_EXPAND_SZ) || size < 2 {
-            return false;
+        if rc != WIN32_ERROR(0) || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+            return Stored::Unreadable;
         }
-        let stored = String::from_utf16_lossy(&buf[..size as usize / 2]);
-        let stored = stored.trim_end_matches('\0');
+        let mut stored = buf[..size as usize / 2].to_vec();
+        while stored.last() == Some(&0) {
+            stored.pop();
+        }
         // REG_EXPAND_SZ is launched with %VAR% expanded;
         // compare the expanded form, not the literal one,
         // or a working registration reads OFF forever.
-        let expanded;
-        let stored = if ty == REG_EXPAND_SZ {
-            expanded = super::expand_env_vars(stored, |name| std::env::var(name).ok());
-            &expanded
-        } else {
-            stored
-        };
-        let Some(cmd) = exe_command() else {
+        if ty == REG_EXPAND_SZ {
+            use std::os::windows::ffi::OsStrExt;
+            stored = super::expand_env_vars_wide(&stored, |name| {
+                std::env::var_os(name).map(|v| v.encode_wide().collect())
+            });
+        }
+        Stored::Value(stored)
+    }
+
+    /// True when the stored command points at THIS exe.
+    fn stored_is_ours(stored: &[u16]) -> bool {
+        match exe_command() {
+            // exe_command carries the trailing NUL for writing.
+            Some(cmd) => super::stored_command_matches_wide(stored, &cmd[..cmd.len() - 1]),
+            None => false,
+        }
+    }
+
+    /// True only when the Run value points at THIS exe. If a
+    /// portable app has moved since it was registered, the stored
+    /// path points at a missing location, so the checkbox reads
+    /// OFF and re-enabling it writes the current path.
+    pub fn is_start_with_windows() -> bool {
+        let Ok(hkey) = open_run_key(KEY_QUERY_VALUE, false) else {
             return false;
         };
-        let want = String::from_utf16_lossy(&cmd[..cmd.len() - 1]);
-        super::stored_command_matches(stored, &want)
+        let stored = read_stored(hkey);
+        // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        match stored {
+            Stored::Value(units) => stored_is_ours(&units),
+            _ => false,
+        }
     }
 
     pub fn set_start_with_windows(enable: bool) -> bool {
-        let Some(hkey) = open_run_key(true) else {
-            return false;
-        };
-        // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
-        let ok = unsafe {
-            if enable {
+        if enable {
+            // Create the Run key if it does not exist yet.
+            let Ok(hkey) = open_run_key(KEY_SET_VALUE, true) else {
+                return false;
+            };
+            // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
+            let ok = unsafe {
                 match exe_command() {
                     Some(data) => {
                         let bytes =
@@ -164,11 +213,42 @@ mod imp {
                     }
                     None => false,
                 }
-            } else {
-                // ERROR_FILE_NOT_FOUND (2) means the value was already
-                // absent — turning the setting off succeeded.
+            };
+            // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return ok;
+        }
+        // Disabling deletes only a value verified as this
+        // exe's: the entry under our name may belong to
+        // another copy (moved portable install), and deleting
+        // it would unregister that copy, not this one.
+        let hkey = match open_run_key(KEY_QUERY_VALUE | KEY_SET_VALUE, false) {
+            Ok(hkey) => hkey,
+            // ERROR_FILE_NOT_FOUND (2): no Run key at all, so
+            // this exe is not registered — already off.
+            Err(WIN32_ERROR(2)) => return true,
+            Err(_) => return false,
+        };
+        let ok = match read_stored(hkey) {
+            Stored::Absent => true,
+            // Present but unverifiable: never delete blind.
+            Stored::Unreadable => false,
+            Stored::Value(units) if !stored_is_ours(&units) => {
+                crate::diag::log(
+                    "Klick: startup entry points at a different copy; leaving it registered",
+                );
+                // This exe is not registered, which is the
+                // state disabling asks for.
+                true
+            }
+            Stored::Value(_) => {
                 let name = value_name();
-                let rc = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+                // SAFETY: Registry FFI; handles and buffers follow the API contract at each call.
+                let rc = unsafe { RegDeleteValueW(hkey, PCWSTR(name.as_ptr())) };
+                // ERROR_FILE_NOT_FOUND (2) means the value was
+                // already absent — turning off succeeded.
                 rc == WIN32_ERROR(0) || rc == WIN32_ERROR(2)
             }
         };
@@ -201,81 +281,136 @@ pub use imp::{is_start_with_windows, set_start_with_windows};
 /// reads OFF: canonicalizing paths here once read a command
 /// that launches a different exe as ON, and a wrong ON is
 /// worse than a wrong OFF the user can fix by re-toggling.
+/// Compared as wide units, never lossy-decoded: distinct
+/// unpaired surrogates collapse to the same U+FFFD in a
+/// lossy String, which read a different exe's command as ON.
 #[cfg(any(windows, test))]
-pub(crate) fn stored_command_matches(stored: &str, want: &str) -> bool {
-    let stored = stored.trim();
-    stored.eq_ignore_ascii_case(want)
-        || stored.eq_ignore_ascii_case(want.trim_end_matches(" --tray"))
+pub(crate) fn stored_command_matches_wide(stored: &[u16], want: &[u16]) -> bool {
+    fn trim(units: &[u16]) -> &[u16] {
+        let is_pad = |u: &u16| *u == 0 || matches!(u, 0x09..=0x0d | 0x20);
+        let start = units.iter().position(|u| !is_pad(u)).unwrap_or(units.len());
+        let end = units
+            .iter()
+            .rposition(|u| !is_pad(u))
+            .map_or(start, |i| i + 1);
+        &units[start..end]
+    }
+    fn eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
+        fn lower(u: u16) -> u16 {
+            if (0x41..=0x5a).contains(&u) {
+                u + 0x20
+            } else {
+                u
+            }
+        }
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| lower(*x) == lower(*y))
+    }
+    let stored = trim(stored);
+    let want = trim(want);
+    eq_ascii_ci(stored, want)
+        || want
+            .strip_suffix(&" --tray".encode_utf16().collect::<Vec<_>>()[..])
+            .is_some_and(|bare| eq_ascii_ci(stored, bare))
 }
 
 /// Expand `%NAME%` references the way Windows does for a
 /// REG_EXPAND_SZ Run value. Unknown names (and a lone `%`
 /// with no closing partner) stay literal, matching
-/// ExpandEnvironmentStrings.
+/// ExpandEnvironmentStrings. Wide throughout, so a value
+/// containing unpaired surrogates survives expansion
+/// unchanged instead of collapsing through a lossy decode.
 #[cfg(any(windows, test))]
-pub(crate) fn expand_env_vars(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(s.len());
+pub(crate) fn expand_env_vars_wide(
+    s: &[u16],
+    lookup: impl Fn(&str) -> Option<Vec<u16>>,
+) -> Vec<u16> {
+    const PERCENT: u16 = 0x25;
+    let mut out: Vec<u16> = Vec::with_capacity(s.len());
     let mut rest = s;
-    while let Some(start) = rest.find('%') {
+    while let Some(start) = rest.iter().position(|u| *u == PERCENT) {
         let after = &rest[start + 1..];
-        match after.find('%') {
+        match after.iter().position(|u| *u == PERCENT) {
             // An empty %% names no variable: keep it literal
             // and keep scanning, or every real %VAR% after it
             // stayed unexpanded and the value read OFF.
             Some(0) => {
-                out.push_str(&rest[..start + 2]);
+                out.extend_from_slice(&rest[..start + 2]);
                 rest = &after[1..];
             }
             Some(end) => {
-                out.push_str(&rest[..start]);
-                match lookup(&after[..end]) {
-                    Some(value) => out.push_str(&value),
-                    None => out.push_str(&rest[start..start + end + 2]),
+                out.extend_from_slice(&rest[..start]);
+                // Variable names are plain text; the lossy
+                // decode only ever feeds the lookup, never
+                // the compared command itself.
+                match lookup(&String::from_utf16_lossy(&after[..end])) {
+                    Some(value) => out.extend_from_slice(&value),
+                    None => out.extend_from_slice(&rest[start..start + end + 2]),
                 }
                 rest = &after[end + 1..];
             }
-            _ => break,
+            None => break,
         }
     }
-    out.push_str(rest);
+    out.extend_from_slice(rest);
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_env_vars, stored_command_matches};
+    use super::{expand_env_vars_wide, stored_command_matches_wide};
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
 
     #[test]
     fn stored_command_matches_exact_forms_only() {
-        let want = "\"C:\\Apps\\Klick.exe\" --tray";
-        assert!(stored_command_matches(want, want));
-        assert!(stored_command_matches(
-            "\"c:\\apps\\klick.exe\" --tray",
-            want
+        let want = w("\"C:\\Apps\\Klick.exe\" --tray");
+        assert!(stored_command_matches_wide(&want, &want));
+        assert!(stored_command_matches_wide(
+            &w("\"c:\\apps\\klick.exe\" --tray"),
+            &want
         ));
         // Missing the flag still counts; padding is trimmed.
-        assert!(stored_command_matches("\"C:\\Apps\\Klick.exe\"", want));
-        assert!(stored_command_matches(
-            "  \"C:\\Apps\\Klick.exe\" --tray  ",
-            want
+        assert!(stored_command_matches_wide(
+            &w("\"C:\\Apps\\Klick.exe\""),
+            &want
+        ));
+        assert!(stored_command_matches_wide(
+            &w("  \"C:\\Apps\\Klick.exe\" --tray  "),
+            &want
         ));
         // Anything else reads OFF, even spellings Windows
         // would launch: a canonicalized match once read a
         // command pointing at a different exe (through a
         // junction) as ON.
-        assert!(!stored_command_matches(
-            "\"C:\\Apps\\Other.exe\" --tray",
-            want
+        assert!(!stored_command_matches_wide(
+            &w("\"C:\\Apps\\Other.exe\" --tray"),
+            &want
         ));
-        assert!(!stored_command_matches("C:\\Apps\\Klick.exe --tray", want));
-        assert!(!stored_command_matches(
-            "\"C:\\Apps\\Sub\\..\\Klick.exe\" --tray",
-            want
+        assert!(!stored_command_matches_wide(
+            &w("C:\\Apps\\Klick.exe --tray"),
+            &want
         ));
-        assert!(!stored_command_matches(
-            "\"C:/Apps/Klick.exe\" --tray",
-            want
+        assert!(!stored_command_matches_wide(
+            &w("\"C:\\Apps\\Sub\\..\\Klick.exe\" --tray"),
+            &want
         ));
+        assert!(!stored_command_matches_wide(
+            &w("\"C:/Apps/Klick.exe\" --tray"),
+            &want
+        ));
+        // Unpaired surrogates compare as units: two distinct
+        // ones both lossy-decode to U+FFFD, so the old String
+        // compare read a different exe's path as this one.
+        let mut ours = w("\"C:\\Apps\\");
+        ours.push(0xd800);
+        ours.extend(w("\\Klick.exe\" --tray"));
+        let mut theirs = w("\"C:\\Apps\\");
+        theirs.push(0xd801);
+        theirs.extend(w("\\Klick.exe\" --tray"));
+        assert!(stored_command_matches_wide(&ours, &ours));
+        assert!(!stored_command_matches_wide(&theirs, &ours));
     }
 
     #[test]
@@ -285,30 +420,42 @@ mod tests {
         // OFF forever. Unknown names stay literal, as
         // ExpandEnvironmentStrings leaves them.
         let lookup = |name: &str| match name {
-            "USERPROFILE" => Some("C:\\Users\\Test".to_string()),
-            "ProgramFiles(x86)" => Some("C:\\Program Files (x86)".to_string()),
+            "USERPROFILE" => Some(w("C:\\Users\\Test")),
+            "ProgramFiles(x86)" => Some(w("C:\\Program Files (x86)")),
             _ => None,
         };
         assert_eq!(
-            expand_env_vars("\"%USERPROFILE%\\Klick\\Klick.exe\" --tray", lookup),
-            "\"C:\\Users\\Test\\Klick\\Klick.exe\" --tray"
+            expand_env_vars_wide(&w("\"%USERPROFILE%\\Klick\\Klick.exe\" --tray"), lookup),
+            w("\"C:\\Users\\Test\\Klick\\Klick.exe\" --tray")
         );
         assert_eq!(
-            expand_env_vars("%ProgramFiles(x86)%\\Klick.exe", lookup),
-            "C:\\Program Files (x86)\\Klick.exe"
+            expand_env_vars_wide(&w("%ProgramFiles(x86)%\\Klick.exe"), lookup),
+            w("C:\\Program Files (x86)\\Klick.exe")
         );
         assert_eq!(
-            expand_env_vars("%NOPE%\\Klick.exe", lookup),
-            "%NOPE%\\Klick.exe"
+            expand_env_vars_wide(&w("%NOPE%\\Klick.exe"), lookup),
+            w("%NOPE%\\Klick.exe")
         );
-        assert_eq!(expand_env_vars("100% done", lookup), "100% done");
+        assert_eq!(
+            expand_env_vars_wide(&w("100% done"), lookup),
+            w("100% done")
+        );
         // An empty %% is not a variable, but it must not
         // stop the rest of the value expanding: a folder
         // literally named 100% before %USERPROFILE% read
         // OFF forever because the scan broke at the pair.
         assert_eq!(
-            expand_env_vars("C:\\100%%\\%USERPROFILE%\\Klick.exe", lookup),
-            "C:\\100%%\\C:\\Users\\Test\\Klick.exe"
+            expand_env_vars_wide(&w("C:\\100%%\\%USERPROFILE%\\Klick.exe"), lookup),
+            w("C:\\100%%\\C:\\Users\\Test\\Klick.exe")
         );
+        // Unpaired surrogates in the literal parts survive
+        // expansion byte-for-byte.
+        let mut stored = w("\"C:\\");
+        stored.push(0xd800);
+        stored.extend(w("\\%USERPROFILE%\\Klick.exe\""));
+        let mut want = w("\"C:\\");
+        want.push(0xd800);
+        want.extend(w("\\C:\\Users\\Test\\Klick.exe\""));
+        assert_eq!(expand_env_vars_wide(&stored, lookup), want);
     }
 }

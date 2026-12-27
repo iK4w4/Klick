@@ -224,6 +224,18 @@ pub fn danger(dark: bool) -> Color32 {
     }
 }
 
+/// Danger text on the armed-button danger tint (panel mixed
+/// toward danger_fill). Plain danger measured 3.46:1 at rest
+/// and 2.97:1 on hover in light, 4.33:1 on hover in dark;
+/// these steps clear 4.5:1 in both states and themes.
+pub fn danger_on_tint(dark: bool) -> Color32 {
+    if dark {
+        rgb(0xFC, 0xA5, 0xA5)
+    } else {
+        rgb(0x99, 0x1B, 0x1B)
+    }
+}
+
 pub fn danger_fill(dark: bool) -> Color32 {
     if dark {
         rgb(0xC4, 0x40, 0x3C)

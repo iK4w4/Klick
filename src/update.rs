@@ -75,6 +75,11 @@ pub fn parse_version(s: &str) -> Option<(Vec<u64>, bool)> {
 /// "2.2.0-beta.2" -> ([2, 2, 0], Some(["beta", "2"])). Build
 /// metadata after '+' is ignored, as semver requires.
 fn parse_version_full(s: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+    // A real version is short; a huge tag is not one, and
+    // echoing it into the UI/log would bury the message.
+    if s.trim().len() > 64 {
+        return None;
+    }
     let s = s.trim().trim_start_matches(['v', 'V']);
     let s = s.split('+').next().unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
@@ -198,6 +203,9 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
         .get("tag_name")
         .and_then(|t| t.as_str())
         .ok_or("release has no version tag")?;
+    if tag.len() > 64 {
+        return Err("release tag is not a version".into());
+    }
     if parse_version(tag).is_none() {
         return Err(format!("release tag '{tag}' is not a version"));
     }
@@ -458,7 +466,34 @@ pub fn is_pe_exe(bytes: &[u8]) -> bool {
 /// so the dialog and the worker refuse up front instead of
 /// downloading first.
 pub fn asset_installable(asset: &ReleaseAsset) -> bool {
-    asset.sha256.is_some() && (100_000..=64 * 1024 * 1024).contains(&asset.size)
+    asset_install_block(asset).is_none()
+}
+
+/// Why this asset cannot install here, in plain words, or
+/// `None` when it can. Each cause named accurately: a
+/// missing checksum, a size that is not a plausible exe, and
+/// a size past the download limit are different problems.
+pub fn asset_install_block(asset: &ReleaseAsset) -> Option<String> {
+    if asset.sha256.is_none() {
+        return Some(
+            "this release has no SHA-256 checksum for Klick.exe, so it cannot be checked here; use View release to download it by hand"
+                .into(),
+        );
+    }
+    if asset.size < 100_000 {
+        return Some(format!(
+            "the Klick.exe in this release is only {} bytes, too small to be the app; use View release to download it by hand",
+            asset.size
+        ));
+    }
+    if asset.size > 64 * 1024 * 1024 {
+        return Some(format!(
+            "the Klick.exe in this release is {} bytes, over the {}-byte limit for installing here; use View release to download it by hand",
+            asset.size,
+            64 * 1024 * 1024
+        ));
+    }
+    None
 }
 
 pub fn verify_download(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), String> {
@@ -470,6 +505,13 @@ pub fn verify_download(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), String>
                 .into(),
         );
     };
+    if bytes.len() as u64 > asset.size {
+        return Err(format!(
+            "the download is larger than the release said ({} bytes, expected {}); nothing was installed",
+            bytes.len(),
+            asset.size
+        ));
+    }
     if asset.size == 0 || bytes.len() as u64 != asset.size {
         return Err(format!(
             "the download did not finish ({} of {} bytes); nothing was installed",
@@ -559,11 +601,43 @@ pub fn old_exe_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Copy `src` onto `dst`, flush it to disk, and prove the
+/// bytes that landed match `want_sha256`. The rename path
+/// needs none of this (same bytes, already verified staged);
+/// a copy is new bytes on disk, so it is synced and
+/// re-verified before it may be called installed.
+fn copy_verified(src: &Path, dst: &Path, want_sha256: &str) -> Result<(), String> {
+    std::fs::copy(src, dst).map_err(|e| format!("could not copy the new exe into place: {e}"))?;
+    // Sync through a write handle (FlushFileBuffers on
+    // Windows wants one), then read back and hash: what is
+    // on disk is what gets checked, not what copy reported.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dst)
+        .map_err(|e| format!("could not open the copied exe to check it: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("could not flush the copied exe to disk: {e}"))?;
+    drop(file);
+    let landed =
+        std::fs::read(dst).map_err(|e| format!("could not read back the copied exe: {e}"))?;
+    if sha256_hex(&landed) != want_sha256 {
+        return Err(
+            "the copied exe does not match its SHA-256 checksum; nothing was installed".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Replace `exe` with `new_exe`: running exe -> .old, new -> exe.
 /// On any failure the original is restored. Caller restarts afterwards;
 /// the .old file is cleaned on next launch (it is the running image
 /// until then, so it cannot be deleted now).
-pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
+/// `want_sha256` is the verified digest of `new_exe`; the
+/// copy fallback (rename refused) re-proves it on the landed
+/// bytes. Known window, accepted for now: between the two
+/// renames there is briefly no exe at `exe` — closing that
+/// needs a ReplaceFileW redesign, not a tweak here.
+pub fn replace_exe(exe: &Path, new_exe: &Path, want_sha256: &str) -> Result<(), String> {
     let old = old_exe_path(exe);
     let marker = old_marker_path(exe);
     let marker_ours =
@@ -595,9 +669,8 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
         return Err(format!("could not move current exe aside: {e}"));
     }
     match std::fs::rename(new_exe, exe).or_else(|_| {
-        std::fs::copy(new_exe, exe)
-            .map(|_| ())
-            .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
+        copy_verified(new_exe, exe, want_sha256)
+            .and_then(|()| std::fs::remove_file(new_exe).or(Ok(())))
     }) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -689,11 +762,22 @@ fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
 /// Called once per launch before the UI starts. Returns true when
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
+/// The marker is bound to its version: it is written before
+/// the swap, so a crash before the swap lands leaves it
+/// beside the OLD exe. Counting those launches would accrue
+/// attempts against a version that never ran, block the
+/// retry as "already installed", and could roll back to an
+/// even older .old. A marker naming any version but the
+/// running one is stale: clear it, count nothing.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn update_launch_attempt(exe: &Path) -> bool {
+pub fn update_launch_attempt(exe: &Path, current: &str) -> bool {
     let Some((version, attempts, confirmed)) = read_pending_marker(exe) else {
         return false;
     };
+    if version_cmp(&version, current) != Some(Ordering::Equal) {
+        let _ = std::fs::remove_file(pending_marker_path(exe));
+        return false;
+    }
     if confirmed {
         // A previous launch reached its first frame but could not
         // delete the marker: the update works, never roll it back.
@@ -756,21 +840,37 @@ pub fn rollback_to_old(exe: &Path) -> bool {
         }
         path
     };
+    // Plain notice for the restored copy's first start: which
+    // version failed, so the rollback is never silent. It is
+    // written BEFORE anything moves: if it cannot be written,
+    // the rollback does not happen and both markers stay, so
+    // a later launch retries instead of the failure being
+    // silently dropped with the markers. (A notice left by a
+    // rollback whose renames then fail is recognised and
+    // discarded by take_rolled_back_notice: it names the
+    // version still running.)
+    let notice_version = read_pending_marker(exe).map(|(version, _, _)| version);
+    if let Some(version) = &notice_version {
+        if let Err(e) = write_marker(
+            &rolled_back_notice_path(exe),
+            &format!("klick update rolled back\n{version}\n"),
+        ) {
+            crate::diag::log(&format!(
+                "Klick: rollback notice could not be written ({e}); rollback held for a later launch"
+            ));
+            return false;
+        }
+    }
     if std::fs::rename(exe, &failed).is_err() {
+        let _ = std::fs::remove_file(rolled_back_notice_path(exe));
         return false;
     }
     if std::fs::rename(&old, exe).is_err() {
         // Put the new exe back rather than leave no exe at all.
-        let _ = std::fs::rename(&failed, exe);
+        if std::fs::rename(&failed, exe).is_ok() {
+            let _ = std::fs::remove_file(rolled_back_notice_path(exe));
+        }
         return false;
-    }
-    // Plain notice for the restored copy's first start: which
-    // version failed, so the rollback is never silent.
-    if let Some((version, _, _)) = read_pending_marker(exe) {
-        let _ = write_marker(
-            &rolled_back_notice_path(exe),
-            &format!("klick update rolled back\n{version}\n"),
-        );
     }
     let _ = std::fs::remove_file(pending_marker_path(exe));
     let _ = std::fs::remove_file(old_marker_path(exe));
@@ -787,9 +887,13 @@ fn rolled_back_notice_path(exe: &Path) -> PathBuf {
 /// The version a rollback just undid, once: reading the notice
 /// deletes it, so it shows on one start only. A notice that
 /// cannot be deleted still reads once here; the caller shows
-/// it and the file is retried next start.
+/// it and the file is retried next start. Only a version
+/// newer than the running copy counts: the notice is written
+/// before the rollback renames, so one naming the running
+/// version (or older) is a rollback that never landed, and
+/// claiming it would be a lie.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn take_rolled_back_notice(exe: &Path) -> Option<String> {
+pub fn take_rolled_back_notice(exe: &Path, current: &str) -> Option<String> {
     let path = rolled_back_notice_path(exe);
     let text = read_small_text(&path, 1024)?;
     let mut lines = text.lines();
@@ -799,7 +903,7 @@ pub fn take_rolled_back_notice(exe: &Path) -> Option<String> {
     let version = lines.next()?.trim().to_string();
     parse_version(&version)?;
     let _ = std::fs::remove_file(&path);
-    Some(version)
+    (version_cmp(&version, current) == Some(Ordering::Greater)).then_some(version)
 }
 
 /// The new version has run healthily: the pending marker and
@@ -819,6 +923,17 @@ fn confirm_update_started_at(exe: &Path) -> bool {
     let marker = pending_marker_path(exe);
     if !path_present(&marker) {
         return true;
+    }
+    // Bound to the running version, like the launch count:
+    // a marker for another version is not this copy's to
+    // confirm (it may be the next update, seen by the copy
+    // about to close). Leave it and the rollback copy
+    // exactly as they are; the launch-attempt binding
+    // clears a truly stale one on a later start.
+    if let Some((version, _, _)) = read_pending_marker(exe) {
+        if version_cmp(&version, CURRENT_VERSION) != Some(Ordering::Equal) {
+            return false;
+        }
     }
     if std::fs::remove_file(&marker).is_ok() {
         return true;
@@ -878,6 +993,52 @@ pub fn install_guard(release: &Release, current: &str) -> Result<(), String> {
 /// previous exe kept for rollback.
 pub fn pending_unconfirmed(exe: &Path) -> Option<String> {
     read_pending_marker(exe).and_then(|(v, _, confirmed)| (!confirmed).then_some(v))
+}
+
+/// Sweep temp litter a crash mid-write can leave beside the
+/// exe: marker temp files (`<marker>.tmp-<pid>-<n>`) and the
+/// staging folder's write probes / staged exes. Only our
+/// exact name shapes, files only; anything else in the
+/// folder is the user's and stays. Called once at launch,
+/// after the single-instance claim, so no live copy can be
+/// mid-write under it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn sweep_update_litter(exe: &Path) {
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let exe_name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let marker_tmp_prefixes = [
+        format!("{exe_name}.old.marker.tmp-"),
+        format!("{exe_name}.update-pending.tmp-"),
+        format!("{exe_name}.update-rolled-back.tmp-"),
+    ];
+    let sweep = |dir: &Path, is_litter: &dyn Fn(&str) -> bool| {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Files and links only: a folder with a
+                // litter-shaped name is not ours to remove.
+                let is_file = entry
+                    .file_type()
+                    .map(|t| t.is_file() || t.is_symlink())
+                    .unwrap_or(false);
+                if is_file && is_litter(&name) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    };
+    sweep(dir, &|name| {
+        marker_tmp_prefixes.iter().any(|p| name.starts_with(p))
+    });
+    sweep(&dir.join("Klick-update"), &|name| {
+        name.starts_with(".write-probe-")
+            || (name.starts_with("Klick-new-") && name.ends_with(".exe"))
+    });
 }
 
 pub fn check_latest() -> Result<Release, String> {
@@ -963,11 +1124,8 @@ pub fn download_and_install_progress(
     let asset = release.asset.as_ref().ok_or(
         "this release has no Klick.exe to install; use View release to download it by hand",
     )?;
-    if !asset_installable(asset) {
-        return Err(
-            "this release has no verified Klick.exe to install here; use View release to download it by hand"
-                .into(),
-        );
+    if let Some(block) = asset_install_block(asset) {
+        return Err(block);
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find this program's own file: {e}"))?;
@@ -1001,15 +1159,23 @@ pub fn download_and_install_progress(
         Some(bytes) => {
             let bytes = bytes?;
             if !progress(UpdateProgress::Downloading {
-                done: bytes.len() as u64,
+                done: (bytes.len() as u64).min(total),
                 total,
             }) {
                 return Err("cancelled".into());
             }
             bytes
         }
-        None => https_get(&asset.url, 64 * 1024 * 1024, total, &mut |done, total| {
-            progress(UpdateProgress::Downloading { done, total })
+        // The cap is the asset's exact size: one byte over
+        // is not the release asset, whatever it claims, and
+        // progress can never pass 100% on the way to finding
+        // that out. (verify_download still re-checks size
+        // and hash on the landed bytes.)
+        None => https_get(&asset.url, total as usize, total, &mut |done, total| {
+            progress(UpdateProgress::Downloading {
+                done: done.min(total),
+                total,
+            })
         })?,
     };
     if !progress(UpdateProgress::Verifying) {
@@ -1077,7 +1243,9 @@ pub fn download_and_install_progress(
             "the update could not be prepared ({e}); nothing was installed"
         ));
     }
-    if let Err(e) = replace_exe(&exe, &staged) {
+    // asset_install_block above proved the digest exists.
+    let want_sha256 = asset.sha256.as_deref().unwrap_or_default();
+    if let Err(e) = replace_exe(&exe, &staged, want_sha256) {
         // The original exe is back (or named in the error): the
         // marker must not claim a pending update that never
         // landed, or it would block the retry.
@@ -1087,6 +1255,21 @@ pub fn download_and_install_progress(
     }
     let _ = std::fs::remove_dir(&dir);
     Ok(exe)
+}
+
+/// Plain words for a non-success HTTP status, or `None` for
+/// success/redirect (handled by the caller). A 403 is not
+/// always rate limiting — GitHub also refuses for other
+/// reasons — so only 429 is called that.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn http_status_error(status: u32) -> Option<String> {
+    match status {
+        200..=299 | 301 | 302 | 303 | 307 | 308 => None,
+        404 => Some("no GitHub release found yet".into()),
+        429 => Some("GitHub is rate-limiting update checks (HTTP 429); try again later".into()),
+        403 => Some("GitHub refused the update request (HTTP 403); try again later".into()),
+        _ => Some(format!("GitHub answered HTTP {status}")),
+    }
 }
 
 #[cfg(windows)]
@@ -1171,6 +1354,11 @@ fn https_get_once(
         }
         // Slow links: generous receive timeout; progress is per
         // chunk, so a slow download of the exe still reports.
+        // Known limits, accepted: Cancel only lands between
+        // chunks (a connect/receive already blocked waits out
+        // its timeout), and there is no total deadline — a
+        // drip-feed under the per-receive timeout can hold a
+        // download open, bounded only by the exact size cap.
         let _ = WinHttpSetTimeouts(session, 10000, 10000, 15000, 60000);
         let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
         if connect.is_null() {
@@ -1264,16 +1452,8 @@ fn https_get_once(
                 let next = String::from_utf16_lossy(&buf[..end]);
                 return Ok(HttpsReply::Redirect(next));
             }
-            if status == 404 {
-                return Err("no GitHub release found yet".into());
-            }
-            if status == 403 || status == 429 {
-                return Err(format!(
-                    "GitHub is rate-limiting update checks (HTTP {status}); try again later"
-                ));
-            }
-            if !(200..300).contains(&status) {
-                return Err(format!("GitHub answered HTTP {status}"));
+            if let Some(error) = http_status_error(status) {
+                return Err(error);
             }
             let mut out = Vec::new();
             let mut buf = [0u8; 16384];
@@ -1294,7 +1474,11 @@ fn https_get_once(
                 }
                 out.extend_from_slice(&buf[..read as usize]);
                 if out.len() > max_bytes {
-                    return Err("the download is larger than allowed; nothing was installed".into());
+                    return Err(format!(
+                        "the download is larger than allowed ({} bytes, limit {}); nothing was installed",
+                        out.len(),
+                        max_bytes
+                    ));
                 }
                 if !progress(out.len() as u64, expected_total) {
                     return Err("cancelled".into());
@@ -1578,10 +1762,10 @@ mod tests {
         write_pending_marker(&exe, "0.3.1").unwrap();
         // Launches that never confirm: first MAX attempts pass.
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            assert!(!update_launch_attempt(&exe));
+            assert!(!update_launch_attempt(&exe, "0.3.1"));
         }
         // Next launch rolls back: old exe restored, new kept aside.
-        assert!(update_launch_attempt(&exe));
+        assert!(update_launch_attempt(&exe, "0.3.1"));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
         assert_eq!(
             std::fs::read(dir.join("Klick.exe.failed")).unwrap(),
@@ -1589,7 +1773,7 @@ mod tests {
         );
         assert!(!pending_marker_path(&exe).exists());
         // No marker: ordinary launch, nothing touched.
-        assert!(!update_launch_attempt(&exe));
+        assert!(!update_launch_attempt(&exe, "0.3.1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1602,11 +1786,11 @@ mod tests {
         let new = dir.join("new.exe");
         std::fs::write(&exe, b"MZ-old").unwrap();
         std::fs::write(&new, b"MZ-new").unwrap();
-        replace_exe(&exe, &new).unwrap();
+        replace_exe(&exe, &new, &sha256_hex(b"MZ-new")).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-old");
         // Missing staged file: original must come back.
-        assert!(replace_exe(&exe, &dir.join("missing.exe")).is_err());
+        assert!(replace_exe(&exe, &dir.join("missing.exe"), &sha256_hex(b"MZ-new")).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1633,7 +1817,7 @@ mod tests {
         std::fs::write(&new, b"MZ-new").unwrap();
         std::fs::write(old_exe_path(&exe), b"user copy").unwrap();
         // Unmarked .old blocks the install and survives untouched.
-        assert!(replace_exe(&exe, &new).is_err());
+        assert!(replace_exe(&exe, &new, &sha256_hex(b"MZ-new")).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"user copy");
         // Unmarked .old is never rolled back over the exe either.
@@ -1670,7 +1854,7 @@ mod tests {
             "\u{feff}klick update pending\n0.3.1\n9\nconfirmed\n",
         )
         .unwrap();
-        assert!(!update_launch_attempt(&exe));
+        assert!(!update_launch_attempt(&exe, "0.3.1"));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         // Cleanup keeps the marker when the old exe cannot go:
         // a directory at the .old path cannot be removed as a file.
@@ -1803,11 +1987,14 @@ mod tests {
         std::fs::write(old_marker_path(&exe), b"klick update").unwrap();
         write_pending_marker(&exe, "0.5.0").unwrap();
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            assert!(!update_launch_attempt(&exe));
+            assert!(!update_launch_attempt(&exe, "0.5.0"));
         }
-        assert!(update_launch_attempt(&exe));
-        assert_eq!(take_rolled_back_notice(&exe).as_deref(), Some("0.5.0"));
-        assert_eq!(take_rolled_back_notice(&exe), None);
+        assert!(update_launch_attempt(&exe, "0.5.0"));
+        assert_eq!(
+            take_rolled_back_notice(&exe, "0.4.4").as_deref(),
+            Some("0.5.0")
+        );
+        assert_eq!(take_rolled_back_notice(&exe, "0.4.4"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1885,6 +2072,159 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_marker_for_another_version_counts_nothing() {
+        // Crash after the marker, before the swap: the old
+        // exe is still running and the marker names the new
+        // version. Its launches must not accrue attempts
+        // (false "already installed", rollback to an even
+        // older .old): the stale marker clears, exe and .old
+        // stay exactly as they were.
+        let dir = std::env::temp_dir().join(format!("klick-stale-pend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Klick.exe");
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-older").unwrap();
+        std::fs::write(old_marker_path(&exe), b"klick update").unwrap();
+        // Attempts already past the limit: still no rollback.
+        std::fs::write(
+            pending_marker_path(&exe),
+            "klick update pending\n0.5.0\n9\n",
+        )
+        .unwrap();
+        assert!(!update_launch_attempt(&exe, "0.4.4"));
+        assert!(!pending_marker_path(&exe).exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-older");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_fallback_is_synced_and_hash_verified() {
+        let dir = std::env::temp_dir().join(format!("klick-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("new.exe");
+        let dst = dir.join("Klick.exe");
+        std::fs::write(&src, b"MZ-new").unwrap();
+        copy_verified(&src, &dst, &sha256_hex(b"MZ-new")).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"MZ-new");
+        // Landed bytes that do not match the digest are an
+        // error, never an Ok install.
+        assert!(copy_verified(&src, &dst, &sha256_hex(b"MZ-other")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_version_tags_are_rejected() {
+        let long = format!("1.2.3-{}", "a".repeat(80));
+        assert!(parse_version(&long).is_none());
+        let text = format!("{{\"tag_name\":\"v{long}\",\"assets\":[]}}");
+        let err = parse_release_json(&text).unwrap_err();
+        // The huge tag is not echoed back.
+        assert!(err.len() < 64, "{err}");
+        assert!(parse_version("0.5.0-beta.1").is_some());
+    }
+
+    #[test]
+    fn http_and_asset_errors_name_the_real_cause() {
+        assert!(http_status_error(200).is_none());
+        assert!(http_status_error(302).is_none());
+        let e403 = http_status_error(403).unwrap();
+        assert!(e403.contains("403") && !e403.contains("rate"), "{e403}");
+        assert!(http_status_error(429).unwrap().contains("rate-limiting"));
+        let mut asset = ReleaseAsset {
+            name: "Klick.exe".into(),
+            url: "https://github.com/iK4w4/Klick/releases/download/0.5.0/Klick.exe".into(),
+            size: 0,
+            sha256: Some("a".repeat(64)),
+        };
+        let small = asset_install_block(&asset).unwrap();
+        assert!(small.contains("0 bytes"), "{small}");
+        asset.size = 65 * 1024 * 1024;
+        let big = asset_install_block(&asset).unwrap();
+        assert!(big.contains("over the"), "{big}");
+        asset.size = 6_000_000;
+        assert!(asset_install_block(&asset).is_none());
+        asset.sha256 = None;
+        assert!(asset_install_block(&asset).unwrap().contains("no SHA-256"));
+        // Oversize download wording is not "did not finish".
+        let bytes = pe_fixture();
+        let asset = ReleaseAsset {
+            size: (bytes.len() - 1) as u64,
+            sha256: Some(sha256_hex(&bytes)),
+            ..asset
+        };
+        let err = verify_download(&bytes, &asset).unwrap_err();
+        assert!(err.contains("larger than the release said"), "{err}");
+    }
+
+    #[test]
+    fn rollback_notice_for_running_version_is_discarded() {
+        // Notice written, renames then failed: the failed
+        // version is still the running one, so no rollback
+        // may be claimed for it.
+        let dir = std::env::temp_dir().join(format!("klick-notice2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Klick.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(
+            rolled_back_notice_path(&exe),
+            "klick update rolled back\n0.5.0\n",
+        )
+        .unwrap();
+        assert_eq!(take_rolled_back_notice(&exe, "0.5.0"), None);
+        assert!(!rolled_back_notice_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_sweep_removes_only_update_litter() {
+        let dir = std::env::temp_dir().join(format!("klick-litter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Klick-update")).unwrap();
+        let exe = dir.join("Klick.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        for litter in [
+            "Klick.exe.update-pending.tmp-123-0",
+            "Klick.exe.old.marker.tmp-123-1",
+            "Klick.exe.update-rolled-back.tmp-123-2",
+            "Klick-update/.write-probe-123-0",
+            "Klick-update/Klick-new-123-0.exe",
+        ] {
+            std::fs::write(dir.join(litter), b"litter").unwrap();
+        }
+        for keep in [
+            "Klick.exe.update-pending",
+            "Klick.exe.old",
+            "notes.tmp-123",
+            "Klick-update/keep.txt",
+        ] {
+            std::fs::write(dir.join(keep), b"keep").unwrap();
+        }
+        sweep_update_litter(&exe);
+        for litter in [
+            "Klick.exe.update-pending.tmp-123-0",
+            "Klick.exe.old.marker.tmp-123-1",
+            "Klick.exe.update-rolled-back.tmp-123-2",
+            "Klick-update/.write-probe-123-0",
+            "Klick-update/Klick-new-123-0.exe",
+        ] {
+            assert!(!dir.join(litter).exists(), "{litter}");
+        }
+        for keep in [
+            "Klick.exe.update-pending",
+            "Klick.exe.old",
+            "notes.tmp-123",
+            "Klick-update/keep.txt",
+        ] {
+            assert!(dir.join(keep).exists(), "{keep}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

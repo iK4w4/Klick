@@ -220,38 +220,88 @@ struct LiveText {
     frame_pending: bool,
     /// Settings are waiting for their deferred save retry.
     save_pending: bool,
+    /// A just-installed update has not confirmed healthy
+    /// yet: logic must keep ticking (hidden in the tray
+    /// included) until the confirmation lands, or a healthy
+    /// tray start starves and counts as a failed start.
+    update_unconfirmed: bool,
 }
 
 fn live_repaint_interval(live: LiveText) -> Option<Duration> {
+    // Every reason that needs a tick contributes its
+    // interval and the soonest wins: a slow reason (save
+    // retry, 500 ms) must never outrank a fast one (busy
+    // polling, 16 ms) just by being checked first.
+    let mut soonest: Option<Duration> = None;
+    let mut need = |interval: Duration| {
+        soonest = Some(soonest.map_or(interval, |cur| cur.min(interval)));
+    };
     if live.save_pending {
         // Even hidden: the deferred save retry must not rely
         // on a delayed repaint that can be dropped.
-        return Some(Duration::from_millis(500));
+        need(Duration::from_millis(500));
     }
-    if !live.window_visible {
-        return None;
+    if live.update_unconfirmed {
+        // Even hidden: the healthy-start confirmation is
+        // timed in logic(), and logic only runs on a wake.
+        need(Duration::from_millis(500));
     }
-    if live.busy {
-        return Some(Duration::from_millis(16));
+    if !live.window_visible && live.running {
+        // Hidden/minimized while clicking: the tray tooltip
+        // CPS refresh rides this watchdog tick, not a
+        // droppable delayed repaint.
+        need(Duration::from_millis(500));
     }
-    let fresh_press = live.last_press_age_ms.is_some_and(|age| age <= 60_000);
-    if live.running
-        || live.toast_active
-        || live.reset_armed
-        || live.profile_notice_active
-        || (live.settings_tab && (fresh_press || live.trigger_held))
-    {
-        return Some(Duration::from_millis(100));
+    if live.window_visible {
+        if live.busy {
+            need(Duration::from_millis(16));
+        }
+        let fresh_press = live.last_press_age_ms.is_some_and(|age| age <= 60_000);
+        if live.running
+            || live.toast_active
+            || live.reset_armed
+            || live.profile_notice_active
+            || (live.settings_tab && (fresh_press || live.trigger_held))
+        {
+            need(Duration::from_millis(100));
+        }
+        if live.frame_pending {
+            need(Duration::from_millis(260));
+        }
+        if live.settings_tab && live.last_press_age_ms.is_some() {
+            // Stale press age, trigger not held: whole seconds
+            // at 1 s (see `press_age_text`).
+            need(Duration::from_secs(1));
+        }
     }
-    if live.frame_pending {
-        return Some(Duration::from_millis(260));
+    soonest
+}
+
+/// Apply at most one route edit from a frame. Remove and
+/// Move-up can both report clicked in one frame (keyboard
+/// activation plus a click, overlapping hit rects); applying
+/// both removed a point and then swapped at the stale index
+/// — wrong point, or a panic past the end. Bounds are
+/// checked either way.
+fn apply_route_action<T>(points: &mut Vec<T>, remove: Option<usize>, move_up: Option<usize>) {
+    if let Some(i) = remove {
+        if i < points.len() {
+            points.remove(i);
+        }
+    } else if let Some(i) = move_up {
+        if i >= 1 && i < points.len() {
+            points.swap(i, i - 1);
+        }
     }
-    if live.settings_tab && live.last_press_age_ms.is_some() {
-        // Stale press age, trigger not held: whole seconds
-        // at 1 s (see `press_age_text`).
-        return Some(Duration::from_secs(1));
-    }
-    None
+}
+
+/// May this frame's profile edits be written back? Only
+/// when the frame actually edited and nothing else (an
+/// auto-switch swap landing mid-frame) moved the live
+/// profile under it: writing the stale copy back would
+/// stomp the swap.
+fn profile_writeback_allowed(edited: bool, version_before: u64, version_now: u64) -> bool {
+    edited && version_before == version_now
 }
 
 /// Input check "last press" age text. A tenth of a second
@@ -781,7 +831,16 @@ impl App {
             update: UpdateUi::default(),
             update_check_started: false,
             update_confirm_since: None,
-            update_confirmed: false,
+            // Confirmation is only owed when a pending marker
+            // names THIS version; every ordinary launch is
+            // already confirmed and pays no tick for it.
+            update_confirmed: !std::env::current_exe()
+                .ok()
+                .and_then(|exe| crate::update::pending_unconfirmed(&exe))
+                .is_some_and(|v| {
+                    crate::update::version_cmp(&v, crate::update::CURRENT_VERSION)
+                        == Some(std::cmp::Ordering::Equal)
+                }),
         }
     }
 
@@ -796,17 +855,23 @@ impl App {
     fn exit_app(&mut self, ctx: &egui::Context) {
         // A download cancels cleanly (bytes live in memory);
         // the verify/swap seconds refuse quit instead of
-        // stranding a half-installed update.
+        // stranding a half-installed update. The status check
+        // alone races: the worker can commit to installing
+        // after the last poll folded its phase in, while this
+        // frame still shows Downloading. cancel_for_exit
+        // claims cancellation atomically against that commit
+        // (see InstallGate in update_ui.rs) — false means the
+        // swap already started and quit must wait.
         if matches!(
             self.update.status(),
             crate::update::UpdateStatus::Verifying { .. }
                 | crate::update::UpdateStatus::Installing { .. }
-        ) {
+        ) || !self.update.cancel_for_exit()
+        {
             self.say("The update is installing — one moment.");
             self.show_window(ctx);
             return;
         }
-        self.update.cancel_download();
         self.shared.request_exit();
         self.disarm_capture();
         engine::release_all_buttons(&self.shared);
@@ -869,7 +934,10 @@ impl App {
         }
     }
 
-    fn save_now(&mut self) {
+    /// Save now; false when the write failed (the caller
+    /// on an exit path at least logs it honestly — the
+    /// deferred retry cannot run once the app is closing).
+    fn save_now(&mut self) -> bool {
         self.shared.sync_profile_to_config();
         {
             let mut cfg = lock_write(&self.shared.config);
@@ -894,12 +962,14 @@ impl App {
             if self.save_failures < 5 {
                 self.shared.dirty.store(true, Ordering::SeqCst);
             }
+            false
         } else {
             if self.save_failures > 0 {
                 crate::diag::log("Klick: config save recovered");
                 self.save_failures = 0;
             }
             self.save_error = None;
+            true
         }
     }
 
@@ -1613,6 +1683,7 @@ impl App {
                 || crate::hotkey::target_down(&trigger),
             frame_pending: self.frame_mismatch_pending || self.frame_position_pending,
             save_pending: self.shared.dirty.load(Ordering::SeqCst),
+            update_unconfirmed: !self.update_confirmed,
         };
         let interval = live_repaint_interval(live);
         if let Some(interval) = interval {
@@ -1729,10 +1800,20 @@ impl App {
                 warn_parts.push(err.clone());
             }
             if warn_parts.is_empty() {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 30.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
+                // Exact-size allocation: allocate_ui_with_layout
+                // advances the parent by the child's content
+                // width, not the requested width, which collapsed
+                // the spacer math when this row went left-to-right.
+                let (left_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(left_w, 30.0), egui::Sense::hover());
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                {
+                    let ui = &mut left_ui;
+                    {
                         ui.spacing_mut().item_spacing.x = gap;
                         if left_w >= 196.0 {
                             ui.label(
@@ -1749,8 +1830,8 @@ impl App {
                             .truncate(),
                         )
                         .on_hover_text("Emergency stop: Ctrl + Shift + F12");
-                    },
-                );
+                    }
+                }
             } else {
                 let full = warn_parts.join("\n");
                 let first = warn_parts[0].clone();
@@ -1771,10 +1852,16 @@ impl App {
                     )
                     .size()
                     .x;
-                let resp = ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 30.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
+                let (left_rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(left_w, 30.0), egui::Sense::hover());
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                {
+                    let ui = &mut left_ui;
+                    {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.allocate_ui_with_layout(
                             egui::vec2((left_w - suffix_w).max(40.0), 30.0),
@@ -1791,43 +1878,51 @@ impl App {
                         if more > 0 {
                             ui.label(RichText::new(suffix).size(11.5).color(theme::warn(dark)));
                         }
-                    },
-                );
-                resp.response.on_hover_text(full);
+                    }
+                }
+                resp.on_hover_text(full);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Left-to-right with a computed spacer: the old
+            // right-to-left group registered GitHub before
+            // Telegram, against the painted order.
+            ui.add_space((width - left_w - right_w).max(0.0));
+            enabled_ui(ui, !self.capture_blocks_input, |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(
-                    RichText::new(version)
-                        .size(10.5)
-                        .color(theme::faint_text(dark)),
-                );
-                ui.add_space(FOOTER_GROUP_GAP);
-                enabled_ui(ui, !self.capture_blocks_input, |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if footer_icon(
-                        ui,
-                        &self.github_tex,
-                        theme::strong_text(dark),
-                        "GitHub",
-                        dark,
-                    ) {
-                        ui.ctx()
-                            .open_url(egui::OpenUrl::new_tab(crate::obf::github_url()));
-                    }
-                    ui.add_space(FOOTER_ICON_SEP);
-                    if footer_icon(
-                        ui,
-                        &self.telegram_tex,
-                        telegram_tint(dark),
-                        "Telegram",
-                        dark,
-                    ) {
-                        ui.ctx()
-                            .open_url(egui::OpenUrl::new_tab(crate::obf::telegram_url()));
-                    }
-                });
+                if footer_icon(
+                    ui,
+                    &self.telegram_tex,
+                    telegram_tint(dark),
+                    "Telegram",
+                    dark,
+                ) {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab(crate::obf::telegram_url()));
+                }
+                ui.add_space(FOOTER_ICON_SEP);
+                if footer_icon(
+                    ui,
+                    &self.github_tex,
+                    theme::strong_text(dark),
+                    "GitHub",
+                    dark,
+                ) {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab(crate::obf::github_url()));
+                }
             });
+            ui.add_space(FOOTER_GROUP_GAP);
+            ui.allocate_ui_with_layout(
+                egui::vec2(version_w, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(egui::vec2(version_w, 30.0));
+                    ui.label(
+                        RichText::new(version)
+                            .size(10.5)
+                            .color(theme::faint_text(dark)),
+                    );
+                },
+            );
         });
     }
 
@@ -2308,9 +2403,14 @@ impl App {
                 self.update.status(),
                 crate::update::UpdateStatus::Verifying { .. }
                     | crate::update::UpdateStatus::Installing { .. }
-            ) {
+            ) || !self.update.cancel_for_exit()
+            {
                 // exit_app would refuse after the elevated copy
                 // already spawned, losing the restart silently.
+                // The atomic claim runs before the spawn for
+                // the same reason; a cancelled UAC prompt
+                // leaves the download cancelled, retryable
+                // from the dialog.
                 self.say("The update is installing — one moment.");
                 return;
             }
@@ -2327,10 +2427,12 @@ impl App {
     /// A pad that counts every click it receives, from the clicker or
     /// from you, so a setup can be checked without leaving the app.
     fn test_pad(&mut self, ui: &mut Ui, dark: bool, target: PressTarget, height: f32) {
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), height),
-            egui::Sense::click(),
-        );
+        // CLICK without FOCUSABLE: the pad counts pointer
+        // clicks and right-click resets, but Space/Enter on a
+        // focused pad did nothing — a dead Tab stop dressed as
+        // a button.
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::CLICK);
         self.pad_rect = Some(rect);
         crate::hotkey::set_pad_rect(screen_rect_px(ui.ctx(), rect));
         let now = Instant::now();
@@ -2486,12 +2588,9 @@ impl App {
         if resp.hovered() && ui.is_enabled() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.has_focus() {
-            widgets::focus_ring(ui, dark, rect, 16.0, resp.id);
-        }
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::Role::Button,
+                egui::Role::Status,
                 true,
                 format!("Test pad, {} clicks", self.pad_total),
             )
@@ -2943,6 +3042,18 @@ impl App {
                         egui::Stroke::new(2.0, theme::on_accent(dark).gamma_multiply(0.9)),
                     );
                 }
+                if slider_resp.has_focus() && ui.is_enabled() {
+                    // The custom thumb overpaints the stock
+                    // handle, so stock focus paint never showed:
+                    // keyboard focus on the slider was invisible.
+                    widgets::focus_ring(
+                        ui,
+                        dark,
+                        slider_resp.rect.shrink2(egui::vec2(0.0, 2.0)),
+                        11.0,
+                        slider_resp.id,
+                    );
+                }
                 if slider_resp.changed() {
                     // Snap to a clean value at the slider's resolution.
                     let snapped = if slider_cps >= 20.0 {
@@ -3367,8 +3478,14 @@ impl App {
                                             p.position.points.iter_mut().enumerate()
                                         {
                                             let mut rects = (None, egui::Rect::NOTHING);
+                                            // Left-to-right with a
+                                            // computed spacer, so Tab
+                                            // reaches Move up before
+                                            // Remove (the old
+                                            // right-to-left block
+                                            // registered Remove first).
                                             ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.spacing_mut().item_spacing.x = 0.0;
                                                 ui.allocate_ui_with_layout(
                                                     egui::vec2(18.0, 34.0),
                                                     Layout::left_to_right(Align::Center),
@@ -3380,43 +3497,51 @@ impl App {
                                                         );
                                                     },
                                                 );
+                                                ui.add_space(8.0);
                                                 coord_w(ui, "X ", &mut pt.x, field_w);
+                                                ui.add_space(8.0);
                                                 coord_w(ui, "Y ", &mut pt.y, field_w);
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                                        let r = text_button_exact(
-                                                            ui,
-                                                            dark,
-                                                            "Remove",
-                                                            theme::danger(dark),
-                                                            54.0,
-                                                        );
-                                                        rects.1 = r.rect;
-                                                        if r.clicked() {
-                                                            remove = Some(i);
-                                                        }
-                                                        if i > 0 {
-                                                            let r = text_button_exact(
-                                                                ui,
-                                                                dark,
-                                                                "Move up",
-                                                                theme::muted_text(dark),
-                                                                62.0,
-                                                            );
-                                                            rects.0 = Some(r.rect);
-                                                            if r.clicked() {
-                                                                move_up = Some(i);
-                                                            }
-                                                        } else {
-                                                            ui.allocate_exact_size(
-                                                                egui::vec2(62.0, 34.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                        }
-                                                    },
+                                                let spacer = (inner_w
+                                                    - 18.0
+                                                    - 8.0
+                                                    - field_w
+                                                    - 8.0
+                                                    - field_w
+                                                    - 62.0
+                                                    - 8.0
+                                                    - 54.0)
+                                                    .max(0.0);
+                                                ui.add_space(spacer);
+                                                if i > 0 {
+                                                    let r = text_button_exact(
+                                                        ui,
+                                                        dark,
+                                                        "Move up",
+                                                        theme::muted_text(dark),
+                                                        62.0,
+                                                    );
+                                                    rects.0 = Some(r.rect);
+                                                    if r.clicked() {
+                                                        move_up = Some(i);
+                                                    }
+                                                } else {
+                                                    ui.allocate_exact_size(
+                                                        egui::vec2(62.0, 34.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                }
+                                                ui.add_space(8.0);
+                                                let r = text_button_exact(
+                                                    ui,
+                                                    dark,
+                                                    "Remove",
+                                                    theme::danger(dark),
+                                                    54.0,
                                                 );
+                                                rects.1 = r.rect;
+                                                if r.clicked() {
+                                                    remove = Some(i);
+                                                }
                                             });
                                             self.route_button_rects.push(rects);
                                             if i + 1 < n {
@@ -3424,12 +3549,11 @@ impl App {
                                             }
                                         }
                                     }
-                                    if let Some(i) = remove {
-                                        p.position.points.remove(i);
-                                    }
-                                    if let Some(i) = move_up {
-                                        p.position.points.swap(i, i - 1);
-                                    }
+                                    apply_route_action(
+                                        &mut p.position.points,
+                                        remove,
+                                        move_up,
+                                    );
                                     if n == 0 {
                                         widgets::hint(
                                             ui,
@@ -4081,44 +4205,64 @@ impl App {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Breaks", dark));
             ui.add_space(12.0);
-            row_h(ui, dark, "Pause every", 48.0, |ui| {
-                drag_f64(
-                    ui,
-                    &mut p.random.pause_for_ms,
-                    0.0..=60_000.0,
-                    25.0,
-                    " ms",
-                    0,
-                );
-                joiner(ui, dark, "for");
-                drag_f64(
-                    ui,
-                    &mut p.random.pause_every_secs,
-                    0.0..=86_400.0,
-                    1.0,
-                    " s",
-                    0,
-                );
-            });
-            row_h(ui, dark, "Rest after", 48.0, |ui| {
-                drag_f64(
-                    ui,
-                    &mut p.random.burst_pause_ms,
-                    0.0..=60_000.0,
-                    10.0,
-                    " ms",
-                    0,
-                );
-                joiner(ui, dark, "for");
-                sized_field(
-                    ui,
-                    108.0,
-                    egui::DragValue::new(&mut p.random.burst_clicks)
-                        .range(0..=100_000)
-                        .speed(1.0)
-                        .suffix(" clicks"),
-                );
-            });
+            row_pair(
+                ui,
+                dark,
+                "Pause every",
+                48.0,
+                "for",
+                96.0,
+                96.0,
+                |ui| {
+                    drag_f64(
+                        ui,
+                        &mut p.random.pause_every_secs,
+                        0.0..=86_400.0,
+                        1.0,
+                        " s",
+                        0,
+                    );
+                },
+                |ui| {
+                    drag_f64(
+                        ui,
+                        &mut p.random.pause_for_ms,
+                        0.0..=60_000.0,
+                        25.0,
+                        " ms",
+                        0,
+                    );
+                },
+            );
+            row_pair(
+                ui,
+                dark,
+                "Rest after",
+                48.0,
+                "for",
+                108.0,
+                96.0,
+                |ui| {
+                    sized_field(
+                        ui,
+                        108.0,
+                        egui::DragValue::new(&mut p.random.burst_clicks)
+                            .range(0..=100_000)
+                            .speed(1.0)
+                            .suffix(" clicks"),
+                    );
+                },
+                |ui| {
+                    drag_f64(
+                        ui,
+                        &mut p.random.burst_pause_ms,
+                        0.0..=60_000.0,
+                        10.0,
+                        " ms",
+                        0,
+                    );
+                },
+            );
             ui.add_space(10.0);
             widgets::hint(
                 ui,
@@ -4132,16 +4276,36 @@ impl App {
         section(ui, dark, bare, |ui| {
             ui.label(theme::caption("Timing", dark));
             ui.add_space(12.0);
-            row_h(ui, dark, "Warm-up", 48.0, |ui| {
-                drag_f64(ui, &mut p.random.ramp_start_pct, 1.0..=100.0, 1.0, " %", 0);
-                joiner(ui, dark, "from");
-                drag_f64(ui, &mut p.random.ramp_secs, 0.0..=600.0, 0.1, " s", 1);
-            });
-            row_h(ui, dark, "Press length", 48.0, |ui| {
-                drag_f64(ui, &mut p.click.hold_jitter_ms, 0.0..=100.0, 0.5, " ms", 1);
-                joiner(ui, dark, "varies");
-                drag_f64(ui, &mut p.click.hold_ms, 1.0..=500.0, 0.5, " ms", 1);
-            });
+            row_pair(
+                ui,
+                dark,
+                "Warm-up",
+                48.0,
+                "from",
+                96.0,
+                96.0,
+                |ui| {
+                    drag_f64(ui, &mut p.random.ramp_secs, 0.0..=600.0, 0.1, " s", 1);
+                },
+                |ui| {
+                    drag_f64(ui, &mut p.random.ramp_start_pct, 1.0..=100.0, 1.0, " %", 0);
+                },
+            );
+            row_pair(
+                ui,
+                dark,
+                "Press length",
+                48.0,
+                "varies",
+                96.0,
+                96.0,
+                |ui| {
+                    drag_f64(ui, &mut p.click.hold_ms, 1.0..=500.0, 0.5, " ms", 1);
+                },
+                |ui| {
+                    drag_f64(ui, &mut p.click.hold_jitter_ms, 0.0..=100.0, 0.5, " ms", 1);
+                },
+            );
             enabled_ui(ui, p.click.click_type == ClickType::Double, |ui| {
                 row_h(ui, dark, "Double-click gap", 48.0, |ui| {
                     drag_f64_w(
@@ -4921,6 +5085,75 @@ fn row_h(ui: &mut Ui, dark: bool, label: &str, height: f32, add: impl FnOnce(&mu
     );
 }
 
+/// Label left, two fields and a joining word pinned right —
+/// laid out left-to-right so Tab visits the fields in reading
+/// order. The old right-to-left row registered the right field
+/// first, so keyboard focus jumped backwards through every
+/// "Pause every X for Y" row. Geometry matches `row_h` exactly:
+/// fields on the right edge, 42pt joiner, 8pt gaps.
+#[allow(clippy::too_many_arguments)]
+fn row_pair(
+    ui: &mut Ui,
+    dark: bool,
+    label: &str,
+    height: f32,
+    joiner_text: &str,
+    left_w: f32,
+    right_w: f32,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    let width = ui.available_width();
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_string(),
+            egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
+            theme::strong_text(dark),
+        )
+        .size()
+        .x;
+    let group_w = left_w + 8.0 + 42.0 + 8.0 + right_w;
+    if width < label_w + 240.0 {
+        ui.label(theme::bold(label, 12.5).color(theme::strong_text(dark)));
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(width, height));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space((width - group_w).max(0.0));
+                left(ui);
+                ui.add_space(8.0);
+                joiner(ui, dark, joiner_text);
+                ui.add_space(8.0);
+                right(ui);
+            },
+        );
+        return;
+    }
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, height));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            centered_text(
+                ui,
+                dark,
+                theme::bold(label, 12.5).color(theme::strong_text(dark)),
+                height,
+            );
+            ui.add_space((width - label_w - group_w).max(0.0));
+            left(ui);
+            ui.add_space(8.0);
+            joiner(ui, dark, joiner_text);
+            ui.add_space(8.0);
+            right(ui);
+        },
+    );
+}
+
 /// Label in a fixed column, controls filling the rest of the row —
 /// every control in the section shares both edges, no dead middle.
 /// Item spacing is off inside the row: with it on, each allocation
@@ -5232,7 +5465,7 @@ fn quiet_button_styled_h(
         text,
         font,
         if danger && live {
-            theme::danger(dark)
+            theme::danger_on_tint(dark)
         } else if live {
             theme::muted_text(dark)
                 .lerp_to_gamma(theme::strong_text(dark), 0.72 + 0.28 * hover.max(focus))
@@ -5328,6 +5561,9 @@ fn footer_icon(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    if response.has_focus() && !response.hovered() {
+        response.show_tooltip_text(name);
+    }
     let response = response.on_hover_text(name);
     response.clicked()
 }
@@ -5680,10 +5916,23 @@ impl eframe::App for App {
         self.disarm_capture();
         engine::release_all_buttons(&self.shared);
         self.shared.auto_restore();
-        self.save_now();
+        if !self.save_now() {
+            crate::diag::log("Klick: settings could not be saved on exit");
+        }
+        // A clean close after reaching logic is a healthy
+        // start, even inside the ten-second window: confirm
+        // now instead of counting the quick close as a
+        // failed start toward rollback. (confirm is bound
+        // to the running version, so the copy closing after
+        // installing an update cannot confirm the new one.)
+        if !self.update_confirmed && self.update_confirm_since.is_some() {
+            self.update_confirmed = true;
+            crate::update::confirm_update_started();
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.shared.mark_logic_ran();
         // logic() runs even while the window is hidden to the tray.
         if !self.update_confirmed {
             match self.update_confirm_since {
@@ -5794,9 +6043,11 @@ impl eframe::App for App {
             } else if minimized {
                 self.window_visible = false;
             }
-        } else if running {
-            ctx.request_repaint_after(Duration::from_millis(500));
         }
+        // Hidden while running needs no branch here: the
+        // tray CPS tick is a LiveText reason in
+        // schedule_live_repaint below, armed through the
+        // watchdog instead of a droppable delayed repaint.
 
         if self.shared.exit_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -5856,27 +6107,37 @@ impl App {
         let mut app_cfg = lock_read(&self.shared.config).app.clone();
         let app_before = app_cfg.clone();
         // Draw from the LIVE profile, never from the config file.
+        // Captured before the clone: an auto-switch swap
+        // landing during this frame moves the version, and
+        // the write-back at the end must then stand down
+        // instead of stomping the swapped-in profile.
+        let profile_version_before = self.shared.profile_version();
         let mut profile = lock_read(&self.shared.profile).clone();
         let profile_before = profile.clone();
         let dark = app_cfg.dark_theme;
 
         if ctx.input(|i| i.viewport().close_requested()) {
+            let to_tray = app_cfg.minimize_to_tray_on_close;
+            let will_hide = close_decision(self.shared.exit_requested(), to_tray)
+                == CloseDecision::CancelAndHide
+                && self.tray.is_some();
             // The X button must not kill the verify/swap seconds
             // either (exit_app guards the tray/button paths).
+            // Hiding to the tray is not an exit and claims
+            // nothing; a close that really exits claims
+            // cancellation atomically, so a swap the worker
+            // committed after the last poll still refuses it.
             if !self.shared.exit_requested()
-                && matches!(
+                && (matches!(
                     self.update.status(),
                     crate::update::UpdateStatus::Verifying { .. }
                         | crate::update::UpdateStatus::Installing { .. }
-                )
+                ) || (!will_hide && !self.update.cancel_for_exit()))
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.say("The update is installing — one moment.");
             }
-            let to_tray = app_cfg.minimize_to_tray_on_close;
-            if close_decision(self.shared.exit_requested(), to_tray) == CloseDecision::CancelAndHide
-                && self.tray.is_some()
-            {
+            if will_hide {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
@@ -5913,110 +6174,135 @@ impl App {
                 });
             });
 
-        egui::Panel::bottom("kc_footer")
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 6)))
-            .show(ui, |ui| {
-                enabled_ui(ui, !self.capture_blocks_input, |ui| {
-                    self.footer(ui, dark);
-                });
-            });
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
-            .show(ui, |ui| {
-                if let Some((msg, at)) = self.toast.clone() {
-                    if at.elapsed() < Duration::from_secs(4) {
-                        // Overlay pill: a toast must not shove START
-                        // and the test pad down the window.
-                        egui::Area::new(Id::unique("kc_toast"))
-                            .order(egui::Order::Foreground)
-                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -58.0))
-                            .interactable(false)
-                            .show(&ctx, |ui| {
-                                egui::Frame::new()
-                                    .fill(theme::raised_fill(dark))
-                                    .stroke(egui::Stroke::new(1.0, theme::glass_border(dark)))
-                                    .corner_radius(14.0)
-                                    .shadow(theme::panel_shadow(dark))
-                                    .inner_margin(egui::Margin::symmetric(14, 7))
-                                    .show(ui, |ui| {
-                                        // Wrap inside the window:
-                                        // a long toast overflowed
-                                        // below ~340 wide.
-                                        ui.set_max_width((window_w - 60.0).max(160.0));
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(msg)
-                                                    .size(12.0)
-                                                    .color(theme::accent_text(dark)),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                            });
-                        ctx.request_repaint_after(Duration::from_millis(250));
-                    } else if at.elapsed() >= Duration::from_secs(4) {
-                        self.toast = None;
+        // Body above, footer strip below, allocated by hand in
+        // that order: egui panels register in code order, and a
+        // bottom panel must be declared before the central one,
+        // which put the footer icons second in Tab order —
+        // before every control in the tab body. Same geometry
+        // as the panels: central fills all but the 42pt footer
+        // strip (30 tall, 6 above the bottom, x16..window-16).
+        let body_rect = ui.available_rect_before_wrap();
+        let central_size = egui::vec2(body_rect.width(), (body_rect.height() - 42.0).max(0.0));
+        ui.allocate_ui_with_layout(central_size, Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(central_size);
+            ui.set_max_size(central_size);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
+                .show(ui, |ui| {
+                    if let Some((msg, at)) = self.toast.clone() {
+                        if at.elapsed() < Duration::from_secs(4) {
+                            // Overlay pill: a toast must not shove START
+                            // and the test pad down the window.
+                            egui::Area::new(Id::unique("kc_toast"))
+                                .order(egui::Order::Foreground)
+                                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -58.0))
+                                .interactable(false)
+                                .show(&ctx, |ui| {
+                                    egui::Frame::new()
+                                        .fill(theme::raised_fill(dark))
+                                        .stroke(egui::Stroke::new(1.0, theme::glass_border(dark)))
+                                        .corner_radius(14.0)
+                                        .shadow(theme::panel_shadow(dark))
+                                        .inner_margin(egui::Margin::symmetric(14, 7))
+                                        .show(ui, |ui| {
+                                            // Wrap inside the window:
+                                            // a long toast overflowed
+                                            // below ~340 wide.
+                                            ui.set_max_width((window_w - 60.0).max(160.0));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(msg)
+                                                        .size(12.0)
+                                                        .color(theme::accent_text(dark)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                            ctx.request_repaint_after(Duration::from_millis(250));
+                        } else if at.elapsed() >= Duration::from_secs(4) {
+                            self.toast = None;
+                        }
                     }
-                }
-                // The bar shows only when content genuinely
-                // overflows: two-column panels fill the body
-                // height exactly, so a fitting tab never scrolls.
-                let mut area = egui::ScrollArea::vertical()
-                    .id_salt(("kc_scroll", self.tab))
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                    );
-                if let Some(offset) = self.scroll_offset_override {
-                    area = area.vertical_scroll_offset(offset);
-                }
-                let scroll_out = area.show(ui, |ui| {
-                    // 12pt inset inside the scroll clip: panel
-                    // shadows and borders get room instead of
-                    // being clipped flush, and the overlay bar
-                    // rides in the right inset. Net geometry is
-                    // unchanged (4+12 = the old 16 margin,
-                    // 2+12 = the old 14).
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            if self.tab != Tab::Clicker {
-                                // No test pad on this tab: its
-                                // screen rect must not stay live.
-                                crate::hotkey::clear_pad_rect();
-                            }
-                            enabled_ui(ui, !self.capture_blocks_input, |ui| match self.tab {
-                                Tab::Clicker => {
-                                    self.tab_clicker(ui, dark, &mut profile, &mut app_cfg)
+                    // The bar shows only when content genuinely
+                    // overflows: two-column panels fill the body
+                    // height exactly, so a fitting tab never scrolls.
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt(("kc_scroll", self.tab))
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        );
+                    if let Some(offset) = self.scroll_offset_override {
+                        area = area.vertical_scroll_offset(offset);
+                    }
+                    let scroll_out = area.show(ui, |ui| {
+                        // 12pt inset inside the scroll clip: panel
+                        // shadows and borders get room instead of
+                        // being clipped flush, and the overlay bar
+                        // rides in the right inset. Net geometry is
+                        // unchanged (4+12 = the old 16 margin,
+                        // 2+12 = the old 14).
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                if self.tab != Tab::Clicker {
+                                    // No test pad on this tab: its
+                                    // screen rect must not stay live.
+                                    crate::hotkey::clear_pad_rect();
                                 }
-                                Tab::Advanced => self.tab_advanced(ui, dark, &mut profile),
-                                Tab::Profiles => self.tab_profiles(ui, dark),
-                                Tab::Settings => self.tab_settings(ui, dark, &mut app_cfg),
+                                enabled_ui(ui, !self.capture_blocks_input, |ui| match self.tab {
+                                    Tab::Clicker => {
+                                        self.tab_clicker(ui, dark, &mut profile, &mut app_cfg)
+                                    }
+                                    Tab::Advanced => self.tab_advanced(ui, dark, &mut profile),
+                                    Tab::Profiles => self.tab_profiles(ui, dark),
+                                    Tab::Settings => self.tab_settings(ui, dark, &mut app_cfg),
+                                });
                             });
-                        });
+                    });
+                    self.last_scroll = (
+                        scroll_out.content_size.y,
+                        scroll_out.inner_rect.height(),
+                        scroll_out.state.clamped_offset().y,
+                    );
+                    // A stale offset must never survive the content
+                    // shrinking under it (window grown after
+                    // scrolling small): clamp to the range the
+                    // CURRENT content allows, next frame. When the
+                    // content fits, that range is exactly zero and
+                    // the top of the tab comes back.
+                    let max_offset =
+                        (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                    if scroll_out.state.clamped_offset().y > max_offset + 0.5 {
+                        self.scroll_offset_override = Some(max_offset);
+                        ctx.request_repaint();
+                    } else {
+                        self.scroll_offset_override = None;
+                    }
                 });
-                self.last_scroll = (
-                    scroll_out.content_size.y,
-                    scroll_out.inner_rect.height(),
-                    scroll_out.state.clamped_offset().y,
-                );
-                // A stale offset must never survive the content
-                // shrinking under it (window grown after
-                // scrolling small): clamp to the range the
-                // CURRENT content allows, next frame. When the
-                // content fits, that range is exactly zero and
-                // the top of the tab comes back.
-                let max_offset =
-                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-                if scroll_out.state.clamped_offset().y > max_offset + 0.5 {
-                    self.scroll_offset_override = Some(max_offset);
-                    ctx.request_repaint();
-                } else {
-                    self.scroll_offset_override = None;
-                }
-            });
+        });
+        // Footer strip, after the body for Tab order.
+        ui.allocate_ui_with_layout(
+            egui::vec2(body_rect.width(), 42.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(body_rect.width(), 42.0));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(16.0);
+                let size = egui::vec2((window_w - 32.0).max(200.0), 30.0);
+                ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_size(size);
+                    ui.set_max_size(size);
+                    // The strip zeroed item spacing for its own
+                    // packing; the footer reads it as its gap.
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    enabled_ui(ui, !self.capture_blocks_input, |ui| {
+                        self.footer(ui, dark);
+                    });
+                });
+            },
+        );
 
         // Chrome seams, painted on the root so neither is
         // clipped by its panel: symmetric around the panels
@@ -6062,8 +6348,14 @@ impl App {
         }
 
         // Write back only edits made in THIS frame (a capture or pick
-        // writes the live profile directly and must not be undone).
-        if profile != profile_before {
+        // writes the live profile directly and must not be undone),
+        // and only while the live profile is still the one this
+        // frame started from.
+        if profile_writeback_allowed(
+            profile != profile_before,
+            profile_version_before,
+            self.shared.profile_version(),
+        ) {
             profile.clamp();
             *lock_write(&self.shared.profile) = profile;
             self.shared.bump_profile_version();
@@ -6204,17 +6496,27 @@ mod tests {
         // Capture/pick polling stays fast.
         let busy = LiveText { busy: true, ..idle };
         assert_eq!(live_repaint_interval(busy), Some(Duration::from_millis(16)));
-        // Hidden to tray: no UI timer at all, frame retry
-        // included (show/restore re-arms it).
+        // Hidden to tray and idle: no UI timer at all, frame
+        // retry included (show/restore re-arms it).
         let hidden = LiveText {
             window_visible: false,
-            running: true,
             settings_tab: true,
             last_press_age_ms: Some(5_000),
             frame_pending: true,
             ..Default::default()
         };
         assert_eq!(live_repaint_interval(hidden), None);
+        // Hidden while clicking ticks at 500 ms through the
+        // watchdog: the tray tooltip CPS rides it, not a
+        // droppable delayed repaint.
+        let hidden_running = LiveText {
+            running: true,
+            ..hidden
+        };
+        assert_eq!(
+            live_repaint_interval(hidden_running),
+            Some(Duration::from_millis(500))
+        );
         // A pending deferred save still ticks while hidden,
         // so the retry cannot be lost with a dropped repaint.
         let hidden_save = LiveText {
@@ -6225,6 +6527,62 @@ mod tests {
             live_repaint_interval(hidden_save),
             Some(Duration::from_millis(500))
         );
+        // An unconfirmed update ticks while hidden until the
+        // healthy-start confirmation lands.
+        let hidden_unconfirmed = LiveText {
+            update_unconfirmed: true,
+            ..hidden
+        };
+        assert_eq!(
+            live_repaint_interval(hidden_unconfirmed),
+            Some(Duration::from_millis(500))
+        );
+        // The soonest reason wins: a pending save (500 ms)
+        // never outranks busy polling (16 ms) or running
+        // stats (100 ms).
+        let save_busy = LiveText {
+            save_pending: true,
+            busy: true,
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(save_busy),
+            Some(Duration::from_millis(16))
+        );
+        let save_running = LiveText {
+            save_pending: true,
+            running: true,
+            ..idle
+        };
+        assert_eq!(
+            live_repaint_interval(save_running),
+            Some(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn route_remove_and_move_up_same_frame_apply_one() {
+        // Both clicked in one frame at the last row: applying
+        // both removed the point, then swapped past the end.
+        let mut points = vec![1, 2, 3];
+        apply_route_action(&mut points, Some(2), Some(2));
+        assert_eq!(points, vec![1, 2]);
+        // Move-up alone still swaps; stale indices are inert.
+        let mut points = vec![1, 2, 3];
+        apply_route_action(&mut points, None, Some(2));
+        assert_eq!(points, vec![1, 3, 2]);
+        apply_route_action(&mut points, None, Some(0));
+        apply_route_action(&mut points, None, Some(99));
+        apply_route_action(&mut points, Some(99), None);
+        assert_eq!(points, vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn profile_writeback_stands_down_after_a_swap() {
+        assert!(profile_writeback_allowed(true, 7, 7));
+        // Auto-switch moved the version mid-frame: no stomp.
+        assert!(!profile_writeback_allowed(true, 7, 8));
+        assert!(!profile_writeback_allowed(false, 7, 7));
     }
 
     #[test]

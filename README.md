@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/Klick/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Klick" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~6.2_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~6.3_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
 </p>
 
@@ -25,16 +25,16 @@
 
 ## Screenshots
 
-![Clicker tab, dark theme](screenshots/clicker_dark.png?v=044)
+![Clicker tab, dark theme](screenshots/clicker_dark.png?v=045)
 *Clicker — set the speed, pick the button, press START*
 
-![Advanced tab](screenshots/advanced.png?v=044)
+![Advanced tab](screenshots/advanced.png?v=045)
 *Advanced — rhythm, timing, breaks and pointer*
 
-![Profiles tab](screenshots/profiles.png?v=044)
+![Profiles tab](screenshots/profiles.png?v=045)
 *Profiles — saved setups and auto profile switch*
 
-![Settings tab](screenshots/settings.png?v=044)
+![Settings tab](screenshots/settings.png?v=045)
 *Settings — theme, tray, startup and input check*
 
 ## Download

@@ -151,7 +151,10 @@ impl Stats {
                     first = Some(*t);
                 }
                 if count > 0 {
-                    presses_before_last += last_delivered;
+                    // Saturating: `delivered` is caller-supplied
+                    // u32, and a plain sum overflowed (panic in
+                    // debug, wrap in release) on absurd counts.
+                    presses_before_last = presses_before_last.saturating_add(last_delivered);
                 }
                 last = Some(*t);
                 last_delivered = *delivered;
@@ -260,6 +263,11 @@ impl Stats {
     /// read a double setup as single.
     pub fn record_cycle(&mut self, at: Instant, delivered: u32, contiguous: bool) {
         let delivered = delivered.max(1);
+        // Clamp to monotonic: a cycle stamped before the
+        // previous one (clock source jitter between callers)
+        // made `duration_since` below panic, and would leave
+        // `times` unsorted for every later read.
+        let at = self.last_cycle.map_or(at, |prev| at.max(prev));
         if let Some(prev) = self.last_cycle {
             if contiguous {
                 self.timing
@@ -269,7 +277,7 @@ impl Stats {
         self.last_cycle = Some(at);
         self.first_cycle.get_or_insert(at);
         self.cycles += 1;
-        self.cycle_presses += delivered as u64;
+        self.cycle_presses = self.cycle_presses.saturating_add(delivered as u64);
         self.last_delivered = delivered;
         self.times.push_back((at, delivered));
         while let Some((front, _)) = self.times.front() {
@@ -548,6 +556,37 @@ mod tests {
         s.begin_run(100.0, false, 1);
         s.end_run();
         assert_eq!(s.last_run.unwrap().clicks, 0);
+    }
+
+    #[test]
+    fn non_monotonic_cycle_stamps_do_not_panic() {
+        // A cycle stamped before the previous one made
+        // `duration_since` panic; it clamps to the previous
+        // stamp instead, so the gap reads as zero (ignored
+        // by Timing) and the window stays sorted.
+        let mut s = Stats::default();
+        s.begin_run(100.0, false, 1);
+        let t0 = Instant::now();
+        s.record_cycle(t0 + Duration::from_millis(100), 1, false);
+        s.record_cycle(t0, 1, true);
+        s.record_cycle(t0 + Duration::from_millis(200), 1, true);
+        assert_eq!(s.timing.n, 1);
+        assert!((s.timing.mean().unwrap() - 100.0).abs() < 1e-9);
+        assert!(s.cps_at(t0 + Duration::from_millis(200)).is_finite());
+    }
+
+    #[test]
+    fn absurd_delivered_counts_saturate_in_cps() {
+        // The delivered sum in cps_at overflowed u32 on
+        // caller-supplied absurd counts (panic in debug).
+        let mut s = Stats::default();
+        s.begin_run(100.0, false, 1);
+        let t0 = Instant::now();
+        for i in 0..3 {
+            s.record_cycle(t0 + Duration::from_millis(100 * i), u32::MAX, i > 0);
+        }
+        let cps = s.cps_at(t0 + Duration::from_millis(200));
+        assert!(cps.is_finite() && cps > 0.0, "cps {cps}");
     }
 
     #[test]

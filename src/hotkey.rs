@@ -204,6 +204,68 @@ fn activity_is_own_press(running: bool, target: Option<PressTarget>, pressed: Pr
     running && target == Some(pressed)
 }
 
+/// Watchdog reinstall decision for one 1 s tick. Own-device
+/// activity is latched by a fast sampler between ticks (see
+/// `run_hook_loop`), so `activity_age_ms` is the age of the
+/// last latched activity, not of a held state sampled only
+/// at the tick — a brief trigger tap between ticks used to
+/// leave no trace and a dead hook was never reinstalled.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn watchdog_should_reinstall(unseen_ms: i32, activity_age_ms: u64, reinstall_age_ms: u64) -> bool {
+    unseen_ms > 2000 && activity_age_ms < 3000 && reinstall_age_ms > 5000
+}
+
+/// Consecutive reinstall failures after which the watchdog
+/// gives up on the hook and returns false, so the caller
+/// starts its polling fallback instead of retrying a hook
+/// that will not install for the rest of the session.
+#[cfg_attr(not(windows), allow(dead_code))]
+const HOOK_REINSTALL_GIVE_UP: u32 = 3;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hook_reinstall_give_up(consecutive_failures: u32) -> bool {
+    consecutive_failures >= HOOK_REINSTALL_GIVE_UP
+}
+
+/// Startup warning for a hook that fell back to polling.
+/// Names the fallback's real limitation (see the poll
+/// loops): with no hook, a trigger that is also the click
+/// target cannot be told apart from the app's own presses.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hook_fallback_warning(name: &str) -> String {
+    format!(
+        "The {name} hook could not start, so Klick is polling instead — \
+         a Hold or Toggle trigger that is also the click target may not \
+         stop the run; use Ctrl + Shift + F12 or the tray. Restart Klick."
+    )
+}
+
+/// What the auto-switch watcher may do on a ToNamed tick:
+/// never touch the disk while a run is live (the edge stays
+/// pending), and back off after a missing profile instead of
+/// re-reading the disk twice a second. The applying tick
+/// always loads fresh: a copy cached while a run blocked the
+/// edge went stale when the profile was edited or deleted
+/// during that run, and the stale copy is what loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum AutoSwitchLoad {
+    SkipRunning,
+    Load,
+    SkipMissingBackoff,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn auto_switch_load(running: bool, missing_backoff: bool) -> AutoSwitchLoad {
+    if running {
+        AutoSwitchLoad::SkipRunning
+    } else if missing_backoff {
+        AutoSwitchLoad::SkipMissingBackoff
+    } else {
+        AutoSwitchLoad::Load
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PHYSICAL HELD STATE — what Hold mode reads.
 //
@@ -1080,7 +1142,7 @@ mod imp {
         GA_ROOT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SetTimer, HHOOK, SM_SWAPBUTTON, WM_TIMER,
+        GetSystemMetrics, KillTimer, SetTimer, HHOOK, SM_SWAPBUTTON, WM_TIMER,
     };
 
     /// The virtual key GetAsyncKeyState reads for a LOGICAL button.
@@ -1354,17 +1416,15 @@ mod imp {
     /// a mouse-button trigger such as Left click, pressing START
     /// would otherwise also be a trigger press: the hook would start
     /// the run on the press and the button stop it on the release.
+    fn cursor_pos() -> Option<(i32, i32)> {
+        let mut p = POINT::default();
+        // SAFETY: Win32 FFI with a valid out-pointer.
+        unsafe { GetCursorPos(&mut p) }.ok().map(|()| (p.x, p.y))
+    }
+
     fn point_over_own_window(pt: Option<(i32, i32)>) -> bool {
-        let (x, y) = match pt {
-            Some(p) => p,
-            None => {
-                let mut p = POINT::default();
-                // SAFETY: Win32 FFI with a valid out-pointer.
-                if unsafe { GetCursorPos(&mut p) }.is_err() {
-                    return false;
-                }
-                (p.x, p.y)
-            }
+        let Some((x, y)) = pt.or_else(cursor_pos) else {
+            return false;
         };
         // SAFETY: Win32 FFI by value.
         let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -1480,6 +1540,19 @@ mod imp {
         // for the target app). The emergency chord is the single
         // exception, and it is stamped at press time, not
         // gated here.
+        // Paths that cannot carry the press point (the trigger
+        // thread, which owns trigger != target, and the poll
+        // fallbacks) pass None: resolve the cursor here, or
+        // `point_in_pad(None)` is always false and a Left Hold
+        // press over the test pad is refused as over-own-window
+        // even though the pad is its documented start spot.
+        // The press was detected at most a poll tick ago, so
+        // the cursor is still where it landed.
+        let pt = if pressed == crate::config::PressTarget::Mouse(ClickButton::Left) {
+            pt.or_else(cursor_pos)
+        } else {
+            pt
+        };
         match pressed {
             // A Left-click Toggle trigger would fire on every click on
             // the app's own buttons (START would start, then stop the
@@ -1587,6 +1660,14 @@ mod imp {
     static MOUSE_HOOK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static KEY_HOOK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+    /// Surface the polling-fallback degradation in the UI
+    /// (the existing startup-warning slot), not only the log.
+    fn note_hook_fallback(name: &str) {
+        if let Some(shared) = HOOK_SHARED.get() {
+            shared.set_startup_warning(super::hook_fallback_warning(name));
+        }
+    }
+
     /// Run a low-level hook's message loop with a watchdog.
     ///
     /// Windows silently removes a low-level hook whose callback is late
@@ -1599,34 +1680,73 @@ mod imp {
     /// hook whose own device is idle while the other device is
     /// active is NOT reinstalled: own-device activity (async
     /// key/button state, cursor movement) must be recent, or
-    /// typing alone would churn the mouse hook forever. Returns
-    /// false when the hook could not be installed at all, and
+    /// typing alone would churn the mouse hook forever. That
+    /// activity is LATCHED by a sampler thread every 10 ms
+    /// between watchdog ticks: sampling the held state only at
+    /// the 1 Hz tick missed brief trigger taps entirely, so a
+    /// dead hook could go unrepaired while the user tapped the
+    /// trigger at it. Returns false when the hook could not be
+    /// installed at all, when reinstalling keeps failing, and
     /// also when the message loop itself fails, so the caller
     /// falls back to polling either way.
     fn run_hook_loop(
         name: &str,
         own_tick: &std::sync::atomic::AtomicU32,
         install: impl Fn() -> Option<HHOOK>,
-        own_activity: impl Fn() -> bool,
+        own_activity: impl Fn() -> bool + Send + 'static,
     ) -> bool {
         let Some(mut hhook) = install() else {
             crate::diag::log(&format!("Klick: {name} hook failed; polling instead"));
+            note_hook_fallback(name);
             return false;
         };
         // Seed the seen-tick at install: a hook Windows removes
         // before its first event would otherwise leave seen==0
         // forever and the watchdog could never repair it.
         seed_hook_tick(own_tick);
-        // SAFETY: Win32 FFI calls with valid arguments.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-            let _ = SetTimer(None, 0, 1000, None);
+        // Activity latch + sampler (see above). The probe sits
+        // behind a mutex so this thread can still sample it
+        // directly at the tick if the sampler could not spawn.
+        let activity = std::sync::Arc::new(std::sync::Mutex::new(own_activity));
+        let latched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let activity = activity.clone();
+            let latched = latched.clone();
+            let stop = sampler_stop.clone();
+            std::thread::Builder::new()
+                .name(format!("klick-{name}-activity"))
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let active = activity
+                            .lock()
+                            .map(|probe| probe())
+                            .unwrap_or_else(|e| e.into_inner()());
+                        if active {
+                            latched.store(true, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                })
+                .ok()
+        };
+        if sampler.is_none() {
+            crate::diag::log(&format!(
+                "Klick: {name} activity sampler failed to start; watchdog samples at 1 Hz"
+            ));
         }
+        // SAFETY: Win32 FFI calls with valid arguments.
+        let timer_id = unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            SetTimer(None, 0, 1000, None)
+        };
         let mut last_reinstall = std::time::Instant::now();
         let mut last_own_activity = std::time::Instant::now();
+        let mut reinstall_failures = 0u32;
+        let mut give_up = false;
         let mut msg = MSG::default();
         // SAFETY: Win32 FFI message loop with a valid MSG out-pointer.
-        unsafe {
+        let result = unsafe {
             let mut result = GetMessageW(&mut msg, None, 0, 0).0;
             while result > 0 {
                 if msg.message == WM_TIMER {
@@ -1634,7 +1754,13 @@ mod imp {
                         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
                         dwTime: 0,
                     };
-                    if own_activity() {
+                    let active = latched.swap(false, Ordering::Relaxed)
+                        || (sampler.is_none()
+                            && activity
+                                .lock()
+                                .map(|probe| probe())
+                                .unwrap_or_else(|e| e.into_inner()()));
+                    if active {
                         last_own_activity = std::time::Instant::now();
                     }
                     if GetLastInputInfo(&mut lii).as_bool() {
@@ -1645,23 +1771,53 @@ mod imp {
                         // from the other device alone made an
                         // idle hook look dead and churned a
                         // reinstall + log line every ~5 s.
-                        if unseen > 2000
-                            && last_own_activity.elapsed() < std::time::Duration::from_secs(3)
-                            && last_reinstall.elapsed() > std::time::Duration::from_secs(5)
-                        {
-                            if let Some(fresh) = install() {
-                                let _ = UnhookWindowsHookEx(hhook);
-                                hhook = fresh;
-                                // Re-seed: input up to now was
-                                // missed by the OLD hook, not
-                                // this one; without this an idle
-                                // device reinstalls every 5 s.
-                                seed_hook_tick(own_tick);
-                                crate::diag::log(&format!(
-                                    "Klick: {name} hook reinstalled (input went unseen)"
-                                ));
+                        if super::watchdog_should_reinstall(
+                            unseen,
+                            last_own_activity.elapsed().as_millis() as u64,
+                            last_reinstall.elapsed().as_millis() as u64,
+                        ) {
+                            match install() {
+                                Some(fresh) => {
+                                    let _ = UnhookWindowsHookEx(hhook);
+                                    hhook = fresh;
+                                    reinstall_failures = 0;
+                                    // Re-seed: input up to now was
+                                    // missed by the OLD hook, not
+                                    // this one; without this an idle
+                                    // device reinstalls every 5 s.
+                                    seed_hook_tick(own_tick);
+                                    crate::diag::log(&format!(
+                                        "Klick: {name} hook reinstalled (input went unseen)"
+                                    ));
+                                }
+                                None => {
+                                    // A failed reinstall used to be
+                                    // silent and retry forever: the
+                                    // dead hook stayed, polling never
+                                    // started, and nothing said so.
+                                    reinstall_failures += 1;
+                                    crate::diag::log(&format!(
+                                        "Klick: {name} hook reinstall failed (attempt {reinstall_failures})"
+                                    ));
+                                    if reinstall_failures == 1 {
+                                        if let Some(shared) = HOOK_SHARED.get() {
+                                            shared.set_startup_warning(format!(
+                                                "The {name} hook could not be reinstalled —                                                  the trigger and Hold mode may not respond.                                                  Klick will switch to polling if it keeps                                                  failing; a Hold or Toggle trigger that is                                                  also the click target may then not stop                                                  the run — use Ctrl + Shift + F12 or the tray."
+                                            ));
+                                        }
+                                    }
+                                    if super::hook_reinstall_give_up(reinstall_failures) {
+                                        crate::diag::log(&format!(
+                                            "Klick: {name} hook reinstall keeps failing; polling instead"
+                                        ));
+                                        give_up = true;
+                                    }
+                                }
                             }
                             last_reinstall = std::time::Instant::now();
+                            if give_up {
+                                break;
+                            }
                         }
                     }
                 } else {
@@ -1670,17 +1826,31 @@ mod imp {
                 }
                 result = GetMessageW(&mut msg, None, 0, 0).0;
             }
+            result
+        };
+        // SAFETY: Win32 FFI calls with valid arguments.
+        unsafe {
+            let _ = KillTimer(None, timer_id);
             let _ = UnhookWindowsHookEx(hhook);
-            if result < 0 {
-                // GetMessageW failed: without the loop the hook
-                // is dead weight. Report the failure so the
-                // caller starts its polling fallback instead of
-                // running the rest of the session with no hook.
-                crate::diag::log(&format!(
-                    "Klick: {name} hook message loop failed; polling instead"
-                ));
-                return false;
-            }
+        }
+        sampler_stop.store(true, Ordering::Relaxed);
+        if let Some(sampler) = sampler {
+            let _ = sampler.join();
+        }
+        if give_up {
+            note_hook_fallback(name);
+            return false;
+        }
+        if result < 0 {
+            // GetMessageW failed: without the loop the hook
+            // is dead weight. Report the failure so the
+            // caller starts its polling fallback instead of
+            // running the rest of the session with no hook.
+            crate::diag::log(&format!(
+                "Klick: {name} hook message loop failed; polling instead"
+            ));
+            note_hook_fallback(name);
+            return false;
         }
         true
     }
@@ -2443,6 +2613,11 @@ fn auto_switch_thread(shared: Arc<SharedState>) {
     // Log a missing profile once per pending episode, not
     // twice a second while the edge retries.
     let mut missing_logged = false;
+    // Missing-profile backoff: (name, earliest retry). The
+    // edge stays pending — saving the profile still applies
+    // it — but the disk is re-checked every few seconds,
+    // not twice a second.
+    let mut missing_retry: Option<(String, std::time::Instant)> = None;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         // Re-read the watcher settings every tick: the user
@@ -2455,6 +2630,12 @@ fn auto_switch_thread(shared: Arc<SharedState>) {
             )
         };
         let armed = enabled && !name.is_empty();
+        // A missing record for another name is stale: its
+        // backoff must not delay the new profile.
+        if missing_retry.as_ref().is_some_and(|(n, _)| *n != name) {
+            missing_retry = None;
+            missing_logged = false;
+        }
         // Disarmed or renamed while the named profile is
         // active: restore the pre-switch setup first. A live
         // run defers it; the restore stays owed.
@@ -2464,6 +2645,7 @@ fn auto_switch_thread(shared: Arc<SharedState>) {
                 active_name = None;
                 front_before = false;
                 missing_logged = false;
+                missing_retry = None;
                 crate::diag::log("Klick: previous profile restored");
             }
             continue;
@@ -2471,6 +2653,7 @@ fn auto_switch_thread(shared: Arc<SharedState>) {
         if !armed {
             front_before = false;
             missing_logged = false;
+            missing_retry = None;
             continue;
         }
         let title = crate::system::foreground_title();
@@ -2480,32 +2663,56 @@ fn auto_switch_thread(shared: Arc<SharedState>) {
             SwitchAction::None => {
                 front_before = named_now;
                 missing_logged = false;
+                missing_retry = None;
             }
             SwitchAction::ToNamed => {
-                // Disk I/O first, then the swap re-checks
-                // `is_running` under the transition lock: a
-                // run that started during the load is never
-                // swapped under.
-                match crate::profiles::load_profile(&name) {
-                    Some(profile) => {
-                        if shared.auto_switch_to_named(profile) {
-                            front_before = true;
-                            active_name = Some(name.clone());
-                            missing_logged = false;
-                            crate::diag::log(&format!("Klick: profile '{name}' loaded"));
-                        }
-                        // Running: edge stays pending, retried
-                        // next tick.
+                // No disk I/O while a run is live or while a
+                // missing profile is backing off: this edge
+                // used to reload the profile from disk twice a
+                // second for as long as it stayed pending or
+                // missing. The applying tick loads fresh, so
+                // edits (or a delete) made while a long run
+                // blocked the edge are what apply.
+                let backing_off = missing_retry
+                    .as_ref()
+                    .is_some_and(|(n, at)| *n == name && std::time::Instant::now() < *at);
+                match auto_switch_load(shared.is_running(), backing_off) {
+                    AutoSwitchLoad::SkipRunning | AutoSwitchLoad::SkipMissingBackoff => {
+                        // Edge stays pending, retried next tick.
                     }
-                    None => {
-                        if !missing_logged {
-                            missing_logged = true;
-                            crate::diag::log(&format!(
-                                "Klick: auto-switch found no profile '{name}'"
-                            ));
+                    AutoSwitchLoad::Load => {
+                        match crate::profiles::load_profile(&name) {
+                            Some(profile) => {
+                                missing_retry = None;
+                                // The swap re-checks `is_running`
+                                // under the transition lock: a run
+                                // that started during the load is
+                                // never swapped under. A refused
+                                // swap drops the copy; the next
+                                // applying tick reloads it fresh.
+                                if shared.auto_switch_to_named(profile) {
+                                    front_before = true;
+                                    active_name = Some(name.clone());
+                                    missing_logged = false;
+                                    crate::diag::log(&format!("Klick: profile '{name}' loaded"));
+                                }
+                            }
+                            None => {
+                                missing_retry = Some((
+                                    name.clone(),
+                                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                                ));
+                                if !missing_logged {
+                                    missing_logged = true;
+                                    crate::diag::log(&format!(
+                                        "Klick: auto-switch found no profile '{name}'"
+                                    ));
+                                }
+                                // Missing profile: edge stays
+                                // pending (saving the profile
+                                // applies it, after the backoff).
+                            }
                         }
-                        // Missing profile: edge stays pending
-                        // (saving the profile applies it).
                     }
                 }
             }
@@ -2514,6 +2721,7 @@ fn auto_switch_thread(shared: Arc<SharedState>) {
                     front_before = false;
                     active_name = None;
                     missing_logged = false;
+                    missing_retry = None;
                     crate::diag::log("Klick: previous profile restored");
                 }
                 // Running: restore stays owed, retried.
@@ -2994,6 +3202,65 @@ mod tests {
             mouse,
             PressTarget::Mouse(ClickButton::Left)
         ));
+    }
+
+    #[test]
+    fn watchdog_reinstalls_on_latched_activity_only_when_input_unseen() {
+        // Dead hook: input unseen >2 s, a brief tap latched
+        // between ticks (activity age small even though the
+        // button is already up at the tick), throttle passed.
+        assert!(watchdog_should_reinstall(2_001, 100, 5_001));
+        // Healthy hook: nothing unseen.
+        assert!(!watchdog_should_reinstall(2_000, 100, 5_001));
+        // Other device only: no own-device activity lately.
+        assert!(!watchdog_should_reinstall(9_000, 3_000, 5_001));
+        // Throttle: at most one reinstall per 5 s.
+        assert!(!watchdog_should_reinstall(9_000, 100, 5_000));
+    }
+
+    #[test]
+    fn hook_reinstall_gives_up_to_polling_after_repeated_failures() {
+        assert!(!hook_reinstall_give_up(0));
+        assert!(!hook_reinstall_give_up(1));
+        assert!(!hook_reinstall_give_up(2));
+        assert!(hook_reinstall_give_up(3));
+        assert!(hook_reinstall_give_up(4));
+        // The fallback warning names the device and the
+        // Hold/Toggle limitation of polling.
+        let warning = hook_fallback_warning("mouse");
+        assert!(warning.contains("mouse hook"));
+        assert!(warning.contains("Hold or Toggle"));
+        assert!(warning.contains("polling"));
+    }
+
+    #[test]
+    fn pad_test_needs_the_resolved_cursor_point() {
+        // point_in_pad(None) is always false — the trigger
+        // paths that pass no point must resolve the cursor
+        // first, or Left Hold over the pad never starts.
+        set_pad_rect(egui::Rect::from_min_max(
+            egui::pos2(100.0, 100.0),
+            egui::pos2(200.0, 200.0),
+        ));
+        assert!(!point_in_pad(None));
+        assert!(point_in_pad(Some((150, 150))));
+        assert!(!point_in_pad(Some((250, 150))));
+        clear_pad_rect();
+        assert!(!point_in_pad(Some((150, 150))));
+    }
+
+    #[test]
+    fn auto_switch_never_loads_from_disk_while_pending_or_missing() {
+        use AutoSwitchLoad::*;
+        // Running: no disk read, whatever else is true. The
+        // edge stays pending and the applying tick after the
+        // run loads fresh — never a copy cached before it.
+        assert_eq!(auto_switch_load(true, false), SkipRunning);
+        assert_eq!(auto_switch_load(true, true), SkipRunning);
+        // Missing and backing off: wait, do not re-read.
+        assert_eq!(auto_switch_load(false, true), SkipMissingBackoff);
+        // Otherwise the one real, fresh load.
+        assert_eq!(auto_switch_load(false, false), Load);
     }
 
     #[test]
