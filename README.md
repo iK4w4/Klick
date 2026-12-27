@@ -10,17 +10,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iK4w4/Klick/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Klick" alt="Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
-  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~6.3_MB-brightgreen" alt="Download size">
-  <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
+  <a href="https://github.com/iK4w4/Klick/releases"><img align="absmiddle" src="https://flat.badgen.net/github/tag/iK4w4/Klick?label=release&amp;color=8b5cf6&amp;cache=3600" alt="Release"></a>
+  <img align="absmiddle" src="https://flat.badgen.net/badge/platform/Windows%2010%20%2F%2011/333" alt="Platform">
+  <img align="absmiddle" src="https://flat.badgen.net/badge/built%20with/Rust/007ec6" alt="Built with">
+  <img align="absmiddle" src="https://flat.badgen.net/badge/download%20size/%7E6.3%20MB/brightgreen" alt="Download size">
+  <img align="absmiddle" src="https://flat.badgen.net/badge/license/CC%20BY-NC%204.0/333" alt="License">
 </p>
 
 <p align="center">
-  <a href="https://www.youtube.com/@iK4w4"><img src="https://img.shields.io/badge/YouTube-@iK4w4-FF0000?logo=youtube&logoColor=white" alt="YouTube"></a>
-  <a href="https://t.me/iK4w4"><img src="https://img.shields.io/badge/Telegram-@iK4w4-26A5E4?logo=telegram&logoColor=white" alt="Telegram"></a>
-  <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
+  <a href="https://www.youtube.com/@iK4w4"><img align="absmiddle" src="https://flat.badgen.net/badge/YouTube/%40iK4w4/FF0000?icon=youtube" alt="YouTube"></a>
+  <a href="https://t.me/iK4w4"><img align="absmiddle" src="https://flat.badgen.net/badge/Telegram/%40iK4w4/26A5E4?icon=telegram" alt="Telegram"></a>
+  <a href="https://t.me/AskKawaBot"><img align="absmiddle" src="https://flat.badgen.net/badge/Telegram%20Bot/%40AskKawaBot/26A5E4?icon=telegram" alt="Telegram Bot"></a>
 </p>
 
 ## Screenshots
@@ -96,7 +96,7 @@ Telegram [@AskKawaBot](https://t.me/AskKawaBot)
 CC BY-NC 4.0 — use it and change it with credit to iK4w4, no commercial use. Full text in the LICENSE file.
 
 <p align="center">
-  <a href="https://github.com/iK4w4"><img src="https://img.shields.io/badge/Made_by-iK4w4-333" alt="Made by iK4w4"></a>
-  <a href="https://t.me/iK4w4"><img src="https://img.shields.io/badge/Telegram-@iK4w4-333?logo=telegram&logoColor=white" alt="Telegram"></a>
-  <a href="https://github.com/iK4w4/Klick"><img src="https://img.shields.io/badge/GitHub-iK4w4-333?logo=github&logoColor=white" alt="GitHub"></a>
+  <a href="https://github.com/iK4w4"><img align="absmiddle" src="https://flat.badgen.net/badge/Made%20by/iK4w4/333" alt="Made by iK4w4"></a>
+  <a href="https://t.me/iK4w4"><img align="absmiddle" src="https://flat.badgen.net/badge/Telegram/%40iK4w4/333?icon=telegram" alt="Telegram"></a>
+  <a href="https://github.com/iK4w4/Klick"><img align="absmiddle" src="https://flat.badgen.net/badge/GitHub/iK4w4/333?icon=github" alt="GitHub"></a>
 </p>
