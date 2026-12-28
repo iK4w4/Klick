@@ -409,8 +409,23 @@ fn composition_key(name: &str) -> String {
             _ => return None,
         })
     }
-    let mut out: Vec<char> = Vec::with_capacity(name.chars().count());
-    for c in name.chars() {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        // A joiner between ASCII letters/digits joins
+        // nothing (Latin is a non-joining script) and renders
+        // as nothing, so "a\u{200d}b" and "ab" are the same
+        // identical-looking twin as composed/decomposed —
+        // a paste can carry the joiner in. Between letters
+        // of a joining script (Persian نیم‌فاصله) it changes
+        // the rendering and stays part of the key.
+        if matches!(c, '\u{200c}' | '\u{200d}')
+            && i > 0
+            && chars[i - 1].is_ascii_alphanumeric()
+            && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+        {
+            continue;
+        }
         match out.last().and_then(|base| compose(*base, c)) {
             Some(composed) => *out.last_mut().expect("base exists") = composed,
             None => out.push(c),
@@ -735,6 +750,22 @@ mod tests {
         );
         assert_eq!(composition_key("cafe\u{301}"), "café");
         assert_eq!(composition_key("Z\u{30c}ena"), "Žena");
+        // A joiner pasted between ASCII letters renders as
+        // nothing (Latin does not join), so the twin is
+        // detected like the composed/decomposed one. Between
+        // Persian letters the ZWNJ changes the rendering, so
+        // those names stay distinct and both may be saved.
+        let existing = vec!["ab".to_string()];
+        assert_eq!(
+            identical_looking(&existing, "a\u{200d}b").as_deref(),
+            Some("ab")
+        );
+        assert_eq!(
+            identical_looking(&existing, "a\u{200c}b").as_deref(),
+            Some("ab")
+        );
+        let existing = vec!["نیمفاصله".to_string()];
+        assert_eq!(identical_looking(&existing, "نیم\u{200c}فاصله"), None);
     }
 
     #[test]
@@ -743,5 +774,132 @@ mod tests {
         let _ = profile_path("definitely-not-there");
         // list_profiles must not panic even with no dir.
         let _ = list_profiles();
+    }
+
+    // --- Soak / property tests (deterministic xorshift) ---
+
+    struct Soak(u64);
+
+    impl Soak {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn sanitize_name_soak() {
+        let pieces = [
+            "Game",
+            " ",
+            ".",
+            "..",
+            "-",
+            "_",
+            "/",
+            "\\",
+            ":",
+            "*",
+            "?",
+            "\"",
+            "<",
+            ">",
+            "|",
+            "\u{0}",
+            "\u{1f}",
+            "\u{7f}",
+            "\t",
+            "\n",
+            "é",
+            "cafe\u{301}",
+            "\u{301}",
+            "بازی",
+            "نیم\u{200c}فاصله",
+            "\u{200c}",
+            "\u{200d}",
+            "\u{3164}",
+            "\u{115f}",
+            "\u{fe0f}",
+            "🚀",
+            "CON",
+            "com1",
+            "a.toml",
+            "𝔘𝔫𝔦",
+            "１２３",
+            "\u{a0}",
+            "\u{202e}",
+            "\u{200b}",
+            "\u{feff}",
+            "x",
+        ];
+        let mut rng = Soak(0xC0FF_EE00_1234_5678);
+        for _ in 0..20_000 {
+            let n = rng.below(30);
+            let raw: String = (0..n).map(|_| pieces[rng.below(pieces.len())]).collect();
+            let safe = sanitize_name(&raw);
+            // Bounded, never empty, no hostile/control chars,
+            // no leading/trailing dot, space or joiner.
+            assert!(!safe.is_empty(), "{raw:?}");
+            assert!(safe.chars().count() <= 64, "{raw:?} -> {safe:?}");
+            assert!(
+                safe.chars().all(|c| !c.is_control()
+                    && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')),
+                "{raw:?} -> {safe:?}"
+            );
+            assert!(
+                !safe.starts_with(['.', ' ', '\u{200c}', '\u{200d}'])
+                    && !safe.ends_with(['.', ' ', '\u{200c}', '\u{200d}']),
+                "{raw:?} -> {safe:?}"
+            );
+            // Idempotent: the name saved is the name listed
+            // and the name loaded, byte for byte. A sanitizer
+            // that rewrites its own output would list a
+            // profile that loads (or deletes) another file.
+            assert_eq!(sanitize_name(&safe), safe, "{raw:?} -> {safe:?}");
+            // Round-trips through the directory listing:
+            // listed exactly when it is not a reserved name.
+            let listed = profile_name_from_file(&format!("{safe}.toml"));
+            if is_reserved_name(&safe) {
+                assert_eq!(listed, None, "{safe:?}");
+                assert!(validate_name(&raw).is_err(), "{raw:?} -> {safe:?}");
+                assert!(profile_path(&raw).is_none(), "{raw:?} -> {safe:?}");
+            } else {
+                assert_eq!(listed.as_deref(), Some(safe.as_str()), "{safe:?}");
+                assert_eq!(validate_name(&raw).unwrap(), safe);
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_name_variants_soak() {
+        // Every reserved stem, in any case, with any
+        // extension or trailing dot/space the sanitizer
+        // trims, is rejected; near misses are fine.
+        for stem in RESERVED_NAMES {
+            for variant in [
+                stem.to_string(),
+                stem.to_lowercase(),
+                format!("{stem}.toml"),
+                format!("{stem}."),
+                format!(" {stem} "),
+                format!("{stem}.save.1"),
+            ] {
+                assert!(validate_name(&variant).is_err(), "{variant:?}");
+                assert!(profile_path(&variant).is_none(), "{variant:?}");
+            }
+        }
+        for ok in [
+            "CON1", "COM10", "LPT", "CONSOLE", "AUX1", "NULLED", "PRN2", "COM", "LPTx", "my CON",
+            "CON game",
+        ] {
+            assert!(validate_name(ok).is_ok(), "{ok:?}");
+        }
     }
 }

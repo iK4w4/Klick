@@ -181,7 +181,7 @@ fn paint_optical(
 }
 
 /// Bold font shrunk just enough for `label` to fit `max_w`.
-fn fit_bold(ui: &Ui, label: &str, size: f32, max_w: f32) -> FontId {
+pub fn fit_bold(ui: &Ui, label: &str, size: f32, max_w: f32) -> FontId {
     let family = egui::FontFamily::Name("bold".into());
     let w = ui
         .painter()
@@ -374,8 +374,10 @@ pub fn hint(ui: &mut Ui, dark: bool, text: &str) {
     );
 }
 
-/// Switch: 40×22 track, 16 knob, 3 inset.
-pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool) -> Response {
+/// Switch: 40×22 track, 16 knob, 3 inset. `label` is the
+/// accessible name: the visible row label sits beside it, so
+/// without this every bare switch announced as just "Switch".
+pub fn switch(ui: &mut Ui, dark: bool, label: &str, on: &mut bool) -> Response {
     // Hit area taller than the 40x22 track it paints.
     let size = Vec2::new(40.0, 34.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
@@ -389,7 +391,7 @@ pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool) -> Response {
         focus_ring(ui, dark, rect, 17.0, resp.id);
     }
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "Switch")
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, label)
     });
     if resp.hovered() && ui.is_enabled() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -924,14 +926,25 @@ fn chip_inner(
     if resp.has_focus() {
         focus_ring(ui, dark, rect, 11.0, resp.id);
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled() && interactive,
-            selected,
-            label,
-        )
-    });
+    if interactive {
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+        });
+    } else {
+        // A state marker, not a control: announcing it as a
+        // disabled button promised an action that does not exist.
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Label,
+                true,
+                if selected {
+                    format!("{label} (current)")
+                } else {
+                    label.to_string()
+                },
+            )
+        });
+    }
     if interactive && resp.hovered() && ui.is_enabled() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1071,7 +1084,12 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if !enabled {
-        resp = resp.on_disabled_hover_text(match label {
+        // on_hover_text, not on_disabled_hover_text: the ui
+        // itself is enabled (only this button is inert, via
+        // Sense::hover), so egui's disabled-tooltip gate
+        // (!response.enabled) never opened and this text
+        // could never show.
+        resp = resp.on_hover_text(match label {
             "HOLD LEFT CLICK" => "Hold Left click anywhere to start",
             "RELEASE TO STOP" => "Release the trigger to stop",
             _ => "Use the hotkey",
@@ -1095,7 +1113,26 @@ pub fn big_button(ui: &mut Ui, dark: bool, running: bool, enabled: bool, label: 
 pub fn stat_row(ui: &mut Ui, dark: bool, stats: [(String, &str, String); 3]) {
     let width = ui.available_width();
     let col_w = width / 3.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+    // The numbers are painted, not widgets: give assistive
+    // tech the same three values as one status line.
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Status,
+            true,
+            stats
+                .iter()
+                .map(|(value, label, unit)| {
+                    if unit.is_empty() {
+                        format!("{value} {label}")
+                    } else {
+                        format!("{value} {unit} {label}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    });
     let painter = ui.painter();
     for i in 1..3 {
         let x = rect.left() + col_w * i as f32;
@@ -1268,7 +1305,14 @@ pub fn sparkline(ui: &mut Ui, dark: bool, values: &[f32], target_cps: f32) {
 
 pub fn progress_bar(ui: &mut Ui, dark: bool, frac: f32) {
     let h = 6.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ProgressIndicator,
+            true,
+            format!("{}%", (frac.clamp(0.0, 1.0) * 100.0).round() as i32),
+        )
+    });
     let painter = ui.painter();
     rounded(
         ui,

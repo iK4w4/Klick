@@ -791,8 +791,13 @@ impl Profile {
                         ..=0xA5
                 )
         };
+        // F12 as the TARGET resets too: capture refuses it
+        // (the engine injecting F12 while Ctrl+Shift is held
+        // self-triggers the emergency stop), so only a
+        // hand-edited file can carry it. F12 as the trigger
+        // stays: the plain key and the chord are distinct.
         if let PressTarget::Key { key } = self.click.target {
-            if bad_key(key) {
+            if bad_key(key) || key == 0x7B {
                 self.click.target = d.target;
             }
         }
@@ -1103,13 +1108,22 @@ fn sanitize_window(app: &mut AppSettings) {
     // build wrote could never be read back. Controls and
     // invisible format chars go too — no real version
     // carries them, and the comparison is exact.
+    // Filter before trimming, and trim again after the cut:
+    // trimming first left " x" behind when an invisible char
+    // sat before the space ("<ZWSP> x"), so the value this
+    // build saved read back different next launch. The
+    // sanitize must be a fixed point: save -> load -> save
+    // changes nothing.
     app.update_dismissed = app
         .update_dismissed
-        .trim()
         .chars()
         .filter(|c| !c.is_control() && !is_invisible_format(*c))
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
     truncate_chars(&mut app.update_dismissed, 128);
+    let trimmed_len = app.update_dismissed.trim_end().len();
+    app.update_dismissed.truncate(trimmed_len);
     // TOML integers are i64: a quoted/float hand edit past
     // i64::MAX loads as u64, then every save fails to
     // serialize. Clamp on load and save (both pass here).
@@ -1463,6 +1477,14 @@ pub fn save_config(cfg: &ConfigFile) -> std::io::Result<()> {
 /// leaving the previous main as the only copy and no backup
 /// behind it.
 fn save_text_to(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    // The settings folder can vanish mid-run (the
+    // LOCALAPPDATA fallback folder deleted while Klick sits
+    // in the tray): without recreating it, every save fails
+    // forever and the settings are lost at exit. Profile
+    // saving already recreates its folder the same way.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = save_tmp_path(path, "toml.tmp");
     write_synced(&tmp, bytes)?;
     let bak = path.with_extension("toml.bak");
@@ -2064,6 +2086,28 @@ count = -5
     }
 
     #[test]
+    fn clamp_resets_f12_target_but_not_trigger() {
+        // Capture refuses F12 as the press target (injecting
+        // it while Ctrl+Shift is held self-triggers the
+        // emergency stop), but a hand-edited file carried it
+        // straight past the clamp in both spellings. The
+        // target resets to the default; F12 as the trigger
+        // stays, the plain key is not the chord.
+        for text in [
+            "version = 1\n[click]\nbutton = \"F12\"\ntrigger = \"F12\"\n",
+            "version = 1\n[click]\nbutton = { key = 123 }\ntrigger = { key = 123 }\n",
+        ] {
+            let cfg = parse_config(text).expect("F12 config parses");
+            assert_eq!(cfg.setup.click.target, PressTarget::default(), "{text}");
+            assert_eq!(
+                cfg.setup.click.trigger,
+                PressTarget::Key { key: 0x7B },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn clamp_snaps_whole_number_fields() {
         // A typed 0.4 must not display as "0" (off) while on.
         let mut p = Profile::default();
@@ -2523,6 +2567,12 @@ count = -5
         save_text_to(&path, good_new.as_bytes()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), good_new);
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), good_old);
+        // The settings folder deleted mid-run is recreated,
+        // not a permanent save failure (the LOCALAPPDATA
+        // fallback folder while Klick sits in the tray).
+        std::fs::remove_dir_all(&base).unwrap();
+        save_text_to(&path, good_new.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good_new);
         // No temp leftovers either way.
         let leftovers: Vec<_> = std::fs::read_dir(&base)
             .unwrap()
@@ -2532,5 +2582,394 @@ count = -5
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- Soak / property tests (deterministic xorshift) ---
+
+    struct Soak(u64);
+
+    impl Soak {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+        fn f64(&mut self) -> f64 {
+            *self.pick(&[
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                0.4,
+                0.5,
+                8.0,
+                100.0,
+                999.9,
+                60_000.0,
+                3_600_000.0,
+                1e308,
+                -1e308,
+                1e-308,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::MAX,
+                f64::MIN_POSITIVE,
+            ]) + if self.below(2) == 0 {
+                (self.next() % 200_000) as f64 / 7.0 - 10_000.0
+            } else {
+                0.0
+            }
+        }
+        fn target(&mut self) -> PressTarget {
+            match self.below(7) {
+                0 => PressTarget::Mouse(ClickButton::Left),
+                1 => PressTarget::Mouse(ClickButton::Right),
+                2 => PressTarget::Mouse(ClickButton::X2),
+                _ => PressTarget::Key {
+                    key: self.next() as u32,
+                },
+            }
+        }
+        fn profile(&mut self) -> Profile {
+            let points = (0..self.below(200))
+                .map(|_| Point {
+                    x: self.next() as i32,
+                    y: self.next() as i32,
+                })
+                .collect();
+            Profile {
+                click: ClickSettings {
+                    target: self.target(),
+                    trigger: self.target(),
+                    click_type: *self.pick(&[ClickType::Single, ClickType::Double]),
+                    mode: *self.pick(&[ClickMode::Toggle, ClickMode::Hold]),
+                    interval_ms: self.f64(),
+                    double_gap_ms: self.f64(),
+                    hold_ms: self.f64(),
+                    hold_jitter_ms: self.f64(),
+                },
+                random: RandomSettings {
+                    distribution: *self.pick(&[
+                        JitterDist::Off,
+                        JitterDist::Uniform,
+                        JitterDist::Gaussian,
+                        JitterDist::LogNormal,
+                    ]),
+                    jitter_percent: self.f64(),
+                    pause_every_secs: self.f64(),
+                    pause_for_ms: self.f64(),
+                    ramp_secs: self.f64(),
+                    ramp_start_pct: self.f64(),
+                    burst_clicks: self.next() as u32,
+                    burst_pause_ms: self.f64(),
+                },
+                repeat: RepeatSettings {
+                    limit_clicks: self.below(2) == 0,
+                    count: self.next(),
+                    limit_time: self.below(2) == 0,
+                    duration_secs: self.f64(),
+                },
+                position: PositionSettings {
+                    mode: *self.pick(&[
+                        PositionMode::Cursor,
+                        PositionMode::Fixed,
+                        PositionMode::Area,
+                        PositionMode::Points,
+                    ]),
+                    points,
+                    fixed: (self.below(2) == 0).then(|| Point {
+                        x: self.next() as i32,
+                        y: self.next() as i32,
+                    }),
+                    order: *self.pick(&[
+                        PointOrder::Cycle,
+                        PointOrder::PingPong,
+                        PointOrder::Random,
+                    ]),
+                    jitter_px: self.f64(),
+                    area_x: self.next() as i32,
+                    area_y: self.next() as i32,
+                    area_w: self.next() as i32,
+                    area_h: self.next() as i32,
+                    return_cursor: self.below(2) == 0,
+                    stop_on_move: self.below(2) == 0,
+                },
+            }
+        }
+    }
+
+    fn assert_clamped(p: &Profile) {
+        let in_range = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
+        assert!(in_range(p.click.interval_ms, 1.0, 3_600_000.0), "{p:?}");
+        assert!(in_range(p.click.double_gap_ms, 5.0, 1000.0), "{p:?}");
+        assert!(in_range(p.click.hold_ms, 1.0, 500.0), "{p:?}");
+        assert!(in_range(p.click.hold_jitter_ms, 0.0, 100.0), "{p:?}");
+        assert!(in_range(p.random.jitter_percent, 0.0, 100.0), "{p:?}");
+        assert!(
+            in_range(p.random.pause_every_secs, 0.0, PAUSE_EVERY_MAX),
+            "{p:?}"
+        );
+        assert!(in_range(p.random.pause_for_ms, 0.0, 60_000.0), "{p:?}");
+        assert!(in_range(p.random.ramp_secs, 0.0, 600.0), "{p:?}");
+        assert!(in_range(p.random.ramp_start_pct, 1.0, 100.0), "{p:?}");
+        assert!(p.random.burst_clicks <= 100_000, "{p:?}");
+        assert!(in_range(p.random.burst_pause_ms, 0.0, 60_000.0), "{p:?}");
+        assert!((1..=10_000_000).contains(&p.repeat.count), "{p:?}");
+        assert!(in_range(p.repeat.duration_secs, 1.0, 86_400.0), "{p:?}");
+        assert!(in_range(p.position.jitter_px, 0.0, 500.0), "{p:?}");
+        // Whole-number fields display whole numbers.
+        for v in [
+            p.random.pause_every_secs,
+            p.random.pause_for_ms,
+            p.random.burst_pause_ms,
+            p.random.ramp_start_pct,
+            p.click.double_gap_ms,
+            p.position.jitter_px,
+        ] {
+            assert_eq!(v.fract(), 0.0, "{p:?}");
+        }
+        assert!((1..=20_000).contains(&p.position.area_w), "{p:?}");
+        assert!((1..=20_000).contains(&p.position.area_h), "{p:?}");
+        assert!((-20_000..=20_000).contains(&p.position.area_x), "{p:?}");
+        assert!((-20_000..=20_000).contains(&p.position.area_y), "{p:?}");
+        assert!(p.position.points.len() <= 64, "{p:?}");
+        for pt in p.position.points.iter().chain(p.position.fixed.iter()) {
+            assert!((-20_000..=20_000).contains(&pt.x), "{p:?}");
+            assert!((-20_000..=20_000).contains(&pt.y), "{p:?}");
+        }
+        for target in [p.click.target, p.click.trigger] {
+            if let PressTarget::Key { key } = target {
+                assert!(
+                    (1..=0xFF).contains(&key)
+                        && !matches!(
+                            key,
+                            0x01 | 0x02
+                                | 0x04
+                                | 0x05
+                                | 0x06
+                                | 0x10
+                                | 0x11
+                                | 0x12
+                                | 0x5B
+                                | 0x5C
+                                | 0xA0..=0xA5
+                        ),
+                    "{p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn profile_clamp_soak() {
+        let mut rng = Soak(0xC1A0_C1A0_C1A0_C1A0);
+        for _ in 0..20_000 {
+            let mut p = rng.profile();
+            p.clamp();
+            assert_clamped(&p);
+            // Clamp is a fixed point: clamping again (the
+            // save path clamps what the load path clamped)
+            // changes nothing.
+            let mut again = p.clone();
+            again.clamp();
+            assert_eq!(again, p);
+        }
+    }
+
+    #[test]
+    fn config_round_trip_soak() {
+        let long = "x".repeat(200);
+        let pieces = [
+            "Game",
+            " ",
+            "\u{200b}",
+            "\u{202e}",
+            "\"",
+            "\\",
+            "\n",
+            "\t",
+            "بازی",
+            "🚀",
+            "0.5.0",
+            ".",
+            long.as_str(),
+        ];
+        let mut rng = Soak(0xB0B0_B0B0_B0B0_B0B0);
+        for _ in 0..2_000 {
+            let name = |rng: &mut Soak| -> String {
+                (0..rng.below(6))
+                    .map(|_| *rng.pick(&pieces))
+                    .collect::<String>()
+            };
+            let cfg = ConfigFile {
+                version: rng.next() as u32,
+                setup: rng.profile(),
+                app: AppSettings {
+                    minimize_to_tray_on_close: rng.below(2) == 0,
+                    session_clicks: *rng.pick(&[0, 1, i64::MAX as u64, u64::MAX]),
+                    session_seconds: *rng.pick(&[0, 61, i64::MAX as u64, u64::MAX]),
+                    session_fraction_ms: rng.next() as u32,
+                    auto_switch_window: name(&mut rng),
+                    auto_switch_enabled: rng.below(2) == 0,
+                    auto_restore_profile: (rng.below(2) == 0).then(|| rng.profile()),
+                    minimize_button_to_tray: rng.below(2) == 0,
+                    start_minimized: rng.below(2) == 0,
+                    play_sounds: rng.below(2) == 0,
+                    safety_corner_stop: rng.below(2) == 0,
+                    always_on_top: rng.below(2) == 0,
+                    dark_theme: rng.below(2) == 0,
+                    speed_as_interval: rng.below(2) == 0,
+                    check_for_updates: rng.below(2) == 0,
+                    update_dismissed: name(&mut rng),
+                    window_w: rng.f64() as f32,
+                    window_h: rng.f64() as f32,
+                },
+            };
+            // Whatever a caller hands the save path, the file
+            // it writes reads back as exactly the prepared
+            // config — save -> load -> save is a fixed point.
+            let prepared = prepare_for_save(&cfg);
+            let text = toml::to_string_pretty(&prepared).unwrap();
+            assert!(text.len() as u64 <= MAX_CONFIG_BYTES);
+            let back = parse_config(&text).expect("own save must parse");
+            assert_eq!(back, prepared);
+            assert_clamped(&back.setup);
+        }
+    }
+
+    #[test]
+    fn config_mutation_soak() {
+        // Random single/multi-char mutations and truncations
+        // of a real config: parse never panics, and anything
+        // that parses clamps into range and round-trips.
+        let mut base_cfg = ConfigFile::default();
+        base_cfg.setup.position.points = vec![Point { x: 10, y: 20 }, Point { x: -5, y: 7 }];
+        base_cfg.setup.position.fixed = Some(Point { x: 1, y: 2 });
+        base_cfg.app.auto_switch_window = "Game".into();
+        let base = toml::to_string_pretty(&base_cfg).unwrap();
+        let pool: Vec<char> = "abz019.=[]\"'_-+ \n\t#é{}truefalsinfNa".chars().collect();
+        let mut rng = Soak(0x1117_A710_1117_A710);
+        for _ in 0..4_000 {
+            let mut chars: Vec<char> = base.chars().collect();
+            for _ in 0..1 + rng.below(4) {
+                match rng.below(3) {
+                    0 => {
+                        let i = rng.below(chars.len());
+                        chars[i] = *rng.pick(&pool);
+                    }
+                    1 => {
+                        let i = rng.below(chars.len() + 1);
+                        chars.insert(i, *rng.pick(&pool));
+                    }
+                    _ => {
+                        chars.remove(rng.below(chars.len()));
+                    }
+                }
+            }
+            let text: String = chars.into_iter().collect();
+            if let Ok(mut cfg) = toml::from_str::<ConfigFile>(&text) {
+                if cfg.version == CONFIG_VERSION {
+                    cfg.setup.clamp();
+                    sanitize_window(&mut cfg.app);
+                    assert_clamped(&cfg.setup);
+                    let prepared = prepare_for_save(&cfg);
+                    let written = toml::to_string_pretty(&prepared).unwrap();
+                    assert_eq!(parse_config(&written).unwrap(), prepared);
+                }
+            }
+        }
+        // Every truncation of the real file (power cut
+        // mid-write): None, or a clamped in-range config.
+        for cut in (0..base.len()).step_by(13) {
+            if let Some(cfg) = parse_config(&base[..cut]) {
+                assert_eq!(cfg.version, CONFIG_VERSION);
+                assert_clamped(&cfg.setup);
+            }
+        }
+    }
+
+    #[test]
+    fn cps_bank_and_name_sanitize_soak() {
+        let mut rng = Soak(0x9999_8888_7777_6666);
+        for _ in 0..10_000 {
+            // set_cps: non-finite keeps the rate, finite
+            // lands in range and reads back as the clamped
+            // rate.
+            let mut p = Profile::default();
+            p.set_cps(10.0);
+            let cps = rng.f64();
+            p.set_cps(cps);
+            assert!((1.0..=3_600_000.0).contains(&p.click.interval_ms));
+            if cps.is_finite() {
+                let want = cps.clamp(1000.0 / 3_600_000.0, 1000.0);
+                assert!(
+                    (p.cps() - want).abs() <= want * 1e-9,
+                    "cps={cps} got {} want {want}",
+                    p.cps()
+                );
+            } else {
+                assert_eq!(p.cps(), 10.0);
+            }
+
+            // sanitize_auto_switch_name: fixed point, bounded,
+            // no control/invisible chars, whitespace is plain
+            // spaces only.
+            let pieces = [
+                "a", " ", "\t", "\n", "\u{a0}", "\u{200b}", "\u{202e}", "é", "🚀",
+            ];
+            let mut name: String = (0..rng.below(200)).map(|_| *rng.pick(&pieces)).collect();
+            sanitize_auto_switch_name(&mut name);
+            assert!(name.chars().count() <= 128, "{name:?}");
+            assert!(
+                name.chars().all(|c| !c.is_control()
+                    && !is_invisible_format(c)
+                    && (!c.is_whitespace() || c == ' ')),
+                "{name:?}"
+            );
+            let mut again = name.clone();
+            sanitize_auto_switch_name(&mut again);
+            assert_eq!(again, name);
+
+            // truncate_chars cuts on char boundaries.
+            let mut s: String = (0..rng.below(50)).map(|_| *rng.pick(&pieces)).collect();
+            let max = rng.below(60);
+            truncate_chars(&mut s, max);
+            assert!(s.chars().count() <= max);
+        }
+        // bank_session conserves clicks and milliseconds
+        // exactly (fraction carried, never floored away),
+        // and saturates instead of wrapping at the cap.
+        let mut app = AppSettings::default();
+        let (mut want_clicks, mut want_ms) = (0u64, 0u64);
+        for _ in 0..10_000 {
+            let clicks = rng.below(1_000_000) as u64;
+            let seconds = rng.below(100_000) as f64 / 1000.0;
+            bank_session(&mut app, clicks, seconds);
+            want_clicks += clicks;
+            want_ms += (seconds.floor() * 1000.0) as u64
+                + ((seconds - seconds.floor()) * 1000.0).round() as u64;
+            assert_eq!(app.session_clicks, want_clicks);
+            assert_eq!(
+                app.session_seconds * 1000 + app.session_fraction_ms as u64,
+                want_ms
+            );
+            assert!(app.session_fraction_ms < 1000);
+        }
+        bank_session(&mut app, u64::MAX, 1e308);
+        assert_eq!(app.session_clicks, i64::MAX as u64);
+        assert_eq!(app.session_seconds, i64::MAX as u64);
+        assert!(app.session_fraction_ms < 1000);
+        bank_session(&mut app, 5, f64::NAN);
+        assert_eq!(app.session_clicks, i64::MAX as u64);
     }
 }

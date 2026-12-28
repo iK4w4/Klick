@@ -143,6 +143,24 @@ mod imp {
     }
 
     impl Tray {
+        /// Re-add the icon after a failed push. tray-icon
+        /// swallows a failed initial registration (its build
+        /// still returns Ok, waiting for a TaskbarCreated
+        /// broadcast that may already have happened), and a
+        /// lost icon is never re-added by the NIM_MODIFY
+        /// pushes below: they fail, retry, and fail forever
+        /// while the app believes the tray exists — worst at
+        /// a start-in-tray sign-in, where the missing icon
+        /// strands the hidden window. `set_visible(true)`
+        /// re-runs the registration (NIM_ADD with the stored
+        /// icon/tooltip); when the icon is in fact present
+        /// the duplicate add is refused by the shell and
+        /// changes nothing. The next throttled retry then
+        /// pushes the current state into the re-added icon.
+        fn readd(&self) {
+            let _ = self.icon.set_visible(true);
+        }
+
         pub fn new(ctx: &egui::Context) -> Option<Tray> {
             // The tray handlers wake the egui event loop after
             // forwarding an event (see the module docs): without
@@ -248,6 +266,8 @@ mod imp {
                 if let Some(icon) = tray_icon(running) {
                     if self.icon.set_icon(Some(icon)).is_ok() {
                         self.shown_running.set(Some(running));
+                    } else {
+                        self.readd();
                     }
                 }
             }
@@ -293,7 +313,9 @@ mod imp {
                     };
                     self.last_tip_attempt.set(Some(now));
                     self.tip_attempted_running.set(Some(running));
-                    if self.icon.set_tooltip(Some(status)).is_ok() {
+                    if self.icon.set_tooltip(Some(status)).is_err() {
+                        self.readd();
+                    } else {
                         self.last_tip_push.set(Some(now));
                         // Record as shown ONLY when the push
                         // actually succeeded: marking a failed

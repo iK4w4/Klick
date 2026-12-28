@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Align, Id, Layout, RichText, Ui};
 
-use super::{mini_button, quiet_button, theme, widgets};
+use super::{mini_button, mini_button_w, quiet_button, theme, widgets};
 use crate::update::{self, NoteBlock, Release, UpdateProgress, UpdateStatus};
 
 enum DialogAction {
@@ -467,7 +467,20 @@ impl UpdateUi {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let text = format!("Klick {version} is available");
-                            let text_w = (ui.available_width() - 230.0).max(80.0);
+                            // Text takes exactly what the two
+                            // buttons leave: a fixed reserve with
+                            // an 80pt floor pushed Later past
+                            // the banner edge at clamped widths.
+                            let btn_w = |ui: &Ui, label: &str| {
+                                widgets::ink_width(
+                                    ui.painter(),
+                                    label,
+                                    egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
+                                ) + 28.0
+                            };
+                            let view_w = btn_w(ui, "View changes");
+                            let later_w = btn_w(ui, "Later");
+                            let text_w = (ui.available_width() - view_w - 8.0 - later_w).max(40.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(text_w, 34.0),
                                 Layout::left_to_right(Align::Center),
@@ -482,20 +495,12 @@ impl UpdateUi {
                                     );
                                 },
                             );
-                            // Left-to-right with a computed
-                            // spacer, so Tab reaches View
+                            // Left-to-right, so Tab reaches View
                             // changes before Later, as painted
                             // (right-to-left registered Later
-                            // first).
-                            let btn_w = |ui: &Ui, label: &str| {
-                                widgets::ink_width(
-                                    ui.painter(),
-                                    label,
-                                    egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
-                                ) + 28.0
-                            };
-                            let view_w = btn_w(ui, "View changes");
-                            let later_w = btn_w(ui, "Later");
+                            // first). The text allocation above
+                            // already leaves exactly the buttons'
+                            // room, so no spacer is needed.
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space((ui.available_width() - view_w - 8.0 - later_w).max(0.0));
                             if quiet_button(ui, dark, "View changes", true, None, None, true)
@@ -630,9 +635,15 @@ fn dialog_body(
                 ),
             );
             ui.add_space(10.0);
+            // Notes shrink with a work-area-clamped window:
+            // a fixed 300 pushed the Install/Later row below
+            // the fold under ~470pt of height. The reserve
+            // covers title, hint, status line, buttons and
+            // the frame margins.
+            let notes_h = (ui.ctx().content_rect().height() - 280.0).clamp(70.0, 300.0);
             egui::ScrollArea::vertical()
                 .id_salt("kc_update_notes")
-                .max_height(300.0)
+                .max_height(notes_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -726,16 +737,28 @@ fn dialog_body(
                             egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
                         ) + 28.0
                     };
-                    let later_w = btn_w(ui, "Later");
-                    let install_w = btn_w(ui, "Install update");
+                    // At a clamped width the three natural
+                    // widths overflow the dialog and Install
+                    // painted past its edge; scale all three
+                    // down together (labels shrink to fit).
+                    let avail = ui.available_width();
+                    let natural = [
+                        btn_w(ui, "View release"),
+                        btn_w(ui, "Later"),
+                        btn_w(ui, "Install update"),
+                    ];
+                    let scale = ((avail - 16.0) / natural.iter().sum::<f32>()).min(1.0);
+                    let view_w = natural[0] * scale;
+                    let later_w = natural[1] * scale;
+                    let install_w = natural[2] * scale;
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    if mini_button(ui, dark, "View release", true).clicked() {
+                    if mini_button_w(ui, dark, "View release", view_w).clicked() {
                         ui.ctx()
                             .open_url(egui::OpenUrl::new_tab(release.html_url.clone()));
                         action = Some(DialogAction::ViewRelease);
                     }
                     ui.add_space((ui.available_width() - later_w - 8.0 - install_w).max(0.0));
-                    let later = mini_button(ui, dark, "Later", true);
+                    let later = mini_button_w(ui, dark, "Later", later_w);
                     if *focus_pending {
                         // Safe default: Later, not Install.
                         later.request_focus();
@@ -745,8 +768,16 @@ fn dialog_body(
                         action = Some(DialogAction::Later(release.version.clone()));
                     }
                     ui.add_space(8.0);
-                    if quiet_button(ui, dark, "Install update", can_install, None, None, true)
-                        .clicked()
+                    if quiet_button(
+                        ui,
+                        dark,
+                        "Install update",
+                        can_install,
+                        Some(install_w),
+                        None,
+                        true,
+                    )
+                    .clicked()
                     {
                         action = Some(DialogAction::Install);
                     }

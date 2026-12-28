@@ -73,6 +73,21 @@ pub fn log(msg: &str) {
 }
 
 fn append_log(path: &std::path::Path, msg: &str) {
+    // Never append (or truncate, in the rotation fallback
+    // below) through a symlink planted at the predictable
+    // log path: that writes log lines into — or empties —
+    // whatever file the link points at. Same discipline as
+    // the config temp/probe (`create_fresh`): unlink the
+    // link itself, never its target, and log to a real file
+    // here instead. If the link cannot be removed, skip
+    // logging rather than write through it.
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::remove_file(path).is_err()
+    {
+        return;
+    }
     // Rotate once past ~64 KB so the file can never grow wild.
     if std::fs::metadata(path)
         .map(|m| m.len() > 65_536)
@@ -138,6 +153,36 @@ mod tests {
         // entry across untimestamped lines exactly like a raw
         // newline would. They collapse the same way.
         assert_eq!(one_line("a\u{2028}b\u{2029}c"), "a | b | c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_never_writes_through_a_symlink() {
+        // The log path is predictable (klick.log beside the
+        // config): a symlink planted there made every append
+        // write into the link target, and the rotation
+        // fallback truncated it. The link itself is removed
+        // and a real log file takes its place.
+        let base = std::env::temp_dir().join(format!(
+            "klick-log-symlink-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        // Past the rotation cap, so the truncate fallback is
+        // exercised too, not just the append.
+        std::fs::write(&victim, vec![b'x'; 70_000]).unwrap();
+        let log = base.join("klick.log");
+        std::os::unix::fs::symlink(&victim, &log).unwrap();
+        append_log(&log, "hello");
+        assert_eq!(std::fs::read(&victim).unwrap(), vec![b'x'; 70_000]);
+        assert!(!log.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&log).unwrap().contains("hello"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

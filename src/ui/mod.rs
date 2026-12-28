@@ -299,9 +299,19 @@ fn apply_route_action<T>(points: &mut Vec<T>, remove: Option<usize>, move_up: Op
 /// when the frame actually edited and nothing else (an
 /// auto-switch swap landing mid-frame) moved the live
 /// profile under it: writing the stale copy back would
-/// stomp the swap.
-fn profile_writeback_allowed(edited: bool, version_before: u64, version_now: u64) -> bool {
-    edited && version_before == version_now
+/// stomp the swap. The version alone cannot prove that:
+/// a swap writes the live profile and bumps the version
+/// as two steps, so a check between them reads the old
+/// version over the new profile. `live_unchanged` is
+/// read under the profile lock at write time and closes
+/// that gap.
+fn profile_writeback_allowed(
+    edited: bool,
+    version_before: u64,
+    version_now: u64,
+    live_unchanged: bool,
+) -> bool {
+    edited && version_before == version_now && live_unchanged
 }
 
 /// Input check "last press" age text. A tenth of a second
@@ -371,10 +381,10 @@ fn at_fixed_frame_size(size: (f32, f32), fixed: (f32, f32)) -> bool {
 /// continues, with the toast that explains it. F12 as the
 /// press TARGET is refused: the engine would inject F12,
 /// and with Ctrl+Shift held that self-triggers the
-/// emergency stop. (An existing config already carrying
-/// F12 as target is left exactly as it is; only capturing
-/// it anew is refused. F12 as the trigger stays allowed —
-/// the chord is distinct from the plain key.)
+/// emergency stop. (A hand-edited config carrying F12 as
+/// target is reset by the config clamp the same way. F12
+/// as the trigger stays allowed — the chord is distinct
+/// from the plain key.)
 fn capture_rejection(is_trigger: bool, target: PressTarget) -> Option<&'static str> {
     if !is_trigger && target == (PressTarget::Key { key: 0x7B }) {
         Some(
@@ -3042,6 +3052,15 @@ impl App {
                         egui::Stroke::new(2.0, theme::on_accent(dark).gamma_multiply(0.9)),
                     );
                 }
+                // Stock slider info carries no name (no .text,
+                // which would paint a label): name it here.
+                slider_resp.widget_info(|| {
+                    egui::WidgetInfo::slider(
+                        ui.is_enabled(),
+                        slider_cps,
+                        "Speed, clicks per second",
+                    )
+                });
                 if slider_resp.has_focus() && ui.is_enabled() {
                     // The custom thumb overpaints the stock
                     // handle, so stock focus paint never showed:
@@ -3517,6 +3536,7 @@ impl App {
                                                         ui,
                                                         dark,
                                                         "Move up",
+                                                        &format!("Move point {} up", i + 1),
                                                         theme::muted_text(dark),
                                                         62.0,
                                                     );
@@ -3535,6 +3555,7 @@ impl App {
                                                     ui,
                                                     dark,
                                                     "Remove",
+                                                    &format!("Remove point {}", i + 1),
                                                     theme::danger(dark),
                                                     54.0,
                                                 );
@@ -3649,7 +3670,7 @@ impl App {
                     let field_w = (width - 40.0 - 8.0 - label_w - 12.0).clamp(92.0, 196.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        widgets::switch(ui, dark, on);
+                        widgets::switch(ui, dark, label, on);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(label)
@@ -3856,6 +3877,7 @@ impl App {
             app.session_seconds = cfg.app.session_seconds;
             app.session_fraction_ms = cfg.app.session_fraction_ms;
             app.auto_restore_profile = cfg.app.auto_restore_profile.clone();
+            app.update_dismissed = cfg.app.update_dismissed.clone();
             cfg.app = app.clone();
             drop(cfg);
             self.mark_dirty();
@@ -3949,28 +3971,36 @@ impl App {
                                         )
                                         .on_hover_text(name);
                                     });
-                                    if quiet_button(
+                                    if quiet_button_aria(
                                         ui,
                                         dark,
                                         "Load",
+                                        &format!("Load profile {name}"),
                                         !running,
                                         Some(56.0),
-                                        None,
-                                        false,
                                     )
                                     .clicked()
                                     {
                                         action = Some(ProfileAction::LoadNamed(name.clone()));
                                     }
-                                    if quiet_button_styled(
+                                    if quiet_button_styled_h(
                                         ui,
                                         dark,
                                         if delete_armed { "Sure?" } else { "Delete" },
                                         !running,
                                         Some(64.0),
+                                        34.0,
                                         None,
                                         false,
                                         delete_armed,
+                                        Some(&format!(
+                                            "{} profile {name}",
+                                            if delete_armed {
+                                                "Confirm delete"
+                                            } else {
+                                                "Delete"
+                                            }
+                                        )),
                                     )
                                     .clicked()
                                     {
@@ -4074,13 +4104,21 @@ impl App {
                 &mut app.auto_switch_enabled,
             );
             row_h(ui, dark, "Window name", 34.0, |ui| {
+                // Shrink with a clamped panel instead of
+                // painting past its right edge.
+                let field_w = ui.available_width().clamp(120.0, 220.0);
                 let field = ui.add_sized(
-                    [220.0, 34.0],
+                    [field_w, 34.0],
                     egui::TextEdit::singleline(&mut app.auto_switch_window)
                         .align(egui::Align2::LEFT_CENTER)
                         .hint_text("e.g. Genshin Impact")
-                        .desired_width(220.0),
+                        .desired_width(field_w),
                 );
+                if field.has_focus() && !field.hovered() {
+                    field.show_tooltip_text(
+                        "Matched case-insensitively against the window title. Save a profile with the same name first.",
+                    );
+                }
                 field.on_hover_text(
                     "Matched case-insensitively against the window title. Save a profile with the same name first.",
                 );
@@ -4173,7 +4211,7 @@ impl App {
             widgets::divider_flex(ui, dark, 16.0);
             row_fill(ui, dark, "Variation", 96.0, |ui| {
                 egui::ComboBox::from_id_salt("kc_dist")
-                    .width((ui.available_width() - 108.0).max(96.0))
+                    .width((ui.available_width() - 108.0).max(72.0))
                     .selected_text(dist_label(p.random.distribution))
                     .show_ui(ui, |ui| {
                         for d in [
@@ -4811,6 +4849,7 @@ impl App {
                     None,
                     accent,
                     false,
+                    None,
                 )
                 .clicked()
                 {
@@ -4868,6 +4907,7 @@ impl App {
                     None,
                     false,
                     armed,
+                    None,
                 )
                 .clicked()
                 {
@@ -5316,6 +5356,7 @@ fn mini_button_w_h(ui: &mut Ui, dark: bool, text: &str, width: f32, height: f32)
         None,
         false,
         false,
+        None,
     )
 }
 
@@ -5352,6 +5393,30 @@ fn quiet_button(
     quiet_button_styled(ui, dark, text, enabled, width, icon, accent, false)
 }
 
+/// Quiet button whose accessible name says more than its
+/// visible text (repeated row actions: Load/Delete per profile).
+fn quiet_button_aria(
+    ui: &mut Ui,
+    dark: bool,
+    text: &str,
+    aria: &str,
+    enabled: bool,
+    width: Option<f32>,
+) -> Response {
+    quiet_button_styled_h(
+        ui,
+        dark,
+        text,
+        enabled,
+        width,
+        34.0,
+        None,
+        false,
+        false,
+        Some(aria),
+    )
+}
+
 /// Quiet button with an optional danger tint (armed Reset).
 #[allow(clippy::too_many_arguments)]
 fn quiet_button_styled(
@@ -5364,7 +5429,9 @@ fn quiet_button_styled(
     accent: bool,
     danger: bool,
 ) -> Response {
-    quiet_button_styled_h(ui, dark, text, enabled, width, 34.0, icon, accent, danger)
+    quiet_button_styled_h(
+        ui, dark, text, enabled, width, 34.0, icon, accent, danger, None,
+    )
 }
 
 /// `quiet_button_styled` at an exact height (Settings About grid
@@ -5380,8 +5447,20 @@ fn quiet_button_styled_h(
     icon: Option<(&egui::TextureHandle, egui::Color32)>,
     accent: bool,
     danger: bool,
+    aria: Option<&str>,
 ) -> Response {
-    let font = egui::FontId::new(12.5, egui::FontFamily::Name("bold".into()));
+    // Fixed-width buttons shrink the label to fit instead of
+    // painting it past both edges (long hotkey names, the
+    // update-state labels at clamped widths).
+    let font = match width {
+        Some(w) => widgets::fit_bold(
+            ui,
+            text,
+            12.5,
+            (w - if icon.is_some() { 38.0 } else { 16.0 }).max(24.0),
+        ),
+        None => egui::FontId::new(12.5, egui::FontFamily::Name("bold".into())),
+    };
     let text_w = widgets::ink_width(ui.painter(), text, font.clone());
     let icon_w = if icon.is_some() { 14.0 + 8.0 } else { 0.0 };
     let w = width.unwrap_or(text_w + icon_w + 28.0);
@@ -5479,7 +5558,7 @@ fn quiet_button_styled_h(
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, aria.unwrap_or(text)));
     resp
 }
 
@@ -5576,6 +5655,7 @@ fn text_button_exact(
     ui: &mut Ui,
     dark: bool,
     text: &str,
+    aria: &str,
     color: egui::Color32,
     width: f32,
 ) -> Response {
@@ -5619,7 +5699,7 @@ fn text_button_exact(
     if live && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, aria));
     resp
 }
 
@@ -6351,15 +6431,20 @@ impl App {
         // writes the live profile directly and must not be undone),
         // and only while the live profile is still the one this
         // frame started from.
-        if profile_writeback_allowed(
-            profile != profile_before,
-            profile_version_before,
-            self.shared.profile_version(),
-        ) {
+        if profile != profile_before {
             profile.clamp();
-            *lock_write(&self.shared.profile) = profile;
-            self.shared.bump_profile_version();
-            self.mark_dirty();
+            let mut live = lock_write(&self.shared.profile);
+            if profile_writeback_allowed(
+                true,
+                profile_version_before,
+                self.shared.profile_version(),
+                *live == profile_before,
+            ) {
+                *live = profile;
+                drop(live);
+                self.shared.bump_profile_version();
+                self.mark_dirty();
+            }
         }
 
         if app_cfg != app_before {
@@ -6579,10 +6664,14 @@ mod tests {
 
     #[test]
     fn profile_writeback_stands_down_after_a_swap() {
-        assert!(profile_writeback_allowed(true, 7, 7));
+        assert!(profile_writeback_allowed(true, 7, 7, true));
         // Auto-switch moved the version mid-frame: no stomp.
-        assert!(!profile_writeback_allowed(true, 7, 8));
-        assert!(!profile_writeback_allowed(false, 7, 7));
+        assert!(!profile_writeback_allowed(true, 7, 8, true));
+        assert!(!profile_writeback_allowed(false, 7, 7, true));
+        // Swap wrote the live profile but had not bumped
+        // the version yet when the check ran: the live
+        // compare under the lock still stands it down.
+        assert!(!profile_writeback_allowed(true, 7, 7, false));
     }
 
     #[test]

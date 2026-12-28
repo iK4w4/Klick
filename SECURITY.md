@@ -20,7 +20,8 @@ installs without your click. Otherwise Klick only produces the mouse
 and keyboard input you configure it to produce, on your own machine.
 
 Settings are stored as a plain text file (`klick.toml`) next to the exe,
-or in `%LOCALAPPDATA%\Klick\` when that folder is not writable. The most
+or in `%LOCALAPPDATA%\Klick\` when that folder is not writable (the
+Windows temp folder only if that is not writable either). The most
 sensitive thing Klick handles is your own click setup on your own machine.
 
 Only download Klick from this repository's Releases page.

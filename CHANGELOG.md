@@ -5,6 +5,33 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-28
+
+### Fixed
+
+- **Random pauses:** a short random pause no longer makes the clicks after it come faster than the speed you set; the timing stays anchored to the schedule.
+- **Time limit:** a press can no longer land after the stop-after time has already run out.
+- **PrintScreen and Pause targets:** PrintScreen no longer presses nothing, and Pause no longer presses NumLock or Left Ctrl instead; both keys now press themselves.
+- **Update rollback record:** a release tag with build text after a `+` can no longer corrupt the small record that counts failed starts, so rollback protection stays intact.
+- **Update addresses:** an update address carrying a space, a control character, a quote or a backslash is now refused instead of being read one way by Klick and another way by Windows.
+- **Update notes:** setting names with underscores in the release notes keep their underscores instead of being mangled, `__bold__` text now shows as bold like `**bold**` does, and notes full of brackets or underscores no longer slow the update dialog down.
+- **Prerelease version numbers:** very large numbers in a prerelease tag are compared as numbers, not as text, so a newer prerelease is no longer read as older than the one before it.
+- **Failed-start count:** the count of failed starts after an update can no longer overflow and wrap around, which could have kept a broken update retrying instead of rolling back.
+- **Lost tray icon:** if Windows drops Klick's tray icon, Klick now brings it back by itself instead of leaving a start-in-tray copy with no way to open it.
+- **Dismissed update stays dismissed:** saving or loading a profile no longer drops your Later choice, so the same update banner does not come back unasked.
+- **Main button explanation:** the hover explanation on the disabled START/STOP button now actually shows, instead of never appearing.
+- **Update banner and dialog at small sizes:** the update banner and dialog no longer overflow the window when the frame is clamped to fit a small display.
+- **Rows at small widths:** two rows that spilled past the edge at clamped window widths now fit inside the frame.
+- **Log file link:** if a link sits where the log file belongs, Klick no longer writes log lines through it into whatever file it points at.
+- **Identical-looking profile names:** a profile name ending in an invisible joiner character is no longer accepted as a second profile that looks exactly like an existing one.
+- **Settings folder deleted mid-run:** if the settings folder is deleted while Klick is running, the next save recreates it instead of every later save failing.
+- **F12 click target:** a hand-edited settings file that names F12 as the press target is now reset instead of loading that way, so a click can never trip the Ctrl + Shift + F12 emergency stop.
+- **Auto profile switch:** a profile that auto-switch has just loaded is no longer overwritten when the window writes its settings back, so the switch actually sticks.
+- **Update address escapes:** an update address whose path uses `.` or `..` segments to step outside Klick's own GitHub release path is now refused instead of passing the address check.
+- **Version tags:** a release tag with a doubled leading `v`, like `vv0.5.0`, is now refused as not a version instead of being read as a plain version number.
+- **Very slow speeds:** the stall check behind the click timing now stays exact at huge intervals, so a very slow schedule is no longer mistaken for a stall and re-anchored.
+- **Dismissed version name:** the name of the update version you dismissed with Later now reads back exactly as it was saved, instead of changing a little on every save and load.
+
 ## [0.4.5] - 2026-12-27
 
 ### Fixed

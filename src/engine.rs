@@ -159,12 +159,21 @@ pub(crate) fn key_latch_is_claimed(latch: u32) -> bool {
 /// arming in `do_click`: the wait that scheduled the press
 /// can return, and then the admin check / cursor move /
 /// stuck-release runs before the down is sent — an
-/// emergency stop, safety-corner trip, hold release or
-/// stop/restart landing in that gap must not let one more
-/// press through.
+/// emergency stop, safety-corner trip, hold release,
+/// stop/restart or the run's time limit expiring in that
+/// gap must not let one more press through. The cap was
+/// only checked against the scheduled deadline, so a gap
+/// that ran past it (a stuck-release can wait ~100 ms)
+/// still pressed after the limit.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn press_may_arm(running: bool, emergency: bool, superseded: bool, abort: bool) -> bool {
-    running && !emergency && !superseded && !abort
+pub(crate) fn press_may_arm(
+    running: bool,
+    emergency: bool,
+    superseded: bool,
+    abort: bool,
+    past_cap: bool,
+) -> bool {
+    running && !emergency && !superseded && !abort && !past_cap
 }
 
 /// Is either injected latch still owed its up (outstanding,
@@ -189,13 +198,27 @@ pub(crate) fn any_latch_stuck(button_latch: u8, key_latch: u32) -> bool {
 /// key shares it (Volume Up's 0x30 is B). The navigation
 /// cluster and friends return NO prefix from the mapping yet
 /// still need the flag — their scan codes are the numpad's —
-/// so the known list stays as the second source. An 0xE1
-/// prefix (Pause's multi-byte sequence) is not the E0 flag
-/// the API defines, so it keeps the old no-flag behaviour.
+/// so the known list stays as the second source. Two keys
+/// are NOT in that list on purpose. PrintScreen (0x2C) maps
+/// to the plain scan code 0x54, which the layout table
+/// already names SNAPSHOT; adding the flag sent E0 54, a
+/// code no layout names, so a PrintScreen target pressed
+/// nothing. (A layout mapping it to E0 37 still gets the
+/// flag from the high byte.) Pause (0x13) has no scan-code
+/// form `SendInput` can express — its E1 1D 45 sequence
+/// collapses to plain 0x45 (NumLock) or 0x1D (Left Ctrl)
+/// here — so it returns scan 0, which `key_input` sends by
+/// virtual key instead.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn scan_code_parts(vk: u32, mapped: u32) -> (u16, bool) {
+    if vk == 0x13 {
+        return (0, false);
+    }
     let extended = mapped >> 8 == 0xE0
-        || matches!(vk, 0x03 | 0x21..=0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5);
+        || matches!(
+            vk,
+            0x03 | 0x21..=0x2B | 0x2D..=0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5
+        );
     ((mapped & 0xFF) as u16, extended)
 }
 
@@ -205,8 +228,8 @@ mod imp {
     use crate::hotkey::{trigger_held, INJECT_STAMP};
     use crate::random::{sample_hold_ms, sample_interval, sample_pause_ms};
     use crate::scheduler::{
-        advance_deadline, burst_rest_until, burst_rests_due, burst_resume_deadline,
-        fit_press_timing, ping_pong_next,
+        advance_deadline, burst_rest_until, burst_rests_due, fit_press_timing, ping_pong_next,
+        rest_resume_deadline,
     };
     use crate::state::SharedState;
     use rand::rngs::StdRng;
@@ -935,11 +958,13 @@ mod imp {
                     // fires as the rest ends instead of firing a catch-up
                     // burst for the intervals the rest "missed".
                     let mut resume_after_rest = false;
-                    // Cycle-start tick of the burst's last
-                    // cycle: after a burst rest shorter than
-                    // the interval, the next click still waits
-                    // one full interval from here.
-                    let mut burst_last_cycle_start: Option<i64> = None;
+                    // Cycle-start tick of the last cycle
+                    // before a rest: after a rest (burst or
+                    // random pause) shorter than the interval,
+                    // the next click still waits one full
+                    // interval from here.
+                    let mut rest_last_cycle_start: Option<i64> = None;
+                    let mut last_cycle_start: Option<i64> = None;
                     let mut burst_count = 0u32;
                     crate::hotkey::set_click_target(
                         &crate::state::lock_read(&shared.profile).click.target,
@@ -1027,6 +1052,19 @@ mod imp {
                                 break;
                             }
                             last_pause_check = Instant::now();
+                            // A pause shorter than the
+                            // interval must not shorten the
+                            // interval: the pause check runs
+                            // at the loop top, before the
+                            // interval wait, so resuming
+                            // straight to a click made every
+                            // pause-due cycle fire one pause
+                            // after the previous click instead
+                            // of one interval after it (a 1 ms
+                            // pause at a 10 s interval clicked
+                            // twice 1 ms apart). Anchor the
+                            // resume like a burst rest.
+                            rest_last_cycle_start = last_cycle_start;
                             resume_after_rest = true;
                             continue; // re-check limits before the next click
                         }
@@ -1059,12 +1097,11 @@ mod imp {
                             contiguous = false;
                             last_pause_check = Instant::now();
                         } else if resume_after_rest {
-                            next_deadline = match burst_last_cycle_start.take() {
-                                // Burst rest: exact silence is
-                                // over, but a pause shorter
+                            next_deadline = match rest_last_cycle_start.take() {
+                                // Rest over, but a rest shorter
                                 // than the interval must not
                                 // shorten the interval.
-                                Some(last_start) => burst_resume_deadline(
+                                Some(last_start) => rest_resume_deadline(
                                     qpc(),
                                     last_start,
                                     ms_to_ticks(cycle_ms, freq),
@@ -1248,6 +1285,9 @@ mod imp {
                         // (release landed): the burst rest's
                         // silence is anchored here.
                         let completed_tick = qpc();
+                        if delivered > 0 {
+                            last_cycle_start = first_down_tick;
+                        }
 
                         // Record the cycle with the presses that
                         // actually landed: assuming `presses`
@@ -1328,7 +1368,7 @@ mod imp {
                                     );
                                     break;
                                 }
-                                burst_last_cycle_start = first_down_tick;
+                                rest_last_cycle_start = first_down_tick;
                                 resume_after_rest = true;
                             }
                         }
@@ -1435,6 +1475,7 @@ mod imp {
             shared.emergency.load(Ordering::SeqCst),
             superseded(shared, generation),
             aborted,
+            cap.is_some_and(|cap| qpc() >= cap),
         ) {
             return None;
         }
@@ -1682,12 +1723,17 @@ mod tests {
 
     #[test]
     fn press_arms_only_while_the_run_is_still_live_and_unaborted() {
-        assert!(press_may_arm(true, false, false, false));
-        // Each trip in the gap before arming blocks the press.
-        assert!(!press_may_arm(false, false, false, false));
-        assert!(!press_may_arm(true, true, false, false));
-        assert!(!press_may_arm(true, false, true, false));
-        assert!(!press_may_arm(true, false, false, true));
+        assert!(press_may_arm(true, false, false, false, false));
+        // Each trip in the gap before arming blocks the press,
+        // including the time limit expiring in that gap: the
+        // scheduled deadline was before the cap, but the
+        // admin check / cursor move / stuck-release ran past
+        // it, and the press must not land after the limit.
+        assert!(!press_may_arm(false, false, false, false, false));
+        assert!(!press_may_arm(true, true, false, false, false));
+        assert!(!press_may_arm(true, false, true, false, false));
+        assert!(!press_may_arm(true, false, false, true, false));
+        assert!(!press_may_arm(true, false, false, false, true));
     }
 
     #[test]
@@ -1724,7 +1770,19 @@ mod tests {
         // Plain keys stay plain; no mapping stays zero.
         assert_eq!(scan_code_parts(0x41, 0x1E), (0x1E, false));
         assert_eq!(scan_code_parts(0x41, 0), (0, false));
-        // Pause's E1 sequence is not the E0 flag.
-        assert_eq!(scan_code_parts(0x13, 0xE145), (0x45, false));
+        // PrintScreen maps to plain 0x54, which the layout
+        // already names SNAPSHOT: the flag must NOT ride
+        // along (E0 54 names nothing). A layout that maps it
+        // to E0 37 still gets the flag from the high byte.
+        assert_eq!(scan_code_parts(0x2C, 0x54), (0x54, false));
+        assert_eq!(scan_code_parts(0x2C, 0xE037), (0x37, true));
+        // Pause has no expressible scan-code form: whatever
+        // the mapping returns, scan 0 sends it by virtual
+        // key instead of pressing NumLock (plain 0x45) or
+        // Left Ctrl (plain 0x1D).
+        assert_eq!(scan_code_parts(0x13, 0xE145), (0, false));
+        assert_eq!(scan_code_parts(0x13, 0xE11D), (0, false));
+        assert_eq!(scan_code_parts(0x13, 0x45), (0, false));
+        assert_eq!(scan_code_parts(0x13, 0), (0, false));
     }
 }

@@ -64,6 +64,11 @@ pub fn update_offered(release: &Release, current: &str) -> bool {
 /// Where View release goes when the API gave no usable page URL.
 pub const RELEASES_PAGE: &str = "https://github.com/iK4w4/Klick/releases";
 
+/// Strip the single optional leading v/V from a version tag.
+fn strip_version_prefix(s: &str) -> &str {
+    s.strip_prefix(['v', 'V']).unwrap_or(s)
+}
+
 /// Parse "v1.2.3" / "1.2" / "1.2.3-beta" into comparable parts.
 /// A pre-release suffix sorts before the plain release.
 pub fn parse_version(s: &str) -> Option<(Vec<u64>, bool)> {
@@ -80,8 +85,28 @@ fn parse_version_full(s: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
     if s.trim().len() > 64 {
         return None;
     }
-    let s = s.trim().trim_start_matches(['v', 'V']);
-    let s = s.split('+').next().unwrap_or(s);
+    // One leading v only: trim_start_matches stripped every
+    // one, so a tag like "vv0.5.0" parsed as 0.5.0.
+    let s = strip_version_prefix(s.trim());
+    // Build metadata is ignored for ordering, but it is still
+    // validated: semver allows only dot-separated
+    // [0-9A-Za-z-] identifiers there. Accepting anything
+    // (a newline, say) let a tag parse as a plain version
+    // and then corrupt the line-based pending marker, which
+    // silently stopped rollback counting.
+    let s = match s.split_once('+') {
+        Some((core, metadata)) => {
+            if metadata.is_empty()
+                || metadata.split('.').any(|id| {
+                    id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+            core
+        }
+        None => s,
+    };
     let (core, pre) = match s.split_once('-') {
         Some((c, suffix)) => {
             if suffix.is_empty()
@@ -140,11 +165,18 @@ pub fn version_cmp(a: &str, b: &str) -> Option<Ordering> {
 /// alpha.beta < beta < beta.2 < beta.11 < rc.1.
 fn cmp_prerelease(a: &[String], b: &[String]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
-        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => x.cmp(y),
+        // Numeric identifiers compare as numbers at any
+        // length: parsing into u64 ranked a number past u64
+        // as text, so 999... sorted above 1000....
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let ord = match (numeric(x), numeric(y)) {
+            (true, true) => {
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
         };
         if ord != Ordering::Equal {
             return ord;
@@ -171,7 +203,19 @@ pub fn pick_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
 /// Hosts an update URL may ever name: GitHub's API, release download
 /// and asset CDN hosts. Anything else is rejected before any request,
 /// so crafted release data cannot point the installer elsewhere.
+/// Characters a real GitHub URL never carries unencoded: a
+/// space, a control character, a quote or a backslash in the
+/// address would make its meaning depend on how WinHTTP or
+/// the browser re-parses it, not on the check done here.
+fn url_text_ok(url: &str) -> bool {
+    url.bytes()
+        .all(|b| b > 0x20 && b != 0x7f && !matches!(b, b'\\' | b'"' | b'<' | b'>' | b'`'))
+}
+
 pub fn update_url_allowed(url: &str) -> bool {
+    if !url_text_ok(url) {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -179,6 +223,20 @@ pub fn update_url_allowed(url: &str) -> bool {
         Some((h, p)) => (h, p),
         None => (rest, ""),
     };
+    // A "." or ".." path segment (raw or %-encoded) passes
+    // the repo-prefix check below, but the browser/WinHTTP
+    // normalizes it away before the request:
+    // github.com/iK4w4/Klick/../../other is other, not Klick.
+    // The query/fragment is not path, so it is not checked
+    // (signed CDN URLs carry %-escapes there legitimately).
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    if path_only.split('/').any(|seg| {
+        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+            .iter()
+            .any(|dot| seg.eq_ignore_ascii_case(dot))
+    }) {
+        return false;
+    }
     match host {
         // This repo only: another repo's release asset is not
         // Klick, whatever its name or checksum says.
@@ -250,11 +308,11 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let html_url = v
         .get("html_url")
         .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("https://github.com/iK4w4/Klick/"))
+        .filter(|u| u.starts_with("https://github.com/iK4w4/Klick/") && update_url_allowed(u))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     Ok(Release {
-        version: tag.trim().trim_start_matches(['v', 'V']).to_string(),
+        version: strip_version_prefix(tag.trim()).to_string(),
         notes,
         html_url,
         asset,
@@ -287,16 +345,31 @@ pub enum NoteBlock {
     Para(Vec<NoteSpan>),
 }
 
-/// Inline markup: **bold**, `code`, [text](url) -> text, *italic*
-/// and _italic_ -> plain. Unclosed markers stay literal text.
+/// Inline markup: **bold** / __bold__, `code`, [text](url) -> text,
+/// *italic* and _italic_ -> plain. Unclosed markers stay literal.
 pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
     let mut spans: Vec<NoteSpan> = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
+    // Once a '[' finds no "](...)" ahead of it, no later '['
+    // can either (its search space is a suffix of this one).
+    // Without this, notes full of brackets rescanned the
+    // whole tail per bracket — quadratic in the 12 000-char
+    // notes cap, and this runs per frame while the dialog
+    // is open.
+    let mut link_dead = false;
     while !rest.is_empty() {
         let mut consumed = false;
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**").filter(|&e| e > 0) {
+        let bold_marker = if rest.starts_with("**") {
+            Some("**")
+        } else if rest.starts_with("__") {
+            Some("__")
+        } else {
+            None
+        };
+        if let Some(marker) = bold_marker {
+            let after = &rest[marker.len()..];
+            if let Some(end) = after.find(marker).filter(|&e| e > 0) {
                 if !plain.is_empty() {
                     spans.push(NoteSpan {
                         text: std::mem::take(&mut plain),
@@ -329,25 +402,68 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
                 rest = &after[end + 1..];
                 consumed = true;
             }
-        } else if rest.starts_with('[') {
-            if let Some(close) = rest.find("](") {
-                if let Some(end) = rest[close + 2..].find(')') {
-                    plain.push_str(&rest[1..close]);
-                    rest = &rest[close + 2 + end + 1..];
-                    consumed = true;
-                }
+        } else if rest.starts_with('[') && !link_dead {
+            match rest.find("](") {
+                Some(close) => match rest[close + 2..].find(')') {
+                    Some(end) => {
+                        plain.push_str(&rest[1..close]);
+                        rest = &rest[close + 2 + end + 1..];
+                        consumed = true;
+                    }
+                    None => link_dead = true,
+                },
+                None => link_dead = true,
             }
-        } else if rest.starts_with('*') || rest.starts_with('_') {
-            let mark = rest.chars().next().unwrap();
-            let after = &rest[mark.len_utf8()..];
-            if !after.starts_with(mark) {
-                if let Some(end) = after.find(mark).filter(|&e| e > 0) {
+        } else if rest.starts_with('*') {
+            let after = &rest[1..];
+            if !after.starts_with('*') {
+                if let Some(end) = after.find('*').filter(|&e| e > 0) {
                     let inner = &after[..end];
                     if !inner.contains(char::is_whitespace) {
                         plain.push_str(inner);
-                        rest = &after[end + mark.len_utf8()..];
+                        rest = &after[end + 1..];
                         consumed = true;
                     }
+                }
+            }
+        } else if rest.starts_with('_') {
+            // Underscore emphasis never starts or ends inside
+            // a word (the CommonMark rule): without it, the
+            // underscores were stripped out of identifiers
+            // like minimize_to_tray_on_close in the notes.
+            let prev = plain
+                .chars()
+                .last()
+                .or_else(|| spans.last().and_then(|s| s.text.chars().last()));
+            if prev.is_none_or(|c| !c.is_alphanumeric()) {
+                let after = &rest[1..];
+                let mut search = 0;
+                // Whitespace in the inner text disqualifies
+                // this candidate and every later one (their
+                // inner text only grows), so track it
+                // incrementally instead of rescanning the
+                // whole inner text per candidate — that was
+                // quadratic on underscore-heavy notes.
+                let mut scanned = 0;
+                let mut inner_has_ws = false;
+                while let Some(rel) = after[search..].find('_') {
+                    let end = search + rel;
+                    if !inner_has_ws {
+                        inner_has_ws = after[scanned..end].contains(char::is_whitespace);
+                        scanned = end;
+                    }
+                    if inner_has_ws {
+                        break;
+                    }
+                    let inner = &after[..end];
+                    let next = after[end + 1..].chars().next();
+                    if end > 0 && next.is_none_or(|c| !c.is_alphanumeric()) {
+                        plain.push_str(inner);
+                        rest = &after[end + 1..];
+                        consumed = true;
+                        break;
+                    }
+                    search = end + 1;
                 }
             }
         }
@@ -784,7 +900,9 @@ pub fn update_launch_attempt(exe: &Path, current: &str) -> bool {
         let _ = std::fs::remove_file(pending_marker_path(exe));
         return false;
     }
-    let attempts = attempts + 1;
+    // Saturating: a count at the limit is past the rollback
+    // threshold, never a wrap back to zero (or a panic).
+    let attempts = attempts.saturating_add(1);
     if attempts > MAX_UPDATE_ATTEMPTS
         && (!path_present(&old_exe_path(exe))
             || !read_small_text(&old_marker_path(exe), 1024)
@@ -2226,5 +2344,441 @@ mod tests {
             assert!(dir.join(keep).exists(), "{keep}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_metadata_must_be_plain_identifiers() {
+        // Semver build metadata is dot-separated [0-9A-Za-z-]
+        // identifiers. Anything else was accepted and ignored,
+        // so a tag like "0.5.0+foo\nbar" parsed as 0.5.0 and
+        // then corrupted the line-based pending marker: the
+        // marker read back as unreadable, rollback counting
+        // silently stopped, and a second install could
+        // overwrite the rollback copy.
+        assert!(parse_version("0.5.0+build.1").is_some());
+        assert!(parse_version("0.5.0+").is_none());
+        assert!(parse_version("0.5.0+foo..bar").is_none());
+        assert!(parse_version("0.5.0+foo bar").is_none());
+        assert!(parse_version("0.5.0+foo\nbar").is_none());
+        let text = "{\"tag_name\":\"v0.5.0+foo\\nbar\",\"assets\":[]}";
+        assert!(parse_release_json(text).is_err());
+    }
+
+    #[test]
+    fn update_urls_carry_no_space_control_or_backslash() {
+        // A space, control character, quote or backslash is
+        // never part of a real GitHub URL. Passing one through
+        // handed WinHTTP (or the browser, for View release) an
+        // address whose meaning depends on how that stack
+        // re-parses it, instead of the address that was checked.
+        assert!(update_url_allowed(
+            "https://github.com/iK4w4/Klick/releases/download/v0.5.0/Klick.exe"
+        ));
+        assert!(!update_url_allowed("https://github.com/iK4w4/Klick/x y"));
+        assert!(!update_url_allowed(
+            "https://github.com/iK4w4/Klick\\..\\other"
+        ));
+        assert!(!update_url_allowed(
+            "https://github.com/iK4w4/Klick/x\u{7f}"
+        ));
+        assert!(!update_url_allowed(
+            "https://release-assets.githubusercontent.com/x\"y"
+        ));
+        let text = "{\"tag_name\":\"0.5.0\",\"html_url\":\"https://github.com/iK4w4/Klick/x y\",\"assets\":[]}";
+        assert_eq!(parse_release_json(text).unwrap().html_url, RELEASES_PAGE);
+    }
+
+    #[test]
+    fn notes_keep_underscores_inside_identifiers() {
+        // CommonMark never starts underscore emphasis inside a
+        // word, precisely so identifiers survive. The parser
+        // stripped the underscores out of setting names with
+        // two or more of them, mangling the notes text.
+        let blocks = parse_notes(
+            "- the minimize_to_tray_on_close setting, a _plain_ word and start_with_windows\n",
+        );
+        let NoteBlock::Bullet(spans) = &blocks[0] else {
+            panic!("bullet")
+        };
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            joined,
+            "the minimize_to_tray_on_close setting, a plain word and start_with_windows"
+        );
+    }
+
+    #[test]
+    fn huge_prerelease_numbers_compare_as_numbers() {
+        // Numeric prerelease identifiers past u64 fell back to
+        // text order, which ranks 999... above 1000... even
+        // though the number is smaller.
+        assert!(is_newer(
+            "1.0.0-beta.100000000000000000000",
+            "1.0.0-beta.99999999999999999999"
+        ));
+        assert!(!is_newer(
+            "1.0.0-beta.99999999999999999999",
+            "1.0.0-beta.100000000000000000000"
+        ));
+    }
+
+    #[test]
+    fn launch_count_at_the_limit_rolls_back_not_wraps() {
+        // A marker count at u32::MAX overflowed the +1: a
+        // panic in debug builds, a wrap to zero in release,
+        // either way delaying or defeating the rollback the
+        // count exists to trigger.
+        let dir = std::env::temp_dir().join(format!("klick-maxcount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Klick.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"klick update").unwrap();
+        std::fs::write(
+            pending_marker_path(&exe),
+            format!("klick update pending\n0.5.0\n{}\n", u32::MAX),
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe, "0.5.0"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Soak / property tests (deterministic, no new deps) ---
+    // A tiny xorshift so failures reproduce exactly from the seed.
+
+    struct Soak(u64);
+
+    impl Soak {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+
+    fn soak_version(rng: &mut Soak) -> String {
+        // Stay under the parser's 64-char cap.
+        loop {
+            let s = soak_version_once(rng);
+            if s.len() <= 60 {
+                return s;
+            }
+        }
+    }
+
+    fn soak_version_once(rng: &mut Soak) -> String {
+        let mut s = String::new();
+        if rng.below(3) == 0 {
+            s.push(*rng.pick(&['v', 'V']));
+        }
+        let parts = 1 + rng.below(4);
+        for i in 0..parts {
+            if i > 0 {
+                s.push('.');
+            }
+            // Small numbers mostly (collisions exercise Equal),
+            // sometimes past u32.
+            if rng.below(8) == 0 {
+                s.push_str(&(rng.next() % 10_000_000_000).to_string());
+            } else {
+                s.push_str(&rng.below(6).to_string());
+            }
+        }
+        if rng.below(2) == 0 {
+            s.push('-');
+            let ids = 1 + rng.below(3);
+            for i in 0..ids {
+                if i > 0 {
+                    s.push('.');
+                }
+                s.push_str(rng.pick(&[
+                    "alpha",
+                    "beta",
+                    "rc",
+                    "0",
+                    "1",
+                    "2",
+                    "11",
+                    "01",
+                    "x-y",
+                    "99999999999999999999",
+                ]));
+            }
+        }
+        if rng.below(4) == 0 {
+            s.push_str(rng.pick(&["+build", "+b.1", "+0"]));
+        }
+        s
+    }
+
+    #[test]
+    fn version_cmp_is_a_total_order_soak() {
+        let mut rng = Soak(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..4000 {
+            let (a, b, c) = (
+                soak_version(&mut rng),
+                soak_version(&mut rng),
+                soak_version(&mut rng),
+            );
+            // Reflexive, antisymmetric, is_newer agrees.
+            assert_eq!(version_cmp(&a, &a), Some(Ordering::Equal), "{a}");
+            let ab = version_cmp(&a, &b).unwrap();
+            assert_eq!(version_cmp(&b, &a), Some(ab.reverse()), "{a} vs {b}");
+            assert_eq!(is_newer(&a, &b), ab == Ordering::Greater, "{a} vs {b}");
+            assert!(!is_newer(&a, &a), "{a}");
+            // Transitive: sorted order is pairwise consistent.
+            let mut trio = [&a, &b, &c];
+            trio.sort_by(|x, y| version_cmp(x, y).unwrap());
+            for w in trio.windows(2) {
+                assert_ne!(version_cmp(w[0], w[1]), Some(Ordering::Greater), "{trio:?}");
+            }
+            assert_ne!(
+                version_cmp(trio[0], trio[2]),
+                Some(Ordering::Greater),
+                "{trio:?}"
+            );
+            // Equal spellings: trailing .0 core part, build
+            // metadata and the v prefix never change the order.
+            let core_end = a.find(['-', '+']).unwrap_or(a.len());
+            let mut variant = format!("{}.0{}", &a[..core_end], &a[core_end..]);
+            if variant.starts_with(['v', 'V']) {
+                variant.remove(0);
+            } else {
+                variant.insert(0, 'v');
+            }
+            assert_eq!(
+                version_cmp(&a, &variant),
+                Some(Ordering::Equal),
+                "{a} vs {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_parse_junk_soak() {
+        let mut rng = Soak(0x1234_5678_9ABC_DEF0);
+        let alphabet: Vec<char> = "0123456789.vV-+abz \n_/:é".chars().collect();
+        for _ in 0..8000 {
+            let len = rng.below(40);
+            let s: String = (0..len).map(|_| *rng.pick(&alphabet)).collect();
+            // Never panics; anything that parses compares
+            // equal to itself and antisymmetrically.
+            if parse_version(&s).is_some() {
+                assert_eq!(version_cmp(&s, &s), Some(Ordering::Equal), "{s:?}");
+                let t = soak_version(&mut rng);
+                let st = version_cmp(&s, &t).unwrap();
+                assert_eq!(version_cmp(&t, &s), Some(st.reverse()), "{s:?} vs {t}");
+            } else {
+                assert_eq!(version_cmp(&s, "1.0.0"), None, "{s:?}");
+                assert!(!is_newer(&s, "0.0.1"), "{s:?}");
+                assert!(!is_newer("999.0.0", &s), "{s:?}");
+            }
+        }
+        // A bad character inserted inside a valid version
+        // always breaks it (ends excluded: outer whitespace
+        // is trimmed by design).
+        for base in ["1.2.3", "v0.5.0-beta.1+build.2", "2.0-rc-1"] {
+            for bad in ['_', '/', ':', '\n', 'é', ' ', '\t'] {
+                for pos in 1..base.len() {
+                    let mut s = base.to_string();
+                    s.insert(pos, bad);
+                    assert!(parse_version(&s).is_none(), "{s:?}");
+                }
+            }
+        }
+        // Only one leading v: "vv0.5.0" is not a version.
+        for s in ["vv0.5.0", "Vv0.5.0", "vV0.5.0", "vvv1", "v v1.2"] {
+            assert!(parse_version(s).is_none(), "{s}");
+        }
+        assert!(parse_version("v0.5.0").is_some());
+        assert!(parse_version("V0.5.0").is_some());
+    }
+
+    #[test]
+    fn update_url_allowlist_soak() {
+        // Dot segments pass a naive repo-prefix check but
+        // normalize away in the browser/WinHTTP, landing
+        // outside this repo: rejected in every spelling.
+        for url in [
+            "https://github.com/iK4w4/Klick/../../other/repo/x",
+            "https://github.com/iK4w4/Klick/./releases",
+            "https://github.com/iK4w4/Klick/%2e%2e/other",
+            "https://github.com/iK4w4/Klick/%2E./other",
+            "https://github.com/iK4w4/Klick/.%2e/other",
+            "https://api.github.com/repos/iK4w4/Klick/../other",
+            "https://release-assets.githubusercontent.com/../x",
+            "https://github.com:443/iK4w4/Klick/x",
+            "https://github.com./iK4w4/Klick/x",
+            "https://sub.github.com/iK4w4/Klick/x",
+            "https://github.com.evil.example/iK4w4/Klick/x",
+            "https://github.com/iK4w4/klick/x",
+            "https://github.com/IK4W4/Klick/x",
+            "HTTPS://github.com/iK4w4/Klick/x",
+            "https://github.com//iK4w4/Klick/x",
+            "https://github.com/iK4w4/Klick%2f..%2fother",
+        ] {
+            assert!(!update_url_allowed(url), "{url}");
+        }
+        // The same trick in the release-page link falls back
+        // to the releases index instead of opening elsewhere.
+        let text = "{\"tag_name\":\"0.5.0\",\"html_url\":\"https://github.com/iK4w4/Klick/../../other/repo\",\"assets\":[]}";
+        assert_eq!(parse_release_json(text).unwrap().html_url, RELEASES_PAGE);
+        // %-escapes in the query are legitimate (signed CDN).
+        assert!(update_url_allowed(
+            "https://release-assets.githubusercontent.com/asset?sig=a%2Fb%2e%2e"
+        ));
+        assert!(update_url_allowed(
+            "https://github.com/iK4w4/Klick/releases/download/v0.5.0/Klick.exe?x=../y"
+        ));
+
+        // Random mutations of allowed URLs: whatever still
+        // passes must satisfy every allowlist invariant.
+        let bases = [
+            "https://github.com/iK4w4/Klick/releases/download/v0.5.0/Klick.exe",
+            "https://api.github.com/repos/iK4w4/Klick/releases/latest",
+            "https://release-assets.githubusercontent.com/asset/1?sig=abc",
+        ];
+        let pool: Vec<char> = "abz019./:?#@%2eE-_\\\"<>\u{7f} é".chars().collect();
+        let mut rng = Soak(0x0BAD_5EED_0BAD_5EED);
+        for _ in 0..8000 {
+            let mut chars: Vec<char> = rng.pick(&bases).chars().collect();
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(3) {
+                    0 if !chars.is_empty() => {
+                        let i = rng.below(chars.len());
+                        chars[i] = *rng.pick(&pool);
+                    }
+                    1 => {
+                        let i = rng.below(chars.len() + 1);
+                        chars.insert(i, *rng.pick(&pool));
+                    }
+                    _ if chars.len() > 1 => {
+                        chars.remove(rng.below(chars.len()));
+                    }
+                    _ => {}
+                }
+            }
+            let url: String = chars.into_iter().collect();
+            if !update_url_allowed(&url) {
+                continue;
+            }
+            let rest = url.strip_prefix("https://").expect("https only");
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            assert!(
+                matches!(
+                    host,
+                    "api.github.com"
+                        | "github.com"
+                        | "objects.githubusercontent.com"
+                        | "release-assets.githubusercontent.com"
+                ),
+                "{url}"
+            );
+            if host == "github.com" {
+                assert!(path.starts_with("iK4w4/Klick/"), "{url}");
+            }
+            if host == "api.github.com" {
+                assert!(path.starts_with("repos/iK4w4/Klick/"), "{url}");
+            }
+            assert!(
+                url.bytes().all(|b| b > 0x20
+                    && b != 0x7f
+                    && !matches!(b, b'\\' | b'"' | b'<' | b'>' | b'`')),
+                "{url:?}"
+            );
+            let path_only = path.split(['?', '#']).next().unwrap_or(path);
+            for seg in path_only.split('/') {
+                assert!(
+                    ![".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+                        .iter()
+                        .any(|d| seg.eq_ignore_ascii_case(d)),
+                    "{url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notes_spans_soak() {
+        let pieces = [
+            "**",
+            "__",
+            "`",
+            "[",
+            "](",
+            ")",
+            "*",
+            "_",
+            "a",
+            "b ",
+            "é",
+            "نیم",
+            "\n",
+            "- ",
+            "## ",
+            "### ",
+            "[x](y)",
+            "**bold**",
+            "`code`",
+            "_it_",
+            "*it*",
+            "a_b_c",
+            " ",
+            ".",
+            "]",
+            "(",
+            "---",
+            "<!--",
+            "minimize_to_tray_on_close",
+            "\t",
+            "🚀",
+        ];
+        let mut rng = Soak(0xFEED_FACE_1234_5678);
+        for _ in 0..6000 {
+            let n = rng.below(40);
+            let text: String = (0..n).map(|_| *rng.pick(&pieces)).collect();
+            let spans = parse_note_spans(&text);
+            // Deterministic, no empty spans, and the visible
+            // text is a subsequence of the input: markup is
+            // only ever removed, never invented or reordered.
+            assert_eq!(spans, parse_note_spans(&text), "{text:?}");
+            let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert!(spans.iter().all(|s| !s.text.is_empty()), "{text:?}");
+            assert!(joined.chars().count() <= text.chars().count(), "{text:?}");
+            let mut input = text.chars();
+            for ch in joined.chars() {
+                assert!(
+                    input.any(|c| c == ch),
+                    "{joined:?} not a subsequence of {text:?}"
+                );
+            }
+            // Whole-notes parse also never panics and is stable.
+            assert_eq!(parse_notes(&text), parse_notes(&text), "{text:?}");
+        }
+        // Adversarial shapes at the notes cap: unclosed
+        // brackets/underscores stay literal, whole.
+        let brackets = "[".repeat(12_000);
+        let joined: String = parse_note_spans(&brackets)
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(joined, brackets);
+        let underscores = "_a".repeat(6_000);
+        let joined: String = parse_note_spans(&underscores)
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(joined, underscores);
     }
 }
