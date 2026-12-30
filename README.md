@@ -25,7 +25,7 @@
 
 ## Screenshots
 
-![Clicker tab, light theme](screenshots/clicker-light.jpg?v=20261230c)
+![Clicker tab, light theme](screenshots/clicker-light.jpg?v=20261230d)
 *Clicker — set the speed, pick the button, press START*
 
 ![Advanced tab](screenshots/advanced.jpg?v=20261230c)
