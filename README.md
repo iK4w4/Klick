@@ -25,16 +25,16 @@
 
 ## Screenshots
 
-![Clicker tab, light theme](screenshots/clicker-light.jpg?v=20261230)
+![Clicker tab, light theme](screenshots/clicker-light.jpg?v=20261230c)
 *Clicker — set the speed, pick the button, press START*
 
-![Advanced tab](screenshots/advanced.jpg?v=20261230)
+![Advanced tab](screenshots/advanced.jpg?v=20261230c)
 *Advanced — rhythm, timing, breaks and pointer*
 
-![Profiles tab](screenshots/profiles.jpg?v=20261230)
+![Profiles tab](screenshots/profiles.jpg?v=20261230c)
 *Profiles — saved setups and auto profile switch*
 
-![Settings tab](screenshots/settings.jpg?v=20261230)
+![Settings tab](screenshots/settings.jpg?v=20261230c)
 *Settings — theme, tray, startup and input check*
 
 ## Download
