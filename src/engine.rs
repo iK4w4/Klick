@@ -8,6 +8,33 @@
 
 use crate::config::{ClickButton, PressTarget};
 
+/// Is a screen point inside the safety corner (top-left
+/// 11x11 px)?
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn in_corner_pos((x, y): (i32, i32)) -> bool {
+    (0..=10).contains(&x) && (0..=10).contains(&y)
+}
+
+/// Must the engine stop BEFORE moving the pointer to the
+/// click target? The corner watch samples throttled (~50 ms);
+/// in Spot/Area/Route modes the user can move the pointer
+/// into the corner between samples, and the engine then read
+/// it there (`original`) and overwrote it with the target —
+/// the watch never saw the corner, and holding the mouse
+/// still never tripped it. Same guard as the watch's
+/// immediate branch: safety on, pointer in the corner, and
+/// the engine had parked it outside the corner. `ours` None
+/// (return-cursor / cursor mode) keeps the 500 ms hold
+/// timing, and a target inside the corner never self-stops.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn corner_stop_before_overwrite(
+    safety_on: bool,
+    original: Option<(i32, i32)>,
+    ours: Option<(i32, i32)>,
+) -> bool {
+    safety_on && original.is_some_and(in_corner_pos) && ours.is_some_and(|p| !in_corner_pos(p))
+}
+
 /// Start beep decision, sampled at engine entry. A run that
 /// was already stopped — or stopped and restarted, so this
 /// entry belongs to the OLD run — must not beep: the new
@@ -395,12 +422,16 @@ mod imp {
         )
     }
 
-    fn stop_for_hold_release(shared: &SharedState, profile: &crate::config::Profile) -> bool {
+    fn stop_for_hold_release(
+        shared: &SharedState,
+        profile: &crate::config::Profile,
+        generation: u64,
+    ) -> bool {
         if profile.click.mode != ClickMode::Hold {
             return false;
         }
         if hold_released(shared, profile) {
-            shared.stop(Some("Hold released"));
+            shared.stop_if_current(generation, Some("Hold released"));
             true
         } else {
             false
@@ -419,17 +450,18 @@ mod imp {
         if superseded(shared, generation) {
             return;
         }
-        if stop_for_hold_release(shared, profile) {
+        if stop_for_hold_release(shared, profile, generation) {
             return;
         }
         if corner.tripped(shared) {
-            shared.stop(Some(
-                "Safety corner stop — move the mouse away from the top-left corner",
-            ));
+            shared.stop_if_current(
+                generation,
+                Some("Safety corner stop — move the mouse away from the top-left corner"),
+            );
             return;
         }
         if move_watch.tripped() {
-            shared.stop(Some("You moved the mouse"));
+            shared.stop_if_current(generation, Some("You moved the mouse"));
         }
     }
 
@@ -757,8 +789,8 @@ mod imp {
         ours: std::cell::Cell<Option<(i32, i32)>>,
     }
 
-    fn in_corner((x, y): (i32, i32)) -> bool {
-        (0..=10).contains(&x) && (0..=10).contains(&y)
+    fn in_corner(p: (i32, i32)) -> bool {
+        super::in_corner_pos(p)
     }
 
     impl CornerWatch {
@@ -913,6 +945,19 @@ mod imp {
 
                 loop {
                     if !shared.is_running() {
+                        // A press whose up failed (blocked input)
+                        // left its latch outstanding and the
+                        // button/key physically down. The exit
+                        // release already tried; keep retrying
+                        // on this wake (wait_for_run times out
+                        // every 500 ms) instead of parking
+                        // forever with a stuck input.
+                        if super::any_latch_stuck(
+                            INJECTED_BUTTON.load(Ordering::SeqCst),
+                            INJECTED_KEY.load(Ordering::SeqCst),
+                        ) {
+                            release_all_buttons(&shared);
+                        }
                         shared.wait_for_run();
                         continue;
                     }
@@ -1009,13 +1054,13 @@ mod imp {
                             )
                         };
                         if profile.repeat.limit_clicks && run_clicks >= profile.repeat.count {
-                            shared.stop(Some("Click limit reached"));
+                            shared.stop_if_current(generation, Some("Click limit reached"));
                             break;
                         }
                         if profile.repeat.limit_time
                             && run_elapsed.as_secs_f64() >= profile.repeat.duration_secs
                         {
-                            shared.stop(Some("Time limit reached"));
+                            shared.stop_if_current(generation, Some("Time limit reached"));
                             break;
                         }
 
@@ -1132,7 +1177,7 @@ mod imp {
                         if duration_deadline.is_some_and(|cap| cap <= next_deadline) {
                             // The time limit ran out before (or
                             // exactly when) this click was due.
-                            shared.stop(Some("Time limit reached"));
+                            shared.stop_if_current(generation, Some("Time limit reached"));
                             break;
                         }
 
@@ -1155,6 +1200,23 @@ mod imp {
                         let mut restore_to: Option<(i32, i32)> = None;
                         if matches!(profile.click.target, PressTarget::Mouse(_)) {
                             let original = get_cursor_pos();
+                            // Catch a corner visit the throttled
+                            // watch has not sampled yet, before
+                            // this click overwrites the pointer
+                            // position and erases the evidence.
+                            if super::corner_stop_before_overwrite(
+                                shared.safety_corner_stop.load(Ordering::SeqCst),
+                                original,
+                                corner.ours.get(),
+                            ) {
+                                shared.stop_if_current(
+                                    generation,
+                                    Some(
+                                        "Safety corner stop — move the mouse away from the top-left corner",
+                                    ),
+                                );
+                                break;
+                            }
                             // Stop when the user grabs the mouse:
                             // in Spot / Area / Route modes the pointer
                             // is otherwise yanked back on every click.
@@ -1167,7 +1229,7 @@ mod imp {
                                     if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64)
                                         > 24 * 24
                                     {
-                                        shared.stop(Some("You moved the mouse"));
+                                        shared.stop_if_current(generation, Some("You moved the mouse"));
                                         break;
                                     }
                                 }
@@ -1244,7 +1306,7 @@ mod imp {
                                     // The time limit ran out during
                                     // (or exactly at the end of) the
                                     // gap: no second press.
-                                    shared.stop(Some("Time limit reached"));
+                                    shared.stop_if_current(generation, Some("Time limit reached"));
                                     break;
                                 }
                             }
@@ -1619,6 +1681,21 @@ pub use imp::{injected_suppression, release_all_buttons, spawn_engine};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corner_visit_between_watch_samples_still_stops() {
+        let corner = Some((0, 0));
+        let outside = Some((100, 100));
+        assert!(corner_stop_before_overwrite(true, corner, outside));
+        assert!(corner_stop_before_overwrite(true, Some((10, 10)), outside));
+        // Safety off, return-cursor timing, target in corner,
+        // pointer outside, and unknown pointer never stop here.
+        assert!(!corner_stop_before_overwrite(false, corner, outside));
+        assert!(!corner_stop_before_overwrite(true, corner, None));
+        assert!(!corner_stop_before_overwrite(true, corner, Some((10, 10))));
+        assert!(!corner_stop_before_overwrite(true, Some((11, 0)), outside));
+        assert!(!corner_stop_before_overwrite(true, None, outside));
+    }
 
     #[test]
     fn beeps_never_double_on_stop_restart_inside_a_wait() {

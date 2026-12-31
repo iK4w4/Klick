@@ -5,6 +5,24 @@ All notable changes to Klick are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-31
+
+### Fixed
+
+- **Emergency stop:** Ctrl + Shift + F12 now stops a run even when another app has claimed that shortcut, instead of the chord being swallowed with nothing happening.
+- **Emergency stop with F12 target:** when F12 is the press target and the keyboard fallback is active, the emergency chord still stops the run instead of being read as the clicker's own press.
+- **Corner stop:** holding the pointer in the top-left corner now stops Spot, Area and Route runs even when the visit falls between the corner watch samples.
+- **Stuck button or key:** if releasing a press fails, Klick now keeps retrying the release while idle instead of leaving the button or key down until the next run.
+- **Trigger while hidden:** hiding Klick with a text field focused no longer leaves the hotkey ignored, so the press that should stop a run always gets through.
+- **Keys typed in Klick:** a trigger key typed into a Klick text field can no longer start a run after focus leaves the field.
+- **Superseded run:** a run that was already replaced can no longer stop the new run with its old reason or limit.
+- **Second launch:** launching Klick again in the first moment after it starts now reliably brings the running copy forward instead of exiting silently.
+- **Speed readout:** the live speed graph target now follows speed edits and profile switches made during a run.
+- **Input check label:** a press swallowed for capture is no longer misreported as the emergency stop chord.
+- **Update cleanup:** update cleanup never deletes your own files that merely share a name prefix with Klick's update files.
+- **Update rollback names:** rolling back never overwrites the last kept failed copy when every numbered name is taken.
+- **Unguarded start:** if the single-instance guard itself fails, that copy runs without touching update counting, cleanup, rollback notices or healthy-start confirmation, so it can never disturb a running copy.
+
 ## [0.4.6] - 2026-12-28
 
 ### Fixed

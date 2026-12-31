@@ -6063,6 +6063,14 @@ impl eframe::App for App {
             // swallowed until the window comes back.
             crate::hotkey::set_pick_active(false);
             crate::hotkey::clear_pad_rect();
+            // Same latch, same reason: draw() syncs the
+            // text-field gate, but it does not run while
+            // hidden. Hiding with a field focused (or
+            // Space/Enter trigger + widget focus) left the
+            // gate set, so the global trigger — including
+            // the press that stops a live run — stayed
+            // ignored until the window came back.
+            crate::hotkey::set_ui_text_focus(false);
         } else {
             self.poll_pick(ctx);
         }
@@ -6073,10 +6081,16 @@ impl eframe::App for App {
         // logic() runs, so a run stopped and started again in
         // the tray would otherwise inherit the previous run's
         // samples when the window comes back.
-        if running && !self.was_running {
-            self.cps_hist.clear();
-            // Freeze the sparkline target at run start even if
-            // the whole run happens hidden in the tray.
+        if running {
+            if !self.was_running {
+                self.cps_hist.clear();
+            }
+            // The sparkline target follows the LIVE profile:
+            // freezing it at run start left the readout
+            // comparing against the old CPS/click type after
+            // a mid-run edit or auto-switch, while the
+            // engine already used the new settings. Here in
+            // logic(), so a hidden run stays honest too.
             let p = lock_read(&self.shared.profile);
             let per_cycle = match p.click.click_type {
                 ClickType::Single => 1.0,

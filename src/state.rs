@@ -387,6 +387,28 @@ impl SharedState {
         flipped
     }
 
+    /// Stop the run only if it is still epoch `generation`.
+    /// The generation check and the stop hold the transition
+    /// lock together: checking `superseded` first and stopping
+    /// after left a stop -> restart window where the old
+    /// engine entry stopped the NEW run with its stale abort
+    /// reason or limit. Begin bumps the generation under the
+    /// same lock, so the two orders are the only ones.
+    pub fn stop_if_current(&self, generation: u64, reason: Option<&str>) -> bool {
+        let flipped = {
+            let _transition = lock_mutex(&self.transition);
+            if self.run_generation() != generation {
+                false
+            } else {
+                self.stop_locked(reason)
+            }
+        };
+        if flipped {
+            wake_ui();
+        }
+        flipped
+    }
+
     /// Stop the run if one is live. Returns true when a run
     /// actually flipped (the caller wakes the UI after dropping
     /// the transition lock).
@@ -799,6 +821,23 @@ mod tests {
         assert_eq!(lock_mutex(&s.stats).run_clicks, 0);
         assert_eq!(s.record_click_if_current(new), Some(1));
         assert!(s.stop(None));
+    }
+
+    #[test]
+    fn superseded_run_cannot_stop_the_new_run() {
+        // The stop race: the old engine entry checks its
+        // generation, the user stops and restarts, then the
+        // old entry's abort/limit stop lands on the new run.
+        let s = SharedState::new(ConfigFile::default());
+        assert!(s.start());
+        let old = s.run_generation();
+        assert!(s.stop(None));
+        assert!(s.start());
+        assert!(!s.stop_if_current(old, Some("Click limit reached")));
+        assert!(s.is_running(), "the new run survives the stale stop");
+        let new = s.run_generation();
+        assert!(s.stop_if_current(new, Some("Click limit reached")));
+        assert!(!s.is_running());
     }
 
     #[test]

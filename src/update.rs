@@ -16,6 +16,23 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// this copy to free the single-instance claim before starting.
 pub const UPDATED_ARG: &str = "--klick-updated";
 
+/// Whether this copy holds the single-instance claim. Set once
+/// at startup; false only when the guard itself failed and the
+/// copy runs unguarded beside a possible live copy. Update
+/// accounting (launch count, sweep, rollback notice, healthy
+/// confirmation) belongs to the claim holder alone: an
+/// unguarded copy touching it could roll back, confirm, or
+/// consume the notice under the live copy.
+static CLAIM_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_claim_held(held: bool) {
+    CLAIM_HELD.store(held, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn claim_held() -> bool {
+    CLAIM_HELD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseAsset {
     pub name: String,
@@ -958,6 +975,15 @@ pub fn rollback_to_old(exe: &Path) -> bool {
         }
         path
     };
+    if path_present(&failed) {
+        // Every .failed name through .failed999 is taken:
+        // renaming onto the last candidate would overwrite a
+        // file the never-overwrite guarantee protects. Abort
+        // before the notice and any rename; a later launch
+        // retries once a name is free.
+        crate::diag::log("Klick: rollback held — no free .failed name for the failed exe");
+        return false;
+    }
     // Plain notice for the restored copy's first start: which
     // version failed, so the rollback is never silent. It is
     // written BEFORE anything moves: if it cannot be written,
@@ -1030,6 +1056,9 @@ pub fn take_rolled_back_notice(exe: &Path, current: &str) -> Option<String> {
 /// neither be removed nor marked confirmed, both stay, so a
 /// later launch can still roll back.
 pub fn confirm_update_started() {
+    if !claim_held() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         if confirm_update_started_at(&exe) {
             cleanup_old_exe_at(&exe);
@@ -1113,6 +1142,30 @@ pub fn pending_unconfirmed(exe: &Path) -> Option<String> {
     read_pending_marker(exe).and_then(|(v, _, confirmed)| (!confirmed).then_some(v))
 }
 
+/// The `<pid>-<counter>` tail every generated temp name
+/// carries (marker temps, write probes, staged exes).
+/// Exact grammar, not a prefix: a user file that merely
+/// shares the prefix (`Klick.exe.update-pending.tmp-notes`,
+/// `Klick-new-backup.exe`) is not litter and must survive
+/// the sweep.
+fn is_pid_counter_tail(tail: &str) -> bool {
+    match tail.split_once('-') {
+        Some((pid, counter)) => {
+            !pid.is_empty()
+                && !counter.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && counter.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+fn is_staged_exe_name(name: &str) -> bool {
+    name.strip_prefix("Klick-new-")
+        .and_then(|rest| rest.strip_suffix(".exe"))
+        .is_some_and(is_pid_counter_tail)
+}
+
 /// Sweep temp litter a crash mid-write can leave beside the
 /// exe: marker temp files (`<marker>.tmp-<pid>-<n>`) and the
 /// staging folder's write probes / staged exes. Only our
@@ -1151,11 +1204,15 @@ pub fn sweep_update_litter(exe: &Path) {
         }
     };
     sweep(dir, &|name| {
-        marker_tmp_prefixes.iter().any(|p| name.starts_with(p))
+        marker_tmp_prefixes.iter().any(|p| {
+            name.strip_prefix(p.as_str())
+                .is_some_and(is_pid_counter_tail)
+        })
     });
     sweep(&dir.join("Klick-update"), &|name| {
-        name.starts_with(".write-probe-")
-            || (name.starts_with("Klick-new-") && name.ends_with(".exe"))
+        name.strip_prefix(".write-probe-")
+            .is_some_and(is_pid_counter_tail)
+            || is_staged_exe_name(name)
     });
 }
 
@@ -1205,7 +1262,7 @@ fn prepare_staging_dir(dir: &Path) -> Result<(), String> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("Klick-new-") && name.ends_with(".exe") {
+            if is_staged_exe_name(&name) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -1959,6 +2016,28 @@ mod tests {
     }
 
     #[test]
+    fn rollback_never_overwrites_the_last_failed_name() {
+        let dir = std::env::temp_dir().join(format!("klick-failed999-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Klick.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"klick update").unwrap();
+        std::fs::write(dir.join("Klick.exe.failed"), b"user").unwrap();
+        for n in 2..=999 {
+            std::fs::write(dir.join(format!("Klick.exe.failed{n}")), b"user").unwrap();
+        }
+        assert!(!rollback_to_old(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        assert_eq!(
+            std::fs::read(dir.join("Klick.exe.failed999")).unwrap(),
+            b"user"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn confirmed_marker_never_rolls_back_and_bom_is_tolerated() {
         let dir = std::env::temp_dir().join(format!("klick-confirmed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2322,6 +2401,11 @@ mod tests {
             "Klick.exe.old",
             "notes.tmp-123",
             "Klick-update/keep.txt",
+            // Prefix-sharing user files are not litter:
+            // only the exact <pid>-<counter> grammar is.
+            "Klick.exe.update-pending.tmp-notes",
+            "Klick-update/Klick-new-backup.exe",
+            "Klick-update/.write-probe-notes",
         ] {
             std::fs::write(dir.join(keep), b"keep").unwrap();
         }
@@ -2340,6 +2424,11 @@ mod tests {
             "Klick.exe.old",
             "notes.tmp-123",
             "Klick-update/keep.txt",
+            // Prefix-sharing user files are not litter:
+            // only the exact <pid>-<counter> grammar is.
+            "Klick.exe.update-pending.tmp-notes",
+            "Klick-update/Klick-new-backup.exe",
+            "Klick-update/.write-probe-notes",
         ] {
             assert!(dir.join(keep).exists(), "{keep}");
         }

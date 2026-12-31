@@ -1284,7 +1284,7 @@ mod imp {
                     break;
                 }
                 set_conflict(Some(format!(
-                    "{} is used by another app — the emergency stop is off until it closes.",
+                    "{} is used by another app — the emergency stop still works through the keyboard hook.",
                     emergency.display()
                 )));
                 // SAFETY: Win32 FFI call; the arguments are valid for this call.
@@ -1436,9 +1436,46 @@ mod imp {
         is_own_window(unsafe { GetForegroundWindow() })
     }
 
-    type TriggerMsg = (crate::config::PressTarget, bool, Option<(i32, i32)>);
+    /// Why a press was swallowed at press time. Carried with
+    /// the press: re-sampling the capture gate when the worker
+    /// processes it mislabelled a capture-owned press that
+    /// arrived after the capture disarmed as an emergency
+    /// chord in the input diagnostic.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Swallowed {
+        No,
+        Capture,
+        Emergency,
+    }
 
-    static TRIGGER_QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<TriggerMsg>> =
+    /// (pressed, swallowed reason, typed-into-own-text-field
+    /// stamp, press point). The text-field stamp is taken at
+    /// press time for the same reason as the capture stamp:
+    /// sampling focus when the worker processes the press let
+    /// a key typed into a Klick field start a run if focus
+    /// left before the worker ran.
+    type TriggerMsg = (
+        crate::config::PressTarget,
+        Swallowed,
+        bool,
+        Option<(i32, i32)>,
+    );
+
+    /// Worker messages: a trigger press, or the emergency
+    /// chord itself. The chord rides its own variant because
+    /// `on_trigger_press` drops presses that are not the
+    /// trigger — with the default Mouse 5 trigger the chord
+    /// (F12) never reached any stop path when another app
+    /// owned the RegisterHotKey registration, leaving the
+    /// emergency stop dead. The hook/poll detection of the
+    /// physical chord now stops the run directly;
+    /// RegisterHotKey remains as a second, idempotent path.
+    enum QueueMsg {
+        Press(TriggerMsg),
+        Emergency,
+    }
+
+    static TRIGGER_QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<QueueMsg>> =
         std::sync::OnceLock::new();
 
     /// Start the trigger worker now, at startup — lazily inside
@@ -1448,14 +1485,24 @@ mod imp {
         let _ = trigger_queue();
     }
 
-    fn trigger_queue() -> &'static std::sync::mpsc::Sender<TriggerMsg> {
+    fn trigger_queue() -> &'static std::sync::mpsc::Sender<QueueMsg> {
         TRIGGER_QUEUE.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<TriggerMsg>();
+            let (tx, rx) = std::sync::mpsc::channel::<QueueMsg>();
             if std::thread::Builder::new()
                 .name("klick-trigger".to_string())
                 .spawn(move || {
-                    while let Ok((pressed, swallowed, pt)) = rx.recv() {
-                        on_trigger_press(pressed, swallowed, pt, false);
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            QueueMsg::Emergency => {
+                                if let Some(shared) = HOOK_SHARED.get() {
+                                    shared.emergency_stop();
+                                }
+                                super::note_press(super::PressOutcome::Emergency);
+                            }
+                            QueueMsg::Press((pressed, swallowed, in_text_field, pt)) => {
+                                on_trigger_press(pressed, swallowed, in_text_field, pt, false);
+                            }
+                        }
                     }
                 })
                 .is_err()
@@ -1481,8 +1528,18 @@ mod imp {
         // capture, or it IS the emergency chord. Everything
         // else is a trigger press — under any held keys
         // whatsoever.
-        let swallowed = super::input_gate_active() || is_emergency_chord(pressed);
-        note_swallowed(pressed, swallowed);
+        let emergency = is_emergency_chord(pressed);
+        let swallowed = if emergency {
+            Swallowed::Emergency
+        } else if super::input_gate_active() {
+            Swallowed::Capture
+        } else {
+            Swallowed::No
+        };
+        note_swallowed(pressed, swallowed != Swallowed::No);
+        let in_text_field = matches!(pressed, crate::config::PressTarget::Key { .. })
+            && super::ui_text_focus()
+            && own_window_focused();
         let tx = trigger_queue();
         // A failed send means the worker is gone (its receiver
         // dropped). Deciding INLINE here would run on the
@@ -1492,12 +1549,18 @@ mod imp {
         // the system hooks removed by Windows. One dropped
         // press is the safe direction. No log line either:
         // file I/O on this thread is the same hazard.
-        let _ = tx.send((pressed, swallowed, pt));
+        let msg = if emergency {
+            QueueMsg::Emergency
+        } else {
+            QueueMsg::Press((pressed, swallowed, in_text_field, pt))
+        };
+        let _ = tx.send(msg);
     }
 
     fn on_trigger_press(
         pressed: crate::config::PressTarget,
-        swallowed: bool,
+        swallowed: Swallowed,
+        in_text_field: bool,
         pt: Option<(i32, i32)>,
         from_poll: bool,
     ) {
@@ -1524,11 +1587,13 @@ mod imp {
         // capture armed (stamp false) but processed after
         // it armed must not fire either — dropping is always
         // the safe direction around a capture.
-        if swallowed || super::input_gate_active() {
-            super::note_press(if super::input_gate_active() {
-                super::PressOutcome::WhileCapturing
-            } else {
-                super::PressOutcome::Emergency
+        if swallowed != Swallowed::No || super::input_gate_active() {
+            super::note_press(match swallowed {
+                Swallowed::Emergency => super::PressOutcome::Emergency,
+                // Capture-owned, or the gate armed after the
+                // press was stamped: either way a capture
+                // flow owns it, never the emergency chord.
+                Swallowed::Capture | Swallowed::No => super::PressOutcome::WhileCapturing,
             });
             return;
         }
@@ -1567,7 +1632,7 @@ mod imp {
             }
             // A key typed into the app's own text field belongs to it.
             crate::config::PressTarget::Key { .. }
-                if super::ui_text_focus() && own_window_focused() =>
+                if in_text_field || (super::ui_text_focus() && own_window_focused()) =>
             {
                 super::note_press(super::PressOutcome::InTextField);
                 return;
@@ -2049,9 +2114,13 @@ mod imp {
                         if !own_click {
                             record_button_press(*b);
                             let t = crate::config::PressTarget::Mouse(*b);
-                            let swallowed = super::input_gate_active() || is_emergency_chord(t);
-                            note_swallowed(t, swallowed);
-                            on_trigger_press(t, swallowed, None, false);
+                            let swallowed = if super::input_gate_active() {
+                                Swallowed::Capture
+                            } else {
+                                Swallowed::No
+                            };
+                            note_swallowed(t, swallowed != Swallowed::No);
+                            on_trigger_press(t, swallowed, false, None, false);
                         }
                     }
                     prev[i] = down;
@@ -2226,15 +2295,40 @@ mod imp {
                         // events exactly, has no such limit.)
                         let own_click =
                             injected.contains(&pressed) || (running && target == Some(pressed));
-                        if !own_click {
+                        let t = crate::config::PressTarget::Key { key: vk };
+                        if is_emergency_chord(t) {
+                            // The emergency chord is decided
+                            // BEFORE the own-click guard: with
+                            // F12 as the click target and a run
+                            // live, own_click discarded the
+                            // physical chord, and with another
+                            // app owning RegisterHotKey the
+                            // emergency stop was dead in this
+                            // fallback. Trade-off: holding
+                            // Ctrl+Shift while the clicker
+                            // presses F12 can stop the run
+                            // spuriously here — a stop is the
+                            // safe direction, a dead emergency
+                            // stop is not.
+                            record_key_press(vk);
+                            note_swallowed(t, true);
+                            if let Some(shared) = HOOK_SHARED.get() {
+                                shared.emergency_stop();
+                            }
+                            super::note_press(super::PressOutcome::Emergency);
+                        } else if !own_click {
                             if vk == 0x1B {
                                 super::note_escape_press();
                             }
                             record_key_press(vk);
-                            let t = crate::config::PressTarget::Key { key: vk };
-                            let swallowed = super::input_gate_active() || is_emergency_chord(t);
-                            note_swallowed(t, swallowed);
-                            on_trigger_press(t, swallowed, None, false);
+                            let swallowed = if super::input_gate_active() {
+                                Swallowed::Capture
+                            } else {
+                                Swallowed::No
+                            };
+                            note_swallowed(t, swallowed != Swallowed::No);
+                            let in_text_field = super::ui_text_focus() && own_window_focused();
+                            on_trigger_press(t, swallowed, in_text_field, None, false);
                         }
                     }
                     prev[i] = down;
@@ -2492,9 +2586,17 @@ mod imp {
                 // 2 ms late) is only the fallback for a press
                 // the async table saw before the hook did.
                 let stamped = super::take_swallowed_stamp(&trigger, super::monotonic_ms());
-                let swallowed =
-                    stamped || super::input_gate_active() || is_emergency_chord(trigger);
-                on_trigger_press(trigger, swallowed, None, true);
+                let swallowed = if is_emergency_chord(trigger) {
+                    Swallowed::Emergency
+                } else if stamped || super::input_gate_active() {
+                    Swallowed::Capture
+                } else {
+                    Swallowed::No
+                };
+                let in_text_field = matches!(trigger, crate::config::PressTarget::Key { .. })
+                    && super::ui_text_focus()
+                    && own_window_focused();
+                on_trigger_press(trigger, swallowed, in_text_field, None, true);
             }
         }
     }

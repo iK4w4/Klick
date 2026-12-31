@@ -59,6 +59,11 @@ fn main() -> eframe::Result<()> {
     // (below), never left as a log line only.
     #[cfg(windows)]
     let mut show_listener_warning: Option<String>;
+    // False only when the single-instance guard itself failed:
+    // this copy then runs unguarded and must touch no update
+    // accounting (see update::set_claim_held).
+    #[cfg(windows)]
+    let mut claim_held = true;
     // Single instance: a second launch would double the click rate and
     // race the config file. A second launch asks the running copy to
     // show its window, then exits. A copy relaunched as admin
@@ -75,14 +80,14 @@ fn main() -> eframe::Result<()> {
         // handoff never ends with no Klick running.
         let updated = has_flag(std::env::args_os().skip(1), update::UPDATED_ARG, false);
         let mut attempts = if restarted || updated { 300 } else { 1 };
-        loop {
+        claim_held = loop {
             match system::claim_single_instance() {
-                system::SingleInstance::Claimed => break,
+                system::SingleInstance::Claimed => break true,
                 system::SingleInstance::Failed(code) => {
                     diag::log(&format!(
                         "Klick: single-instance guard failed (error {code}); running unguarded"
                     ));
-                    break;
+                    break false;
                 }
                 // Occupied includes ACCESS_DENIED: a copy
                 // running as administrator holds the mutex at
@@ -91,7 +96,24 @@ fn main() -> eframe::Result<()> {
                 system::SingleInstance::Occupied => {
                     attempts -= 1;
                     if attempts == 0 {
-                        let signalled = system::signal_running_copy();
+                        // The running copy claims the mutex a
+                        // moment before its show event exists;
+                        // a launch inside that gap signalled
+                        // nothing and exited, leaving a
+                        // tray-hidden copy hidden. Retry
+                        // briefly: a genuinely denied signal
+                        // (older admin copy) only delays this
+                        // exit by the same second.
+                        let mut signalled = system::signal_running_copy();
+                        if !signalled && !restarted && !updated {
+                            for _ in 0..20 {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                signalled = system::signal_running_copy();
+                                if signalled {
+                                    break;
+                                }
+                            }
+                        }
                         diag::log(if restarted || updated {
                             "Klick: the previous copy did not close in time; restart given up"
                         } else if signalled {
@@ -104,7 +126,8 @@ fn main() -> eframe::Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             }
-        }
+        };
+        update::set_claim_held(claim_held);
         show_listener_warning = system::listen_for_show_requests();
         system::disable_power_throttling();
         // With the single-instance claim held, count this start
@@ -113,23 +136,29 @@ fn main() -> eframe::Result<()> {
         // previous one after a few tries. A second launch
         // beside a running copy never reaches here, so it can
         // never trigger a rollback under it.
-        if let Ok(exe) = std::env::current_exe() {
-            // Claim held: no live copy can be mid-write, so
-            // crash litter from marker/staging writes can go.
-            update::sweep_update_litter(&exe);
-            if update::update_launch_attempt(&exe, update::CURRENT_VERSION) {
-                diag::log("Klick: update did not start; rolled back to the previous version");
-                match update::relaunch_updated(&exe) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        // The exe on disk is the restored copy;
-                        // running this failed build instead would
-                        // also misreport the rollback. Exit: the
-                        // next manual open starts the old exe.
-                        diag::log(&format!(
+        // Without the claim another copy may be live: sweeping
+        // its update litter or counting this start against a
+        // pending update could roll back under it. Run
+        // unguarded, but touch none of that accounting.
+        if claim_held {
+            if let Ok(exe) = std::env::current_exe() {
+                // Claim held: no live copy can be mid-write, so
+                // crash litter from marker/staging writes can go.
+                update::sweep_update_litter(&exe);
+                if update::update_launch_attempt(&exe, update::CURRENT_VERSION) {
+                    diag::log("Klick: update did not start; rolled back to the previous version");
+                    match update::relaunch_updated(&exe) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            // The exe on disk is the restored copy;
+                            // running this failed build instead would
+                            // also misreport the rollback. Exit: the
+                            // next manual open starts the old exe.
+                            diag::log(&format!(
                             "Klick: rollback reopen failed ({e}); closing so the restored copy opens next"
                         ));
-                        return Ok(());
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -149,10 +178,16 @@ fn main() -> eframe::Result<()> {
     let mut cfg = config::load_config();
     // A version that just rolled back is not offered again on
     // this start: dismiss it (Settings can still check by hand).
+    // Unguarded copy: the notice is the live copy's to read,
+    // and dismissing it would race its settings file.
     #[cfg(windows)]
-    let rolled_back = std::env::current_exe()
-        .ok()
-        .and_then(|exe| update::take_rolled_back_notice(&exe, update::CURRENT_VERSION));
+    let rolled_back = if claim_held {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| update::take_rolled_back_notice(&exe, update::CURRENT_VERSION))
+    } else {
+        None
+    };
     #[cfg(not(windows))]
     let rolled_back: Option<String> = None;
     if let Some(failed) = &rolled_back {
