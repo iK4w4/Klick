@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
   <img src="https://img.shields.io/badge/download_size-~6.3_MB-brightgreen" alt="Download size">
-  <img src="https://img.shields.io/badge/license-CC_BY--NC_4.0-333" alt="License">
+  <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
 </p>
 
 <p align="center">
@@ -93,7 +93,7 @@ Telegram [@AskKawaBot](https://t.me/AskKawaBot)
 
 ## License
 
-CC BY-NC 4.0 — use it and change it with credit to iK4w4, no commercial use. Full text in the LICENSE file.
+MIT — use it and change it freely. Full text in the LICENSE file.
 
 <p align="center">
   <a href="https://github.com/iK4w4"><img src="https://img.shields.io/badge/Made_by-iK4w4-333" alt="Made by iK4w4"></a>
