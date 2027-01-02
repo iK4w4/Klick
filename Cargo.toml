@@ -4,6 +4,7 @@ version = "0.4.7"
 edition = "2021"
 description = "Klick — a precise, minimal auto clicker for Windows. Single portable exe."
 authors = ["iK4w4"]
+license = "MIT"
 
 [[bin]]
 name = "klick"
